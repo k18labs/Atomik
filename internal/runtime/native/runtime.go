@@ -26,7 +26,10 @@ import (
 
 // Retain a bounded tail for each stream. At the controller's 512-process
 // ceiling this limits in-memory log storage to 64 MiB.
-const defaultLogLimit = 64 << 10
+const (
+	DefaultLogLimitBytes = 64 << 10
+	MaxLogLimitBytes     = 64 << 10
+)
 
 var runtimeIdentityCounter atomic.Uint64
 
@@ -42,7 +45,7 @@ type Option func(*Runtime)
 // Values below one byte are ignored.
 func WithLogLimit(bytes int) Option {
 	return func(r *Runtime) {
-		if bytes > 0 {
+		if bytes > 0 && bytes <= MaxLogLimitBytes {
 			r.logLimit = bytes
 		}
 	}
@@ -193,7 +196,7 @@ func newRuntime(identity string, options ...Option) *Runtime {
 	r := &Runtime{
 		processes: make(map[string]*processRecord),
 		recovery:  make(map[string]recoveryEntry),
-		logLimit:  defaultLogLimit,
+		logLimit:  DefaultLogLimitBytes,
 		identity:  identity,
 		ctx:       ctx,
 		cancel:    cancel,

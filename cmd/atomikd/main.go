@@ -52,11 +52,15 @@ func run(args []string) error {
 	}
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
+	logLimit := flags.Int("log-limit-bytes", native.DefaultLogLimitBytes, "maximum in-memory stdout and stderr tail bytes per process stream (1-65536)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	}
+	if err := validateLogLimit(*logLimit); err != nil {
+		return err
 	}
 	if !isLoopbackAddress(*listen) {
 		return errors.New("the local server only accepts loopback addresses; remote operation requires authenticated TLS agent mode, which is not available yet")
@@ -81,6 +85,7 @@ func run(args []string) error {
 	defer store.Close()
 
 	nativeRuntime := native.New(
+		native.WithLogLimit(*logLimit),
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
 	)
@@ -154,3 +159,10 @@ func isLoopbackAddress(address string) bool {
 }
 
 func runtimeIsUnix() bool { return os.PathSeparator == '/' }
+
+func validateLogLimit(bytes int) error {
+	if bytes < 1 || bytes > native.MaxLogLimitBytes {
+		return fmt.Errorf("log-limit-bytes must be between 1 and %d", native.MaxLogLimitBytes)
+	}
+	return nil
+}

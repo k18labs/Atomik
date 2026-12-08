@@ -69,7 +69,9 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Implement explicit replica scaling with generation/resource-version checks and idempotent same-count requests.
 - [x] Implement revision rollback with generation/resource-version checks and append-only rollback target markers.
 - [x] Bound in-memory stdout/stderr tails and persist bounded restart budgets.
-- [ ] Add Linux resource enforcement, health checks, and configurable log rotation/retention quotas.
+- [x] Add Linux resource enforcement and native health checks with bounded periodic probes.
+- [x] Make per-stream in-memory log tail capacity configurable while preserving the 64 KiB hard ceiling.
+- [ ] Add persistent log rotation and retention quotas.
 - [ ] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.
 - [x] Add controller tests for bounded retries, pending placement, unknown runtime state, blocked readiness, and bounded logs; add API namespace and log bound checks.
 - [ ] Push verified changes continuously and review repository state after each integration.
