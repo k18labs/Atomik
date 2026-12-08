@@ -148,6 +148,21 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 			}
 		}
 	}
+	if result.SchemaVersion >= 4 {
+		for _, name := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
+			objectType := "table"
+			if strings.HasPrefix(name, "policy_decisions_no_") {
+				objectType = "trigger"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup policy decision schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {
 		return result, fmt.Errorf("count backup atoms: %w", err)
 	}

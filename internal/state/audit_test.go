@@ -143,3 +143,46 @@ func TestListAuditEventsRequiresBoundedPagination(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyDecisionAuditIsAppendOnlyAndRedacted(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+	accepted, err := s.AppendPolicyDecision(ctx, "operator-1", PolicyAccepted, "valid_spec", "atom-1")
+	if err != nil {
+		t.Fatalf("append accepted policy decision: %v", err)
+	}
+	rejected, err := s.AppendPolicyDecision(ctx, "operator-2", PolicyRejected, "unsupported_capability", "")
+	if err != nil {
+		t.Fatalf("append rejected policy decision: %v", err)
+	}
+	items, err := s.ListPolicyDecisions(ctx, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != rejected.ID || items[0].Outcome != PolicyRejected || items[0].Code != "unsupported_capability" || items[1].ID != accepted.ID {
+		t.Fatalf("unexpected policy decision records: %#v", items)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE policy_decisions SET code='changed' WHERE id=?`, accepted.ID); err == nil {
+		t.Fatal("SQLite allowed policy decision update")
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM policy_decisions WHERE id=?`, accepted.ID); err == nil {
+		t.Fatal("SQLite allowed policy decision deletion")
+	}
+}
+
+func TestPolicyDecisionAuditRejectsUnboundedOrSensitiveFields(t *testing.T) {
+	s, _ := openTestStore(t)
+	for _, tc := range []struct{ actor, outcome, code, subject string }{
+		{"", PolicyAccepted, "valid_spec", ""},
+		{"operator", "maybe", "valid_spec", ""},
+		{"operator", PolicyRejected, "Request body: secret", ""},
+		{"operator", PolicyRejected, "valid_spec", string(make([]byte, maxAuditAtomID+1))},
+	} {
+		if _, err := s.AppendPolicyDecision(context.Background(), tc.actor, tc.outcome, tc.code, tc.subject); !errors.Is(err, ErrInvalid) {
+			t.Errorf("AppendPolicyDecision(%q,%q,%q) err=%v, want invalid", tc.actor, tc.outcome, tc.code, err)
+		}
+	}
+	if _, err := s.ListPolicyDecisions(context.Background(), MaxPageLimit+1, 0); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unbounded policy decision page err=%v", err)
+	}
+}

@@ -32,6 +32,8 @@ type Store interface {
 	UpdateSpecAudited(context.Context, string, string, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
 	UpdateSpecRollbackAudited(context.Context, string, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
 	ListAuditEvents(context.Context, string, int, int) ([]state.AuditEvent, error)
+	AppendPolicyDecision(context.Context, string, string, string, string) (state.PolicyDecision, error)
+	ListPolicyDecisions(context.Context, int, int) ([]state.PolicyDecision, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
@@ -290,11 +292,13 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
-				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true,
+				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
 			},
 		})
 	case path == "/v1/audit":
 		s.listAuditEvents(w, r)
+	case path == "/v1/policy-decisions":
+		s.listPolicyDecisions(w, r)
 	case path == "/v1/nodes":
 		id := identityFrom(r)
 		if !id.Allows("read", id.Namespace) {
@@ -392,6 +396,50 @@ func (s *Server) listAuditEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
 }
 
+func (s *Server) listPolicyDecisions(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	identity := identityFrom(r)
+	if identity.Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	items, err := s.store.ListPolicyDecisions(r.Context(), page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
+}
+
+func (s *Server) recordPolicyDecision(w http.ResponseWriter, r *http.Request, identity auth.Identity, outcome, code, subjectID string) bool {
+	if _, err := s.store.AppendPolicyDecision(r.Context(), identity.ID, outcome, code, subjectID); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "audit_unavailable", "policy decision could not be recorded")
+		return false
+	}
+	return true
+}
+
+func admissionPolicyCode(err error) string {
+	var admissionErr *admission.Error
+	if errors.As(err, &admissionErr) {
+		if code := string(admissionErr.Code); code != "" {
+			return code
+		}
+	}
+	return "policy_violation"
+}
+
 func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -437,12 +485,18 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	admitted, err := admission.Validate(spec, admission.NativeCapabilities())
 	if err != nil {
+		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), "") {
+			return
+		}
 		writeAdmissionError(w, err)
 		return
 	}
 	spec = admitted.Spec
 	if !identity.Allows("write", spec.Namespace) {
 		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
+		return
+	}
+	if !s.recordPolicyDecision(w, r, identity, state.PolicyAccepted, "admission_accepted", "") {
 		return
 	}
 	now := time.Now().UTC()
@@ -655,7 +709,13 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 	updatedSpec.Replicas = body.Replicas
 	admitted, err := admission.Validate(updatedSpec, admission.NativeCapabilities())
 	if err != nil {
+		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), id) {
+			return
+		}
 		writeAdmissionError(w, err)
+		return
+	}
+	if !s.recordPolicyDecision(w, r, identity, state.PolicyAccepted, "admission_accepted", id) {
 		return
 	}
 	updated, err := s.store.UpdateSpecAudited(r.Context(), identity.ID, state.AuditActionScale, id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec)
@@ -754,7 +814,13 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id s
 	restored.Namespace = atom.Metadata.Namespace
 	admitted, err := admission.Validate(restored, admission.NativeCapabilities())
 	if err != nil {
+		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), id) {
+			return
+		}
 		writeAdmissionError(w, err)
+		return
+	}
+	if !s.recordPolicyDecision(w, r, identity, state.PolicyAccepted, "admission_accepted", id) {
 		return
 	}
 	if admitted.Spec.Replicas > controller.DefaultMaxReplicas {

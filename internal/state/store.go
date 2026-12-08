@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 3
+const schemaVersion = 4
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -192,6 +192,30 @@ func (s *Store) migrate(ctx context.Context) error {
 		} {
 			if _, err := tx.ExecContext(ctx, q); err != nil {
 				return fmt.Errorf("create audit event schema: %w", err)
+			}
+		}
+	}
+	if current < 4 {
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS policy_decisions (
+				sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+				id TEXT NOT NULL UNIQUE,
+				occurred_at TEXT NOT NULL,
+				actor_id TEXT NOT NULL CHECK (length(actor_id) BETWEEN 1 AND 128),
+				outcome TEXT NOT NULL CHECK (outcome IN ('accepted','rejected')),
+				code TEXT NOT NULL CHECK (length(code) BETWEEN 1 AND 64),
+				subject_id TEXT NOT NULL DEFAULT '' CHECK (length(subject_id) <= 128)
+			)`,
+			`CREATE INDEX IF NOT EXISTS policy_decisions_sequence ON policy_decisions(sequence DESC)`,
+			`CREATE TRIGGER IF NOT EXISTS policy_decisions_no_update
+				BEFORE UPDATE ON policy_decisions
+				BEGIN SELECT RAISE(ABORT, 'policy decisions are append-only'); END`,
+			`CREATE TRIGGER IF NOT EXISTS policy_decisions_no_delete
+				BEFORE DELETE ON policy_decisions
+				BEGIN SELECT RAISE(ABORT, 'policy decisions are append-only'); END`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return fmt.Errorf("create policy decision schema: %w", err)
 			}
 		}
 	}

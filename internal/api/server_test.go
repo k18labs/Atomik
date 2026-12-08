@@ -24,6 +24,7 @@ type fakeStore struct {
 	atoms     map[string]domain.Atom
 	revisions map[string][]domain.Revision
 	audit     []state.AuditEvent
+	policy    []state.PolicyDecision
 	nextID    int
 	pingErr   error
 }
@@ -149,6 +150,27 @@ func (f *fakeStore) ListAuditEvents(_ context.Context, atomID string, limit, off
 	}
 	if offset >= len(items) {
 		return []state.AuditEvent{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end], nil
+}
+
+func (f *fakeStore) AppendPolicyDecision(_ context.Context, actorID, outcome, code, subjectID string) (state.PolicyDecision, error) {
+	decision := state.PolicyDecision{ID: fmt.Sprintf("policy-%d", len(f.policy)+1), OccurredAt: time.Now().UTC(), ActorID: actorID, Outcome: outcome, Code: code, SubjectID: subjectID}
+	f.policy = append(f.policy, decision)
+	return decision, nil
+}
+
+func (f *fakeStore) ListPolicyDecisions(_ context.Context, limit, offset int) ([]state.PolicyDecision, error) {
+	items := make([]state.PolicyDecision, len(f.policy))
+	for i := range f.policy {
+		items[len(items)-1-i] = f.policy[i]
+	}
+	if offset >= len(items) {
+		return []state.PolicyDecision{}, nil
 	}
 	end := offset + limit
 	if end > len(items) {
@@ -363,6 +385,22 @@ func TestAuditAPIAttributesCommittedDeployAndScaleWithoutPayloads(t *testing.T) 
 	if len(events) != 2 || events[0].Action != state.AuditActionScale || events[1].Action != state.AuditActionDeploy {
 		t.Fatalf("audit event sequence=%#v", events)
 	}
+	decisions, err := store.ListPolicyDecisions(ctx, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decisions) != 3 || decisions[0].Outcome != state.PolicyRejected || decisions[1].SubjectID != created.Metadata.ID || decisions[2].Outcome != state.PolicyAccepted {
+		t.Fatalf("policy decision sequence=%#v", decisions)
+	}
+	for _, decision := range decisions {
+		if decision.ActorID != operator.ID || strings.Contains(decision.Code, " ") {
+			t.Errorf("policy decision attribution or code is invalid: %#v", decision)
+		}
+	}
+	policyListed := request(server, http.MethodGet, "/v1/policy-decisions", token, "")
+	if policyListed.Code != http.StatusOK || !strings.Contains(policyListed.Body.String(), `"outcome":"rejected"`) {
+		t.Fatalf("policy decision listing status=%d body=%s", policyListed.Code, policyListed.Body.String())
+	}
 	for _, event := range events {
 		if event.ActorID != operator.ID || event.AtomID != created.Metadata.ID {
 			t.Errorf("audit event attribution=%#v", event)
@@ -382,6 +420,9 @@ func TestAuditAPIAttributesCommittedDeployAndScaleWithoutPayloads(t *testing.T) 
 	}
 	if response := request(server, http.MethodGet, "/v1/audit", viewerToken, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("non-admin audit access status=%d, want forbidden for %s", response.Code, viewer.ID)
+	}
+	if response := request(server, http.MethodGet, "/v1/policy-decisions", viewerToken, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("non-admin policy audit access status=%d, want forbidden for %s", response.Code, viewer.ID)
 	}
 }
 
@@ -936,7 +977,7 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 		t.Fatalf("health_checks must be advertised when native checks are enforced: %s", w.Body.String())
 	}
 	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] || !result.Features["readiness"] ||
-		!result.Features["reconciliation_metrics"] || !result.Features["scheduling_metrics"] {
+		!result.Features["reconciliation_metrics"] || !result.Features["scheduling_metrics"] || !result.Features["policy_audit"] {
 		t.Fatalf("implemented observability features are missing from capabilities: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {

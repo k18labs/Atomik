@@ -43,6 +43,7 @@ func TestRouteNormalizationSupportsKnownRoutesOnly(t *testing.T) {
 		"/v1/nodes":                       "/v1/nodes",
 		"/v1/atoms":                       "/v1/atoms",
 		"/v1/audit":                       "/v1/audit",
+		"/v1/policy-decisions":            "/v1/policy-decisions",
 		"/v1/deployments":                 "/v1/deployments",
 		"/v1/deployments/atom-1":          "/v1/deployments/{id}",
 		"/v1/deployments/atom-1/rollback": "/v1/deployments/{id}/rollback",

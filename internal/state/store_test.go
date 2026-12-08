@@ -147,8 +147,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 3 {
-		t.Fatalf("schema version=%d err=%v, want 3", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("schema version=%d err=%v, want 4", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {
@@ -185,6 +185,37 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	revision, err := store.GetRevision(context.Background(), atom.Metadata.ID, 2)
 	if err != nil || revision.RollbackTarget != 1 || updated.Spec.Replicas != 2 {
 		t.Fatalf("rollback revision=%#v updated=%#v err=%v", revision, updated, err)
+	}
+}
+
+func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
+	store, path := openTestStore(t)
+	for _, statement := range []string{`DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DELETE FROM schema_migrations WHERE version=4`} {
+		if _, err := store.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() schema v3 database: %v", err)
+	}
+	defer upgraded.Close()
+	var version int
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 4", version, err)
+	}
+	for _, object := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
+		kind := "table"
+		if object != "policy_decisions" {
+			kind = "trigger"
+		}
+		var count int
+		if err := upgraded.db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, kind, object).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("missing migrated %s %q: count=%d err=%v", kind, object, count, err)
+		}
 	}
 }
 

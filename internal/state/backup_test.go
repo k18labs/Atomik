@@ -95,6 +95,28 @@ func TestValidateBackupRejectsCorruptAndNewerSchema(t *testing.T) {
 	}
 }
 
+func TestValidateBackupRequiresPolicyDecisionAppendOnlySchema(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	path := filepath.Join(t.TempDir(), "missing-policy-trigger.db")
+	if err := store.Backup(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER policy_decisions_no_delete`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateBackup(ctx, path); err == nil {
+		t.Fatal("ValidateBackup accepted a backup missing a policy audit immutability trigger")
+	}
+}
+
 func TestValidateBackupRejectsSymlinks(t *testing.T) {
 	ctx := context.Background()
 	store, source := openTestStore(t)
