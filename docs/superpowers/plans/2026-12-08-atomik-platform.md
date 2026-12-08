@@ -71,7 +71,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Bound in-memory stdout/stderr tails and persist bounded restart budgets.
 - [x] Add Linux resource enforcement and native health checks with bounded periodic probes.
 - [x] Make per-stream in-memory log tail capacity configurable while preserving the 64 KiB hard ceiling.
-- [ ] Add persistent log rotation and retention quotas.
+- [x] Add persistent stdout/stderr log rotation and an aggregate disk quota with active-process protection.
 - [ ] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.
 - [x] Add controller tests for bounded retries, pending placement, unknown runtime state, blocked readiness, and bounded logs; add API namespace and log bound checks.
 - [ ] Push verified changes continuously and review repository state after each integration.

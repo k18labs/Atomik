@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/logstore"
 )
 
 func TestPrepareRejectsUnsupportedSecurityRequirements(t *testing.T) {
@@ -119,6 +121,27 @@ func TestRingBufferRetainsOnlyTail(t *testing.T) {
 	}
 }
 
+func TestCloseRecordPidfdDoesNotRetryReleasedDescriptor(t *testing.T) {
+	record := &processRecord{pidfd: 17, recovered: true}
+	closeCalls := 0
+	closeFn := func(fd int) error {
+		closeCalls++
+		if fd != 17 {
+			t.Fatalf("closed fd=%d, want 17", fd)
+		}
+		return errors.New("simulated close error")
+	}
+	if err := closeRecordPidfd(record, closeFn); err == nil {
+		t.Fatal("first close should return the simulated error")
+	}
+	if err := closeRecordPidfd(record, closeFn); err != nil {
+		t.Fatalf("second close should be idempotent, got %v", err)
+	}
+	if closeCalls != 1 || record.pidfd != -1 {
+		t.Fatalf("close calls=%d, retained fd=%d; want 1 call and no live fd", closeCalls, record.pidfd)
+	}
+}
+
 func TestStartCapturesOutputWithExplicitEnvironment(t *testing.T) {
 	if os.Getenv("ATOMIK_NATIVE_HELPER") == "1" {
 		_, _ = os.Stdout.Write([]byte("native-stdout\n"))
@@ -168,5 +191,64 @@ func TestStartCapturesOutputWithExplicitEnvironment(t *testing.T) {
 	}
 	if logs.Limit != 64 {
 		t.Fatalf("log limit = %d, want 64", logs.Limit)
+	}
+}
+
+func TestStartPersistsOutputWithinConfiguredQuota(t *testing.T) {
+	if os.Getenv("ATOMIK_NATIVE_HELPER") == "1" {
+		_, _ = os.Stdout.Write([]byte("native-stdout\n"))
+		_, _ = os.Stderr.Write([]byte("native-stderr\n"))
+		return
+	}
+	store, err := logstore.Open(filepath.Join(t.TempDir(), "logs"), logstore.Options{
+		MaxFileBytes: 64, Rotations: 1, TotalBytes: 256, MaxActiveHandles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Protect(nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	r := New(WithLogLimit(64), WithLogStore(store))
+	t.Cleanup(func() { _ = r.Close() })
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := r.Prepare(context.Background(), domain.AtomSpec{
+		Runtime: domain.RuntimeNative, Artifact: bin,
+		Args:        []string{"-test.run=^TestStartPersistsOutputWithinConfiguredQuota$"},
+		Environment: map[string]string{"ATOMIK_NATIVE_HELPER": "1"},
+		Security:    domain.SecurityContract{Isolation: domain.IsolationTrusted},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := r.Start(context.Background(), prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, inspectErr := r.Inspect(context.Background(), handle)
+		if inspectErr != nil {
+			t.Fatal(inspectErr)
+		}
+		if status.State == ProcessExited {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("helper process did not exit")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stdout, err := store.ReadTail(handle.ID, "stdout", 64)
+	if err != nil || !strings.Contains(string(stdout), "native-stdout") {
+		t.Fatalf("persistent stdout = %q, %v", stdout, err)
+	}
+	stderr, err := store.ReadTail(handle.ID, "stderr", 64)
+	if err != nil || !strings.Contains(string(stderr), "native-stderr") {
+		t.Fatalf("persistent stderr = %q, %v", stderr, err)
 	}
 }

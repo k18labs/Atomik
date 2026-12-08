@@ -19,12 +19,19 @@ import (
 	"github.com/k18labs/atomik/internal/api"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
+	"github.com/k18labs/atomik/internal/logstore"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
 
 var version = "dev"
+
+const (
+	defaultWorkloadLogFileBytes  int64 = 16 << 10
+	defaultWorkloadLogRotations        = 1
+	defaultWorkloadLogTotalBytes int64 = 64 << 20
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -53,6 +60,9 @@ func run(args []string) error {
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
 	logLimit := flags.Int("log-limit-bytes", native.DefaultLogLimitBytes, "maximum in-memory stdout and stderr tail bytes per process stream (1-65536)")
+	logFileBytes := flags.Int64("log-file-bytes", defaultWorkloadLogFileBytes, "maximum bytes in each active and rotated stdout/stderr log file")
+	logRotations := flags.Int("log-rotations", defaultWorkloadLogRotations, "number of rotated files retained per stdout/stderr stream")
+	logTotalBytes := flags.Int64("log-retention-bytes", defaultWorkloadLogTotalBytes, "aggregate disk quota for retained workload logs")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -60,6 +70,10 @@ func run(args []string) error {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
 	}
 	if err := validateLogLimit(*logLimit); err != nil {
+		return err
+	}
+	logOptions, err := workloadLogOptions(*logFileBytes, *logRotations, *logTotalBytes)
+	if err != nil {
 		return err
 	}
 	if !isLoopbackAddress(*listen) {
@@ -71,6 +85,16 @@ func run(args []string) error {
 	if err := os.Chmod(*dataDir, 0700); err != nil && runtimeIsUnix() {
 		return fmt.Errorf("secure data directory: %w", err)
 	}
+	dataDirLock, err := paths.AcquireDataDirLock(*dataDir)
+	if err != nil {
+		return err
+	}
+	defer dataDirLock.Close()
+	logStore, err := logstore.Open(filepath.Join(*dataDir, "logs"), logOptions)
+	if err != nil {
+		return err
+	}
+	defer logStore.Close()
 	credentials, err := auth.Open(filepath.Join(*dataDir, "credentials.json"))
 	if err != nil {
 		return err
@@ -86,15 +110,22 @@ func run(args []string) error {
 
 	nativeRuntime := native.New(
 		native.WithLogLimit(*logLimit),
+		native.WithLogStore(logStore),
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
 	)
 	reconciler := controller.New(store, nativeRuntime)
-
-	listener, err := net.Listen("tcp", *listen)
+	// Bind first so a second daemon cannot adopt workloads and then stop them
+	// when it discovers the management address is already in use.
+	listener, err := listenAndReconcile(*listen, func() error {
+		// Complete recovery and log-retention protection before accepting mutations.
+		if err := reconciler.ReconcileOnce(context.Background()); err != nil {
+			slog.Warn("initial reconciliation had errors", "error", err)
+		}
+		return nil
+	})
 	if err != nil {
-		_ = nativeRuntime.Close()
-		return fmt.Errorf("listen on local API: %w", err)
+		return errors.Join(fmt.Errorf("listen or initial reconciliation: %w", err), nativeRuntime.Close(), logStore.Close())
 	}
 	defer listener.Close()
 	server := &http.Server{
@@ -119,12 +150,13 @@ func run(args []string) error {
 		stop()
 		controllerErr := <-controllerDone
 		runtimeErr := nativeRuntime.Close()
+		logErr := logStore.Close()
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		} else if err != nil {
 			err = fmt.Errorf("serve local API: %w", err)
 		}
-		return errors.Join(err, controllerErr, runtimeErr)
+		return errors.Join(err, controllerErr, runtimeErr, logErr)
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		shutdownErr := server.Shutdown(shutdownCtx)
@@ -132,6 +164,7 @@ func run(args []string) error {
 		stop()
 		controllerErr := <-controllerDone
 		runtimeErr := nativeRuntime.Close()
+		logErr := logStore.Close()
 		if shutdownErr != nil {
 			shutdownErr = fmt.Errorf("graceful API shutdown: %w", shutdownErr)
 		}
@@ -141,7 +174,7 @@ func run(args []string) error {
 		} else if serveErr != nil {
 			serveErr = fmt.Errorf("serve local API: %w", serveErr)
 		}
-		return errors.Join(shutdownErr, serveErr, controllerErr, runtimeErr)
+		return errors.Join(shutdownErr, serveErr, controllerErr, runtimeErr, logErr)
 	}
 }
 
@@ -158,6 +191,18 @@ func isLoopbackAddress(address string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func listenAndReconcile(address string, reconcile func() error) (net.Listener, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("listen on local API: %w", err)
+	}
+	if err := reconcile(); err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("initial reconciliation: %w", err)
+	}
+	return listener, nil
+}
+
 func runtimeIsUnix() bool { return os.PathSeparator == '/' }
 
 func validateLogLimit(bytes int) error {
@@ -165,4 +210,31 @@ func validateLogLimit(bytes int) error {
 		return fmt.Errorf("log-limit-bytes must be between 1 and %d", native.MaxLogLimitBytes)
 	}
 	return nil
+}
+
+func workloadLogOptions(fileBytes int64, rotations int, totalBytes int64) (logstore.Options, error) {
+	const (
+		maxFileBytes  = int64(64 << 20)
+		maxRotations  = 16
+		maxTotalBytes = int64(1 << 30)
+	)
+	options := logstore.Options{
+		MaxFileBytes: fileBytes, Rotations: rotations, TotalBytes: totalBytes,
+		MaxActiveHandles: controller.DefaultMaxProcesses,
+	}
+	if fileBytes < 1 || fileBytes > maxFileBytes {
+		return logstore.Options{}, fmt.Errorf("log-file-bytes must be between 1 and %d", maxFileBytes)
+	}
+	if rotations < 0 || rotations > maxRotations {
+		return logstore.Options{}, fmt.Errorf("log-rotations must be between 0 and %d", maxRotations)
+	}
+	if totalBytes < 1 || totalBytes > maxTotalBytes {
+		return logstore.Options{}, fmt.Errorf("log-retention-bytes must be between 1 and %d", maxTotalBytes)
+	}
+	perHandle := fileBytes * int64(rotations+1) * 2
+	minimum := perHandle * int64(controller.DefaultMaxProcesses)
+	if totalBytes < minimum {
+		return logstore.Options{}, fmt.Errorf("log-retention-bytes must be at least %d to cover %d active processes", minimum, controller.DefaultMaxProcesses)
+	}
+	return options, nil
 }

@@ -35,8 +35,17 @@ func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
 		return nil, err
 	}
 	entries := make([]recoveryEntry, 0, len(r.recovery))
+	protectedHandles := make([]string, 0, len(r.recovery))
 	for _, entry := range r.recovery {
 		entries = append(entries, entry)
+		protectedHandles = append(protectedHandles, entry.HandleID)
+	}
+	if r.logStore != nil && !r.logStoreProtected {
+		if err := r.logStore.Protect(protectedHandles); err != nil {
+			r.mu.Unlock()
+			return nil, fmt.Errorf("protect recovered workload logs: %w", err)
+		}
+		r.logStoreProtected = true
 	}
 	r.mu.Unlock()
 	sort.Slice(entries, func(i, j int) bool { return entries[i].HandleID < entries[j].HandleID })

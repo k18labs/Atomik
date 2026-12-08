@@ -22,6 +22,7 @@ import (
 
 	"github.com/k18labs/atomik/internal/cgroup"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/logstore"
 )
 
 // Retain a bounded tail for each stream. At the controller's 512-process
@@ -101,18 +102,20 @@ type LogOutput struct {
 }
 
 type Runtime struct {
-	mu              sync.RWMutex
-	processes       map[string]*processRecord
-	logLimit        int
-	identity        string
-	cgroupRoot      string
-	cgroupAvailable bool
-	recoveryFile    string
-	recoveryLoaded  bool
-	recovery        map[string]recoveryEntry
-	closed          bool
-	ctx             context.Context
-	cancel          context.CancelFunc
+	mu                sync.RWMutex
+	processes         map[string]*processRecord
+	logLimit          int
+	identity          string
+	cgroupRoot        string
+	cgroupAvailable   bool
+	recoveryFile      string
+	recoveryLoaded    bool
+	recovery          map[string]recoveryEntry
+	logStore          *logstore.Store
+	logStoreProtected bool
+	closed            bool
+	ctx               context.Context
+	cancel            context.CancelFunc
 }
 
 type processRecord struct {
@@ -178,6 +181,13 @@ func WithCgroupRoot(root string) Option {
 // recovery. The file is kept private and atomically replaced on each update.
 func WithRecoveryFile(path string) Option {
 	return func(r *Runtime) { r.recoveryFile = path }
+}
+
+// WithLogStore enables persistent, rotating workload stdout/stderr capture.
+// The store is owned by the caller and must be protected during Recover
+// before any workload starts.
+func WithLogStore(store *logstore.Store) Option {
+	return func(r *Runtime) { r.logStore = store }
 }
 
 func New(options ...Option) *Runtime {
@@ -463,9 +473,24 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 			_ = cleanupGroup()
 			return Handle{}, fmt.Errorf("load process recovery registry: %w", err)
 		}
+	}
+	if r.logStore != nil {
+		persistentStdout, persistentStderr, openErr := r.logStore.OpenHandle(id)
+		if openErr != nil {
+			r.mu.Unlock()
+			_ = cleanupGroup()
+			return Handle{}, fmt.Errorf("open persistent workload logs: %w", openErr)
+		}
+		cmd.Stdout = &captureWriter{memory: stdout, persistent: persistentStdout, handle: id, stream: "stdout"}
+		cmd.Stderr = &captureWriter{memory: stderr, persistent: persistentStderr, handle: id, stream: "stderr"}
+	}
+	if owner.AtomID != "" {
 		r.recovery[id] = entry
 		if err := r.persistRecoveryLocked(); err != nil {
 			delete(r.recovery, id)
+			if r.logStore != nil {
+				_ = r.logStore.CloseHandle(id)
+			}
 			r.mu.Unlock()
 			_ = cleanupGroup()
 			return Handle{}, fmt.Errorf("persist process launch intent: %w", err)
@@ -474,6 +499,9 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	if err := cmd.Start(); err != nil {
 		delete(r.recovery, id)
 		_ = r.persistRecoveryLocked()
+		if r.logStore != nil {
+			_ = r.logStore.CloseHandle(id)
+		}
 		r.mu.Unlock()
 		cleanupErr := cleanupGroup()
 		if group != nil {
@@ -624,7 +652,20 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 	if err != nil {
 		return LogOutput{}, err
 	}
-	return LogOutput{Stdout: record.stdout.String(), Stderr: record.stderr.String(), Limit: r.logLimit}, nil
+	stdout, stderr := record.stdout.String(), record.stderr.String()
+	if r.logStore != nil && record.recovered {
+		if data, readErr := r.logStore.ReadTail(handle.ID, "stdout", r.logLimit); readErr == nil {
+			stdout = string(data)
+		} else if !errors.Is(readErr, logstore.ErrNotFound) {
+			return LogOutput{}, fmt.Errorf("read persistent stdout log: %w", readErr)
+		}
+		if data, readErr := r.logStore.ReadTail(handle.ID, "stderr", r.logLimit); readErr == nil {
+			stderr = string(data)
+		} else if !errors.Is(readErr, logstore.ErrNotFound) {
+			return LogOutput{}, fmt.Errorf("read persistent stderr log: %w", readErr)
+		}
+	}
+	return LogOutput{Stdout: stdout, Stderr: stderr, Limit: r.logLimit}, nil
 }
 
 func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) error {
@@ -808,8 +849,13 @@ func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 		}
 	}
 	if record.recovered {
-		if err := closeProcessHandle(record.pidfd); err != nil {
+		if err := closeRecordPidfd(record, closeProcessHandle); err != nil {
 			return fmt.Errorf("close adopted process handle: %w", err)
+		}
+	}
+	if r.logStore != nil {
+		if err := r.logStore.CloseHandle(handle.ID); err != nil {
+			return fmt.Errorf("close persistent workload logs: %w", err)
 		}
 	}
 	delete(r.processes, handle.ID)
@@ -900,4 +946,41 @@ func (b *ringBuffer) String() string {
 	return string(out)
 }
 
+type captureWriter struct {
+	memory     io.Writer
+	persistent io.Writer
+	handle     string
+	stream     string
+	warned     atomic.Bool
+}
+
+func closeRecordPidfd(record *processRecord, closeFn func(int) error) error {
+	if record == nil || !record.recovered || record.pidfd < 0 {
+		return nil
+	}
+	fd := record.pidfd
+	// Mark it released before the syscall: some close errors still leave the
+	// descriptor closed, and retrying could close an unrelated reused fd.
+	record.pidfd = -1
+	return closeFn(fd)
+}
+
+func (w *captureWriter) Write(p []byte) (int, error) {
+	if w.persistent != nil {
+		n, err := w.persistent.Write(p)
+		if (err != nil || n != len(p)) && w.warned.CompareAndSwap(false, true) {
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			slog.Warn("persistent workload log write failed; continuing bounded in-memory capture", "handle", w.handle, "stream", w.stream, "error", err)
+		}
+	}
+	n, err := w.memory.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return len(p), nil
+}
+
 var _ io.Writer = (*ringBuffer)(nil)
+var _ io.Writer = (*captureWriter)(nil)
