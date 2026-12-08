@@ -31,7 +31,7 @@ func TestCgroupRuntimeLimitEnforcementIntegration(t *testing.T) {
 	if root == "" || !CgroupResourceLimitsAvailable(root) {
 		t.Skip("requires delegated cgroup v2 CPU/memory/PID controllers and clone3 support")
 	}
-	runtime := New(WithCgroupRoot(root), WithStopGrace(20*time.Millisecond))
+	runtime := New(WithCgroupRoot(root))
 	t.Cleanup(func() { _ = runtime.Close() })
 	executable, err := os.Executable()
 	if err != nil {
