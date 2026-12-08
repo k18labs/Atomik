@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,6 +318,74 @@ func TestScaleDeploymentUsesCASBoundsAndIsIdempotent(t *testing.T) {
 	w = request(viewerServer, http.MethodPost, "/v1/deployments/"+viewerAtom.Metadata.ID+"/scale", viewerToken, makeBody(2, viewerAtom.Metadata.Generation, viewerAtom.Metadata.ResourceVersion))
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("viewer scale status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestConcurrentScaleRequestsWithSameVersionAllowOnlyOneUpdate(t *testing.T) {
+	ctx := context.Background()
+	store, err := state.Open(filepath.Join(t.TempDir(), "atomik.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	atom, err := store.CreateAtom(ctx, domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := manager.Create("operator", auth.RoleOperator, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := New(store, manager)
+	path := "/v1/deployments/" + atom.Metadata.ID + "/scale"
+	body := func(replicas int) string {
+		return fmt.Sprintf(`{"replicas":%d,"expected_generation":%d,"expected_resource_version":%d}`, replicas, atom.Metadata.Generation, atom.Metadata.ResourceVersion)
+	}
+	start := make(chan struct{})
+	codes := make(chan int, 2)
+	var wg sync.WaitGroup
+	for _, replicas := range []int{2, 3} {
+		wg.Add(1)
+		go func(replicas int) {
+			defer wg.Done()
+			<-start
+			codes <- request(server, http.MethodPost, path, token, body(replicas)).Code
+		}(replicas)
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+	accepted, conflicted := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusAccepted:
+			accepted++
+		case http.StatusConflict:
+			conflicted++
+		default:
+			t.Errorf("concurrent scale returned unexpected status %d", code)
+		}
+	}
+	if accepted != 1 || conflicted != 1 {
+		t.Fatalf("concurrent scale outcomes: accepted=%d conflict=%d, want one each", accepted, conflicted)
+	}
+	updated, err := store.GetAtom(ctx, atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Metadata.Generation != atom.Metadata.Generation+1 || updated.Metadata.ResourceVersion != atom.Metadata.ResourceVersion+1 || updated.Spec.Replicas != 2 && updated.Spec.Replicas != 3 {
+		t.Fatalf("final state after concurrent CAS updates = %#v", updated)
+	}
+	revisions, err := store.ListRevisions(ctx, atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revisions) != 2 {
+		t.Fatalf("concurrent updates created %d revisions, want initial plus one update", len(revisions))
 	}
 }
 
