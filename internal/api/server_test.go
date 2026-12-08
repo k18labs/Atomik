@@ -15,6 +15,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -268,6 +269,24 @@ func TestMetricsEndpointRequiresAuthenticationAndUsesBoundedRoutes(t *testing.T)
 	unauthorized := request(server, http.MethodGet, "/metrics", "", "")
 	if unauthorized.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated metrics status=%d, want %d", unauthorized.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestMetricsEndpointIncludesSharedControllerMetrics(t *testing.T) {
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := manager.Create("operator", auth.RoleAdmin, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := observability.NewMetrics()
+	metrics.ObserveReconciliation(true, time.Millisecond)
+	server := NewWithMetrics(newFakeStore(), manager, metrics)
+	response := request(server, http.MethodGet, "/metrics", token, "")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `atomik_reconciliations_total{result="success"} 1`) {
+		t.Fatalf("shared metrics response status=%d body=%q", response.Code, response.Body.String())
 	}
 }
 
@@ -916,7 +935,8 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	if !result.Features["health_checks"] {
 		t.Fatalf("health_checks must be advertised when native checks are enforced: %s", w.Body.String())
 	}
-	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] || !result.Features["readiness"] {
+	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] || !result.Features["readiness"] ||
+		!result.Features["reconciliation_metrics"] || !result.Features["scheduling_metrics"] {
 		t.Fatalf("implemented observability features are missing from capabilities: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {

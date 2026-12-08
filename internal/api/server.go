@@ -129,7 +129,18 @@ type rollbackDeploymentRequest struct {
 func New(store Store, credentials *auth.Manager, processes ...interface {
 	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
 }) *Server {
-	server := &Server{store: store, credentials: credentials, metrics: observability.NewMetrics()}
+	return NewWithMetrics(store, credentials, observability.NewMetrics(), processes...)
+}
+
+// NewWithMetrics shares one bounded registry between API and controller
+// instrumentation so /metrics includes both request and reconciliation data.
+func NewWithMetrics(store Store, credentials *auth.Manager, metrics *observability.Metrics, processes ...interface {
+	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
+}) *Server {
+	if metrics == nil {
+		metrics = observability.NewMetrics()
+	}
+	server := &Server{store: store, credentials: credentials, metrics: metrics}
 	if len(processes) > 0 {
 		server.processes = processes[0]
 	}
@@ -278,7 +289,8 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"features": map[string]bool{
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
-				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true, "readiness": true,
+				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
+				"reconciliation_metrics": true, "scheduling_metrics": true, "readiness": true,
 			},
 		})
 	case path == "/v1/audit":

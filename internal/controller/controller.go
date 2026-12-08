@@ -18,6 +18,7 @@ import (
 
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/health"
+	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
@@ -94,6 +95,10 @@ func WithMaxProcesses(value int) Option {
 	}
 }
 
+func WithMetrics(metrics *observability.Metrics) Option {
+	return func(c *Controller) { c.metrics = metrics }
+}
+
 type Controller struct {
 	store        Store
 	runtime      Runtime
@@ -102,6 +107,7 @@ type Controller struct {
 	maxReplicas  int
 	maxProcesses int
 	nodeProvider func() (scheduler.Node, error)
+	metrics      *observability.Metrics
 
 	reconcileMu sync.Mutex
 	mu          sync.RWMutex
@@ -230,7 +236,13 @@ func (c *Controller) Run(ctx context.Context) error {
 
 // ReconcileOnce observes desired atoms and starts, inspects, restarts, or stops
 // their local process instances. Calls are serialized to preserve idempotence.
-func (c *Controller) ReconcileOnce(ctx context.Context) error {
+func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
+	startedAt := time.Now()
+	defer func() {
+		if c.metrics != nil {
+			c.metrics.ObserveReconciliation(result == nil, time.Since(startedAt))
+		}
+	}()
 	if c.store == nil || c.runtime == nil {
 		return errors.New("controller requires a state store and runtime")
 	}
@@ -1171,7 +1183,11 @@ func (c *Controller) planAtom(atom domain.Atom, node scheduler.Node, reservation
 		return plan, missing, nil
 	}
 	spec.Replicas = plannedCount
+	scheduleStartedAt := time.Now()
 	plan, err := scheduler.BuildPlan(spec, []scheduler.Node{node}, reservations)
+	if c.metrics != nil {
+		c.metrics.ObserveScheduling(err == nil, time.Since(scheduleStartedAt))
+	}
 	if err == nil && plannedCount < len(missing) {
 		for i := plannedCount; i < len(missing); i++ {
 			plan.Pending = append(plan.Pending, scheduler.PendingReplica{Replica: i, Reason: scheduler.PendingReason{Code: "process_limit_exceeded", Message: fmt.Sprintf("controller process limit %d is reached", c.maxProcesses)}})

@@ -28,7 +28,7 @@ In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <
 
 If the administrator token is lost, stop the daemon and run `atomik auth rotate-admin --data-dir <path>` for the same data directory. This requires exclusive data-directory access, revokes all existing credentials, and prints a new administrator token once. Backups preserve token hashes, not plaintext tokens; keep tokens in a secure password manager. If all tokens are lost after restoring a backup, rotate the administrator credential before restarting the daemon.
 
-Authenticated `GET /metrics` exposes Prometheus request counts and latency histograms with bounded route, method, and status labels. Authenticated administrators can review the append-only management log with `GET /v1/audit`; it records deploy, stop, scale, and rollback actor IDs, resulting versions, and revision numbers without storing request bodies or workload environment values.
+Authenticated `GET /metrics` exposes Prometheus request counts and latency histograms with bounded route, method, and status labels, plus fixed-label reconciliation and scheduling counters and duration histograms. Authenticated administrators can review the append-only management log with `GET /v1/audit`; it records deploy, stop, scale, and rollback actor IDs, resulting versions, and revision numbers without storing request bodies or workload environment values.
 
 `GET /livez` reports process liveness. `GET /readyz` reports readiness only when the state store responds and at least one active management credential is configured; both endpoints return generic health status without exposing internal errors.
 

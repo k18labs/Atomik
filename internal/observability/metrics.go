@@ -25,16 +25,28 @@ type requestStats struct {
 	buckets  [len(durationBuckets) + 1]uint64
 }
 
+type operationStats struct {
+	count    uint64
+	duration float64
+	buckets  [len(durationBuckets) + 1]uint64
+}
+
 // Metrics collects request count and duration with finite label values.
 // Unknown routes, methods, and status codes are normalized before storage.
 type Metrics struct {
-	mu       sync.RWMutex
-	requests map[requestLabels]requestStats
+	mu              sync.RWMutex
+	requests        map[requestLabels]requestStats
+	reconciliations map[string]operationStats
+	scheduling      map[string]operationStats
 }
 
 // NewMetrics constructs an empty request metrics registry.
 func NewMetrics() *Metrics {
-	return &Metrics{requests: make(map[requestLabels]requestStats)}
+	return &Metrics{
+		requests:        make(map[requestLabels]requestStats),
+		reconciliations: make(map[string]operationStats),
+		scheduling:      make(map[string]operationStats),
+	}
 }
 
 // ObserveRequest records one request. Duration is clamped to zero if negative.
@@ -61,6 +73,59 @@ func (m *Metrics) ObserveRequest(route, method string, status int, duration time
 	m.mu.Unlock()
 }
 
+// ObserveReconciliation records one full reconciliation cycle with a bounded
+// success/error result label and its duration.
+func (m *Metrics) ObserveReconciliation(success bool, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	result := operationResult(success)
+	m.mu.Lock()
+	if m.reconciliations == nil {
+		m.reconciliations = make(map[string]operationStats)
+	}
+	m.reconciliations[result] = observeOperation(m.reconciliations[result], duration)
+	m.mu.Unlock()
+}
+
+// ObserveScheduling records one scheduling decision with a bounded
+// success/error result label and its duration.
+func (m *Metrics) ObserveScheduling(success bool, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	result := operationResult(success)
+	m.mu.Lock()
+	if m.scheduling == nil {
+		m.scheduling = make(map[string]operationStats)
+	}
+	m.scheduling[result] = observeOperation(m.scheduling[result], duration)
+	m.mu.Unlock()
+}
+
+func operationResult(success bool) string {
+	if success {
+		return "success"
+	}
+	return "error"
+}
+
+func observeOperation(stats operationStats, duration time.Duration) operationStats {
+	seconds := duration.Seconds()
+	if seconds < 0 {
+		seconds = 0
+	}
+	stats.count++
+	stats.duration += seconds
+	for i, bound := range durationBuckets {
+		if seconds <= bound {
+			stats.buckets[i]++
+		}
+	}
+	stats.buckets[len(durationBuckets)]++
+	return stats
+}
+
 // Handler returns the Prometheus text exposition endpoint for this registry.
 func (m *Metrics) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -82,9 +147,17 @@ func (m *Metrics) Prometheus() string {
 	m.mu.RLock()
 	rows := make([]requestLabels, 0, len(m.requests))
 	statsByLabels := make(map[requestLabels]requestStats, len(m.requests))
+	reconciliations := make(map[string]operationStats, len(m.reconciliations))
+	scheduling := make(map[string]operationStats, len(m.scheduling))
 	for labels, stats := range m.requests {
 		rows = append(rows, labels)
 		statsByLabels[labels] = stats
+	}
+	for result, stats := range m.reconciliations {
+		reconciliations[result] = stats
+	}
+	for result, stats := range m.scheduling {
+		scheduling[result] = stats
 	}
 	m.mu.RUnlock()
 	sort.Slice(rows, func(i, j int) bool {
@@ -112,7 +185,31 @@ func (m *Metrics) Prometheus() string {
 		fmt.Fprintf(&out, "atomik_http_request_duration_seconds_sum%s %s\n", labels.prometheus(), strconv.FormatFloat(stats.duration, 'g', -1, 64))
 		fmt.Fprintf(&out, "atomik_http_request_duration_seconds_count%s %d\n", labels.prometheus(), stats.count)
 	}
+	writeOperationMetrics(&out, "atomik_reconciliations_total", "Number of completed reconciliation cycles.", "atomik_reconciliation_duration_seconds", "Reconciliation cycle duration in seconds.", reconciliations)
+	writeOperationMetrics(&out, "atomik_scheduling_decisions_total", "Number of completed scheduling decisions.", "atomik_scheduling_decision_duration_seconds", "Scheduling decision duration in seconds.", scheduling)
 	return out.String()
+}
+
+func writeOperationMetrics(out *strings.Builder, counterName, counterHelp, histogramName, histogramHelp string, operations map[string]operationStats) {
+	fmt.Fprintf(out, "# HELP %s %s\n", counterName, counterHelp)
+	fmt.Fprintf(out, "# TYPE %s counter\n", counterName)
+	fmt.Fprintf(out, "# HELP %s %s\n", histogramName, histogramHelp)
+	fmt.Fprintf(out, "# TYPE %s histogram\n", histogramName)
+	for _, result := range []string{"error", "success"} {
+		stats, ok := operations[result]
+		if !ok {
+			continue
+		}
+		labels := `{result="` + result + `"}`
+		fmt.Fprintf(out, "%s%s %d\n", counterName, labels, stats.count)
+		for i, bound := range durationBuckets {
+			bucketLabels := `{result="` + result + `",le="` + strconv.FormatFloat(bound, 'f', -1, 64) + `"}`
+			fmt.Fprintf(out, "%s_bucket%s %d\n", histogramName, bucketLabels, stats.buckets[i])
+		}
+		fmt.Fprintf(out, "%s_bucket{result=\"%s\",le=\"+Inf\"} %d\n", histogramName, result, stats.buckets[len(durationBuckets)])
+		fmt.Fprintf(out, "%s_sum%s %s\n", histogramName, labels, strconv.FormatFloat(stats.duration, 'g', -1, 64))
+		fmt.Fprintf(out, "%s_count%s %d\n", histogramName, labels, stats.count)
+	}
 }
 
 func (l requestLabels) prometheus() string {

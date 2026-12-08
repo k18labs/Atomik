@@ -92,3 +92,39 @@ func TestMethodAndStatusNormalizationAreBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPlaneMetricsHaveBoundedResultsAndDurations(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveReconciliation(true, 25*time.Millisecond)
+	m.ObserveReconciliation(false, 15*time.Second)
+	m.ObserveScheduling(true, -time.Second)
+	m.ObserveScheduling(false, 2*time.Second)
+	output := m.Prometheus()
+	for _, want := range []string{
+		`atomik_reconciliations_total{result="success"} 1`,
+		`atomik_reconciliations_total{result="error"} 1`,
+		`atomik_reconciliation_duration_seconds_count{result="success"} 1`,
+		`atomik_reconciliation_duration_seconds_bucket{result="error",le="+Inf"} 1`,
+		`atomik_scheduling_decisions_total{result="success"} 1`,
+		`atomik_scheduling_decisions_total{result="error"} 1`,
+		`atomik_scheduling_decision_duration_seconds_sum{result="success"} 0`,
+		`atomik_scheduling_decision_duration_seconds_count{result="error"} 1`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("Prometheus output missing %q:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "atom_id") || strings.Contains(output, "namespace") || strings.Contains(output, "success=true") {
+		t.Fatalf("control-plane metrics included an unbounded label:\n%s", output)
+	}
+}
+
+func TestZeroValueMetricsAcceptControlPlaneObservations(t *testing.T) {
+	var m Metrics
+	m.ObserveReconciliation(true, time.Millisecond)
+	m.ObserveScheduling(false, time.Second)
+	output := m.Prometheus()
+	if !strings.Contains(output, `atomik_reconciliations_total{result="success"} 1`) || !strings.Contains(output, `atomik_scheduling_decisions_total{result="error"} 1`) {
+		t.Fatalf("zero-value metrics did not record observations:\n%s", output)
+	}
+}

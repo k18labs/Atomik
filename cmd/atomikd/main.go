@@ -20,6 +20,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/logstore"
+	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
@@ -114,7 +115,8 @@ func run(args []string) error {
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
 	)
-	reconciler := controller.New(store, nativeRuntime)
+	metrics := observability.NewMetrics()
+	reconciler := controller.New(store, nativeRuntime, controller.WithMetrics(metrics))
 	// Bind first so a second daemon cannot adopt workloads and then stop them
 	// when it discovers the management address is already in use.
 	listener, err := listenAndReconcile(*listen, func() error {
@@ -130,7 +132,7 @@ func run(args []string) error {
 	defer listener.Close()
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           api.New(store, credentials, reconciler).Handler(),
+		Handler:           api.NewWithMetrics(store, credentials, metrics, reconciler).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

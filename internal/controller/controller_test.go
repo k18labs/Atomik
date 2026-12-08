@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
@@ -110,14 +111,44 @@ func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{processes: make(map[string]native.ProcessStatus), logs: make(map[string]native.LogOutput)}
 }
 
-func newTestController(store Store, runtime Runtime) *Controller {
-	c := New(store, runtime)
+func newTestController(store Store, runtime Runtime, options ...Option) *Controller {
+	c := New(store, runtime, options...)
 	c.nodeProvider = func() (scheduler.Node, error) {
 		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
 			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
 			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}, Labels: map[string]string{"mode": "standalone"}}, nil
 	}
 	return c
+}
+
+func TestReconciliationAndSchedulingMetricsAreBoundedAndShared(t *testing.T) {
+	metrics := observability.NewMetrics()
+	store, runtime := newMemoryStore(testAtom()), newFakeRuntime()
+	c := newTestController(store, runtime, WithMetrics(metrics))
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	output := metrics.Prometheus()
+	for _, want := range []string{
+		`atomik_reconciliations_total{result="success"} 1`,
+		`atomik_scheduling_decisions_total{result="success"} 1`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestFailedReconciliationMetricUsesFixedResultLabel(t *testing.T) {
+	metrics := observability.NewMetrics()
+	c := New(nil, nil, WithMetrics(metrics))
+	if err := c.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("ReconcileOnce() with missing dependencies succeeded")
+	}
+	output := metrics.Prometheus()
+	if !strings.Contains(output, `atomik_reconciliations_total{result="error"} 1`) {
+		t.Fatalf("failed reconciliation was not counted:\n%s", output)
+	}
 }
 
 func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (native.Prepared, error) {
