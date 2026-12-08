@@ -48,6 +48,25 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	}
 }
 
+func FuzzParseManifest(f *testing.F) {
+	f.Add(validManifest)
+	f.Add("[atom]\nname = [\n")
+	f.Add("schema_version = 999\n[atom]\nname = \"x\"\n")
+	f.Add("[atom]\nname = \"backend\"\nruntime = \"native\"\nartifact = \"./app\"\nreplicas = 1\n[resources]\ncpu_millicores=1\nmemory_bytes=1\n[security]\nisolation=\"trusted\"\nunknown_key=\"value\"\n")
+	f.Fuzz(func(t *testing.T, input string) {
+		if len(input) > 1<<20 {
+			t.Skip()
+		}
+		result, err := Parse(strings.NewReader(input))
+		if err != nil {
+			return
+		}
+		if result.Spec.Name == "" || result.Spec.Namespace == "" || result.Spec.Replicas < 1 || result.Spec.SchemaVersion != domain.CurrentSchemaVersion {
+			t.Fatalf("Parse accepted a manifest with invalid core fields: %#v", result.Spec)
+		}
+	})
+}
+
 func TestParseSeparatesPlacementRequestsFromEnforcedLimits(t *testing.T) {
 	manifest := validManifest + `
 [resources.limits]

@@ -85,6 +85,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add standalone reservation and node-health gauges with fixed labels; native reservation gauges are advisory placement values, not enforcement evidence.
 - [x] Add append-only actor-attributed audit records for API admission decisions and an admin-only listing endpoint.
 - [ ] Audit scheduler placement and distributed agent policy decisions.
+- [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.
 - [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.
