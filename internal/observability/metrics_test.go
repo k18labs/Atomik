@@ -128,3 +128,23 @@ func TestZeroValueMetricsAcceptControlPlaneObservations(t *testing.T) {
 		t.Fatalf("zero-value metrics did not record observations:\n%s", output)
 	}
 }
+
+func TestStandaloneReservationAndNodeHealthGauges(t *testing.T) {
+	m := NewMetrics()
+	m.SetStandaloneState(true, [3]int64{4000, 8 * 1024 * 1024, 4096}, [3]int64{500, 1024, 2}, 3)
+	output := m.Prometheus()
+	for _, want := range []string{
+		"atomik_standalone_node_online 1",
+		`atomik_standalone_resource_capacity{resource="cpu_millicores"} 4000`,
+		`atomik_standalone_resource_reserved{resource="memory_bytes"} 1024`,
+		`atomik_standalone_reservations 3`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("standalone metrics missing %q:\n%s", want, output)
+		}
+	}
+	m.SetStandaloneState(false, [3]int64{}, [3]int64{}, 0)
+	if !strings.Contains(m.Prometheus(), "atomik_standalone_node_online 0") {
+		t.Fatal("offline state was not reflected")
+	}
+}

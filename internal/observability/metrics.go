@@ -38,6 +38,16 @@ type Metrics struct {
 	requests        map[requestLabels]requestStats
 	reconciliations map[string]operationStats
 	scheduling      map[string]operationStats
+	standalone      standaloneStats
+}
+
+// standaloneStats contains only bounded, single-node capacity and health data.
+type standaloneStats struct {
+	available bool
+	online    bool
+	capacity  [3]int64
+	reserved  [3]int64
+	count     int64
 }
 
 // NewMetrics constructs an empty request metrics registry.
@@ -103,6 +113,18 @@ func (m *Metrics) ObserveScheduling(success bool, duration time.Duration) {
 	m.mu.Unlock()
 }
 
+// SetStandaloneState publishes the latest local node health and reservation
+// snapshot. Resource values are gauges, not claims that native limits are
+// enforced by the runtime.
+func (m *Metrics) SetStandaloneState(online bool, capacity, reserved [3]int64, count int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.standalone = standaloneStats{available: true, online: online, capacity: capacity, reserved: reserved, count: count}
+	m.mu.Unlock()
+}
+
 func operationResult(success bool) string {
 	if success {
 		return "success"
@@ -149,6 +171,7 @@ func (m *Metrics) Prometheus() string {
 	statsByLabels := make(map[requestLabels]requestStats, len(m.requests))
 	reconciliations := make(map[string]operationStats, len(m.reconciliations))
 	scheduling := make(map[string]operationStats, len(m.scheduling))
+	standalone := m.standalone
 	for labels, stats := range m.requests {
 		rows = append(rows, labels)
 		statsByLabels[labels] = stats
@@ -187,6 +210,20 @@ func (m *Metrics) Prometheus() string {
 	}
 	writeOperationMetrics(&out, "atomik_reconciliations_total", "Number of completed reconciliation cycles.", "atomik_reconciliation_duration_seconds", "Reconciliation cycle duration in seconds.", reconciliations)
 	writeOperationMetrics(&out, "atomik_scheduling_decisions_total", "Number of completed scheduling decisions.", "atomik_scheduling_decision_duration_seconds", "Scheduling decision duration in seconds.", scheduling)
+	if standalone.available {
+		online := 0
+		if standalone.online {
+			online = 1
+		}
+		fmt.Fprintf(&out, "# HELP atomik_standalone_node_online Whether the local standalone node is available to schedule workloads.\n# TYPE atomik_standalone_node_online gauge\natomik_standalone_node_online %d\n", online)
+		out.WriteString("# HELP atomik_standalone_resource_capacity Local node capacity by resource.\n# TYPE atomik_standalone_resource_capacity gauge\n")
+		out.WriteString("# HELP atomik_standalone_resource_reserved Locally reserved workload resources; native resource enforcement is platform-dependent.\n# TYPE atomik_standalone_resource_reserved gauge\n")
+		for i, resource := range []string{"cpu_millicores", "memory_bytes", "pids"} {
+			fmt.Fprintf(&out, "atomik_standalone_resource_capacity{resource=\"%s\"} %d\n", resource, standalone.capacity[i])
+			fmt.Fprintf(&out, "atomik_standalone_resource_reserved{resource=\"%s\"} %d\n", resource, standalone.reserved[i])
+		}
+		fmt.Fprintf(&out, "# HELP atomik_standalone_reservations Number of active local workload reservations.\n# TYPE atomik_standalone_reservations gauge\natomik_standalone_reservations %d\n", standalone.count)
+	}
 	return out.String()
 }
 

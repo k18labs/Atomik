@@ -82,7 +82,8 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add bounded HTTP request metrics and append-only actor-attributed audit records for deploy, stop, scale, and rollback.
 - [x] Add bounded reconciliation and scheduling counters with duration histograms to the shared Prometheus registry.
 - [x] Add a readiness endpoint that distinguishes process liveness from state-store and credential readiness.
-- [ ] Add reservation and node-health metrics plus audit records for policy decisions.
+- [x] Add standalone reservation and node-health gauges with fixed labels; native reservation gauges are advisory placement values, not enforcement evidence.
+- [ ] Add append-only audit records for admission and scheduling policy decisions.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.
 - [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.

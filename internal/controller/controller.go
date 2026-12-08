@@ -297,6 +297,16 @@ func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
 		slog.Warn("local scheduling capacity unavailable", "error", nodeErr)
 	}
 	reservations := c.currentReservations(atoms)
+	if c.metrics != nil {
+		var reserved [3]int64
+		for _, reservation := range reservations {
+			reserved[0] = metricSaturatingAdd(reserved[0], reservation.Resources.CPUMilli)
+			reserved[1] = metricSaturatingAdd(reserved[1], reservation.Resources.MemoryBytes)
+			reserved[2] = metricSaturatingAdd(reserved[2], reservation.Resources.PIDs)
+		}
+		capacity := [3]int64{node.Capacity.CPUMilli, node.Capacity.MemoryBytes, node.Capacity.PIDs}
+		c.metrics.SetStandaloneState(nodeErr == nil && node.Online, capacity, reserved, int64(len(reservations)))
+	}
 	for i := range atoms {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
@@ -342,6 +352,13 @@ func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func metricSaturatingAdd(a, b int64) int64 {
+	if b > 0 && a > int64(^uint64(0)>>1)-b {
+		return int64(^uint64(0) >> 1)
+	}
+	return a + b
 }
 
 func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, startup bool, planned map[int]bool, pending map[int]string) error {

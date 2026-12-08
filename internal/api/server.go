@@ -290,7 +290,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
-				"reconciliation_metrics": true, "scheduling_metrics": true, "readiness": true,
+				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true,
 			},
 		})
 	case path == "/v1/audit":
