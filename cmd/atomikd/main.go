@@ -18,7 +18,9 @@ import (
 
 	"github.com/k18labs/atomik/internal/api"
 	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -78,14 +80,18 @@ func run(args []string) error {
 	}
 	defer store.Close()
 
+	nativeRuntime := native.New()
+	reconciler := controller.New(store, nativeRuntime)
+
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
+		_ = nativeRuntime.Close()
 		return fmt.Errorf("listen on local API: %w", err)
 	}
 	defer listener.Close()
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           api.New(store, credentials).Handler(),
+		Handler:           api.New(store, credentials, reconciler).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -93,7 +99,8 @@ func run(args []string) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	controllerDone := make(chan error, 1)
+	go func() { controllerDone <- reconciler.Run(ctx) }()
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("local API listening", "address", listener.Addr().String(), "mode", mode)
@@ -101,20 +108,32 @@ func run(args []string) error {
 	}()
 	select {
 	case err := <-errCh:
+		stop()
+		controllerErr := <-controllerDone
+		runtimeErr := nativeRuntime.Close()
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			err = nil
+		} else if err != nil {
+			err = fmt.Errorf("serve local API: %w", err)
 		}
-		return fmt.Errorf("serve local API: %w", err)
+		return errors.Join(err, controllerErr, runtimeErr)
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("graceful API shutdown: %w", err)
+		shutdownErr := server.Shutdown(shutdownCtx)
+		cancel()
+		stop()
+		controllerErr := <-controllerDone
+		runtimeErr := nativeRuntime.Close()
+		if shutdownErr != nil {
+			shutdownErr = fmt.Errorf("graceful API shutdown: %w", shutdownErr)
 		}
-		if err := <-errCh; !errors.Is(err, http.ErrServerClosed) && err != nil {
-			return fmt.Errorf("serve local API: %w", err)
+		serveErr := <-errCh
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		} else if serveErr != nil {
+			serveErr = fmt.Errorf("serve local API: %w", serveErr)
 		}
-		return nil
+		return errors.Join(shutdownErr, serveErr, controllerErr, runtimeErr)
 	}
 }
 

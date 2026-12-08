@@ -1,0 +1,209 @@
+package admission
+
+import (
+	"errors"
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/k18labs/atomik/internal/domain"
+)
+
+func nativeSpec() domain.AtomSpec {
+	return domain.AtomSpec{
+		SchemaVersion: domain.CurrentSchemaVersion,
+		Name:          "backend",
+		Runtime:       domain.RuntimeNative,
+		Artifact:      "/usr/local/bin/backend",
+		Replicas:      2,
+		Resources:     domain.ResourceRequest{CPUMilli: 2000, MemoryBytes: 512 << 20, PIDs: 100},
+		Security:      domain.SecurityContract{Isolation: domain.IsolationTrusted},
+	}
+}
+
+func TestValidateNativeSpecAndReportsUnenforcedRequests(t *testing.T) {
+	result, err := Validate(nativeSpec(), NativeCapabilities())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Spec.Namespace != "default" {
+		t.Fatalf("default namespace = %q", result.Spec.Namespace)
+	}
+	if result.ReadinessBlocked {
+		t.Fatal("ordinary native spec should not be blocked from readiness")
+	}
+	if result.Spec.Restart.Mode != "on-failure" || result.Spec.Restart.MaxRetries != 3 || result.Spec.Deployment.Strategy != "rolling" {
+		t.Fatalf("lifecycle defaults not applied: restart=%#v deployment=%#v", result.Spec.Restart, result.Spec.Deployment)
+	}
+	if len(result.Conditions) != 3 || result.Conditions[0].Reason != "CPURequestNotEnforced" || result.Conditions[1].Reason != "MemoryRequestNotEnforced" || result.Conditions[2].Reason != "PIDRequestNotEnforced" {
+		t.Fatalf("native resource requests must remain clearly degraded: %#v", result.Conditions)
+	}
+}
+
+func TestValidateRejectsUnsupportedRuntimeAndIsolation(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+		code   Code
+		field  string
+	}{
+		{"runtime", func(s *domain.AtomSpec) { s.Runtime = domain.RuntimeOCI }, CodeUnsupportedRuntime, "runtime"},
+		{"isolation", func(s *domain.AtomSpec) { s.Security.Isolation = domain.IsolationRestricted }, CodeUnsupportedCapability, "security.isolation"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			tc.mutate(&spec)
+			_, err := Validate(spec, NativeCapabilities())
+			var admissionErr *Error
+			if !errors.As(err, &admissionErr) || admissionErr.Code != tc.code || admissionErr.Field != tc.field {
+				t.Fatalf("Validate() error = %#v, want %s on %s", err, tc.code, tc.field)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsRequiredUnavailableProvidersAndSignatureVerification(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+		field  string
+	}{
+		{"memory provider", func(s *domain.AtomSpec) { s.Security.MemoryProvider = "memguard"; s.Security.MemoryRequired = true }, "security.memory.provider"},
+		{"network provider", func(s *domain.AtomSpec) { s.Network.Provider = "vnet"; s.Network.Required = true }, "network.provider"},
+		{"network security provider", func(s *domain.AtomSpec) { s.Security.NetworkProvider = "vnet"; s.Security.NetworkRequired = true }, "network.provider"},
+		{"signature verifier", func(s *domain.AtomSpec) {
+			s.Security.VerifySignature = true
+			s.Digest = "sha256:" + strings.Repeat("a", 64)
+		}, "security.verify_signature"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			tc.mutate(&spec)
+			_, err := Validate(spec, NativeCapabilities())
+			var admissionErr *Error
+			if !errors.As(err, &admissionErr) || admissionErr.Code != CodeUnsupportedCapability || admissionErr.Field != tc.field {
+				t.Fatalf("Validate() error = %#v, want unsupported capability on %s", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestValidateReportsOptionalProviderDegradation(t *testing.T) {
+	spec := nativeSpec()
+	spec.Security.MemoryProvider = "memguard"
+	spec.Security.MemoryProfile = "hardened"
+	spec.Network.Provider = "vnet"
+	spec.Network.Network = "production"
+	result, err := Validate(spec, NativeCapabilities())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Conditions) != 5 {
+		t.Fatalf("want three resource and two optional-provider conditions, got %#v", result.Conditions)
+	}
+	if result.Conditions[0].Reason != "OptionalMemoryProviderUnavailable" || result.Conditions[1].Reason != "OptionalNetworkProviderUnavailable" {
+		t.Fatalf("provider degradation is missing or misordered: %#v", result.Conditions)
+	}
+}
+
+func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
+	spec := nativeSpec()
+	spec.Network.Provider = "vnet"
+	spec.Network.Bonds = []domain.Bond{{Source: "backend", Destination: "database", Protocol: "tcp", Ports: []uint16{5432}}}
+	result, err := Validate(spec, NativeCapabilities())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.ReadinessBlocked {
+		t.Fatal("unenforced Bond must block Ready")
+	}
+	if len(result.Conditions) != 5 || result.Conditions[1].Type != "NetworkPolicyEnforced" || result.Conditions[1].Status != "False" {
+		t.Fatalf("expected explicit pending Bond enforcement condition: %#v", result.Conditions)
+	}
+
+	caps := NativeCapabilities()
+	caps.NetworkProviders["vnet"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"tcp": true}}
+	result, err = Validate(spec, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ReadinessBlocked {
+		t.Fatalf("advertised supported and enforced Bond should not block readiness: %#v", result.Conditions)
+	}
+
+	spec.Network.Required = true
+	caps.NetworkProviders["vnet"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"udp": true}}
+	if _, err := Validate(spec, caps); err == nil || !IsCode(err, CodeUnsupportedCapability) {
+		t.Fatalf("required unsupported Bond protocol should reject admission, got %v", err)
+	}
+}
+
+func TestValidateRejectsInvalidBondAndResourceFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+		field  string
+	}{
+		{"zero cpu", func(s *domain.AtomSpec) { s.Resources.CPUMilli = 0 }, "resources.cpu_millicores"},
+		{"oversized memory", func(s *domain.AtomSpec) { s.Resources.MemoryBytes = maxMemoryRequest + 1 }, "resources.memory_bytes"},
+		{"unsupported bond protocol", func(s *domain.AtomSpec) {
+			s.Network.Bonds = []domain.Bond{{Source: "frontend", Destination: "backend", Protocol: "icmp", Ports: []uint16{1}}}
+		}, "network.bonds[0].protocol"},
+		{"zero bond port", func(s *domain.AtomSpec) {
+			s.Network.Bonds = []domain.Bond{{Source: "frontend", Destination: "backend", Protocol: "tcp", Ports: []uint16{0}}}
+		}, "network.bonds[0].ports"},
+		{"bad artifact digest", func(s *domain.AtomSpec) { s.Digest = "sha256:bad" }, "digest"},
+		{"missing signature digest", func(s *domain.AtomSpec) { s.Security.VerifySignature = true }, "digest"},
+		{"unknown isolation enum", func(s *domain.AtomSpec) { s.Security.Isolation = "none" }, "security.isolation"},
+		{"memory profile without provider", func(s *domain.AtomSpec) { s.Security.MemoryProfile = "hardened" }, "security.memory.profile"},
+		{"invalid environment key", func(s *domain.AtomSpec) { s.Environment = map[string]string{"BAD-KEY": "value"} }, "environment"},
+		{"duplicate provider allowlist entry", func(s *domain.AtomSpec) { s.Security.AllowedProviders = []string{"vnet", "vnet"} }, "security.allowed_providers"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			tc.mutate(&spec)
+			_, err := Validate(spec, NativeCapabilities())
+			var admissionErr *Error
+			if !errors.As(err, &admissionErr) || admissionErr.Code != CodeInvalidSpec || admissionErr.Field != tc.field {
+				t.Fatalf("Validate() error = %#v, want invalid spec on %s", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestValidatePlacementConstraints(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+	}{
+		{"unsupported architecture", func(s *domain.AtomSpec) { s.Placement.Architectures = []string{"riscv64"} }},
+		{"duplicate architectures", func(s *domain.AtomSpec) { s.Placement.Architectures = []string{"amd64", "amd64"} }},
+		{"empty selector key", func(s *domain.AtomSpec) { s.Placement.NodeSelector = map[string]string{"": "value"} }},
+		{"empty selector value", func(s *domain.AtomSpec) { s.Placement.NodeSelector = map[string]string{"kubernetes.io/arch": " "} }},
+		{"invalid selector key", func(s *domain.AtomSpec) { s.Placement.NodeSelector = map[string]string{"invalid//key": "value"} }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			tc.mutate(&spec)
+			_, err := Validate(spec, NativeCapabilities())
+			var admissionErr *Error
+			if !errors.As(err, &admissionErr) || admissionErr.Code != CodeInvalidSpec || !strings.HasPrefix(admissionErr.Field, "placement") {
+				t.Fatalf("Validate() error = %#v, want placement invalid error", err)
+			}
+		})
+	}
+	spec := nativeSpec()
+	spec.Placement.Architectures = []string{"amd64", "arm64"}
+	spec.Placement.NodeSelector = map[string]string{"kubernetes.io/arch": "amd64"}
+	result, err := Validate(spec, NativeCapabilities())
+	if err != nil {
+		t.Fatalf("valid placement rejected: %v", err)
+	}
+	if !maps.Equal(result.Spec.Placement.NodeSelector, spec.Placement.NodeSelector) {
+		t.Fatalf("selector changed: %#v", result.Spec.Placement.NodeSelector)
+	}
+}

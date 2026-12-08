@@ -31,28 +31,37 @@ const (
 // AtomSpec is immutable desired workload configuration. Runtime is explicit so
 // an unsupported provider can be rejected instead of guessed or downgraded.
 type AtomSpec struct {
-	SchemaVersion int                `json:"schema_version"`
-	Name          string             `json:"name"`
-	Namespace     string             `json:"namespace,omitempty"`
-	Runtime       RuntimeKind        `json:"runtime"`
-	Artifact      string             `json:"artifact"`
-	Replicas      int                `json:"replicas"`
-	Resources     ResourceRequest    `json:"resources"`
-	Security      SecurityContract   `json:"security"`
-	Health        HealthCheck        `json:"health,omitempty"`
-	Restart       RestartPolicy      `json:"restart,omitempty"`
-	Network       NetworkRequirement `json:"network,omitempty"`
-	Deployment    DeploymentPolicy   `json:"deployment,omitempty"`
-	Environment   map[string]string  `json:"environment,omitempty"`
-	Args          []string           `json:"args,omitempty"`
-	WorkingDir    string             `json:"working_dir,omitempty"`
-	Digest        string             `json:"digest,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	Name          string               `json:"name"`
+	Namespace     string               `json:"namespace,omitempty"`
+	Runtime       RuntimeKind          `json:"runtime"`
+	Artifact      string               `json:"artifact"`
+	Replicas      int                  `json:"replicas"`
+	Resources     ResourceRequest      `json:"resources"`
+	Placement     PlacementConstraints `json:"placement,omitempty"`
+	Security      SecurityContract     `json:"security"`
+	Health        HealthCheck          `json:"health,omitempty"`
+	Restart       RestartPolicy        `json:"restart,omitempty"`
+	Network       NetworkRequirement   `json:"network,omitempty"`
+	Deployment    DeploymentPolicy     `json:"deployment,omitempty"`
+	Environment   map[string]string    `json:"environment,omitempty"`
+	Args          []string             `json:"args,omitempty"`
+	WorkingDir    string               `json:"working_dir,omitempty"`
+	Digest        string               `json:"digest,omitempty"`
 }
 
 type ResourceRequest struct {
 	CPUMilli    int64 `json:"cpu_millicores"`
 	MemoryBytes int64 `json:"memory_bytes"`
 	PIDs        int64 `json:"pids,omitempty"`
+}
+
+// PlacementConstraints narrows the nodes on which a workload may run. An
+// empty constraint means that any otherwise eligible supported node may run it.
+type PlacementConstraints struct {
+	Architectures        []string          `json:"architectures,omitempty"`
+	NodeSelector         map[string]string `json:"node_selector,omitempty"`
+	SpreadFailureDomains bool              `json:"spread_failure_domains,omitempty"`
 }
 
 type SecurityContract struct {

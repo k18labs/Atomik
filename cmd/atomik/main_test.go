@@ -65,6 +65,21 @@ func TestPlanStatesNativeEnforcementLimitsHonestly(t *testing.T) {
 	}
 }
 
+func TestPlanReportsReadinessBlockForUnenforcedBonds(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "bonds.toml")
+	contents := cliManifest + "\n[network]\n[[network.bonds]]\nsource = \"frontend\"\ndestination = \"backend\"\nprotocol = \"tcp\"\nports = [8080]\n"
+	if err := os.WriteFile(manifest, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"plan", manifest}, &out, &errOut); code != 0 {
+		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Readiness blocked: requested Bonds policy is not enforced.") {
+		t.Fatalf("plan did not report readiness block: %s", out.String())
+	}
+}
+
 func TestDeployUsesBearerAndDoesNotPrintManifestSecrets(t *testing.T) {
 	const token = "atk_cli-test-token"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

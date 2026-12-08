@@ -8,7 +8,7 @@ The architecture and requirements live in [`DESIGN.md`](DESIGN.md). The implemen
 
 ## Current status
 
-Atomik is under active development. The current code provides strict manifest validation, local bearer-token identities, SQLite desired-state/revision storage, a loopback-only authenticated API, and a trusted native process adapter. The API can record and inspect desired deployments; the daemon does not yet reconcile them into running workloads. Distributed agents, hard resource enforcement, rollout/rollback, and OCI/WASI runtimes are not implemented yet. The native adapter is not yet wired to the management API.
+Atomik is under active development. The standalone daemon now reconciles desired replicas to trusted native host processes, schedules them against local capacity, and exposes authenticated deployment inspection and bounded replica logs. It does not provide sandbox isolation or hard CPU/memory enforcement, health probes, rolling updates, scale/rollback controls, distributed agents, or OCI/WASI runtimes. Native processes run with the daemon user's privileges.
 
 Until the standalone lifecycle and documented release gates are complete, treat the project as experimental and do not use it to protect hostile workloads.
 
@@ -20,7 +20,7 @@ go run ./cmd/atomik init
 go run ./cmd/atomikd standalone
 ```
 
-In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, and `atomik atoms list`. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
+In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, `atomik atoms list`, `atomik inspect <id|namespace/name>`, and `atomik logs <id|namespace/name>`. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
 
 ## Design goals
 

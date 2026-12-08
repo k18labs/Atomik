@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -122,6 +124,17 @@ func newTestServer(t *testing.T, role auth.Role, namespace string) (*Server, str
 	return New(store, manager), token, store
 }
 
+type fakeProcesses struct {
+	called   bool
+	replica  int
+	tailSize int
+}
+
+func (f *fakeProcesses) SnapshotReplica(_ context.Context, atomID string, replica, tailSize int) (controller.ProcessSnapshot, error) {
+	f.called, f.replica, f.tailSize = true, replica, tailSize
+	return controller.ProcessSnapshot{AtomID: atomID, Replica: replica, Logs: native.LogOutput{Stdout: "safe output", Stderr: "safe error", Limit: tailSize}}, nil
+}
+
 func request(server *Server, method, target, token, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
 	if token != "" {
@@ -133,6 +146,44 @@ func request(server *Server, method, target, token, body string) *httptest.Respo
 	w := httptest.NewRecorder()
 	server.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestDeploymentLogsRequireNamespaceReadAndCapTail(t *testing.T) {
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := manager.Create("viewer", auth.RoleViewer, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeStore()
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processes := &fakeProcesses{}
+	server := New(store, manager, processes)
+	w := request(server, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID+"/logs?replica=2&tail=999999", token, "")
+	if w.Code != http.StatusBadRequest || processes.called {
+		t.Fatalf("oversized tail status=%d called=%t body=%s", w.Code, processes.called, w.Body.String())
+	}
+	w = request(server, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID+"/logs?replica=2&tail=1024", token, "")
+	if w.Code != http.StatusOK || !processes.called || processes.replica != 2 || processes.tailSize != 1024 {
+		t.Fatalf("logs status=%d provider=%#v body=%s", w.Code, processes, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "do-not-return") {
+		t.Fatalf("logs endpoint exposed environment secret: %s", w.Body.String())
+	}
+	_, otherToken, err := manager.Create("other", auth.RoleViewer, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	processes.called = false
+	w = request(server, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID+"/logs", otherToken, "")
+	if w.Code != http.StatusForbidden || processes.called {
+		t.Fatalf("cross-namespace logs status=%d provider-called=%t", w.Code, processes.called)
+	}
 }
 
 func validSpec() domain.AtomSpec {
@@ -210,6 +261,102 @@ func TestCreateListGetAndRevisionResponsesRedactEnvironment(t *testing.T) {
 	revs := request(s, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID+"/revisions", token, "")
 	if revs.Code != http.StatusOK || strings.Contains(revs.Body.String(), "do-not-return") || !strings.Contains(revs.Body.String(), "[REDACTED]") {
 		t.Fatalf("revision response status=%d body=%s", revs.Code, revs.Body.String())
+	}
+}
+
+func TestCreatePersistsAdmissionDegradationAndBlocksReadinessForUnenforcedBonds(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	spec := validSpec()
+	spec.Security.MemoryProvider = "memguard"
+	spec.Network.Provider = "vnet"
+	spec.Network.Bonds = []domain.Bond{{Source: "api", Destination: "database", Protocol: "tcp", Ports: []uint16{5432}}}
+	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(s, http.MethodPost, "/v1/deployments", token, string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+	}
+	var created domain.Atom
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Status.Phase != domain.PhasePending || created.Status.Reason != "NetworkPolicyEnforcementPending" {
+		t.Fatalf("unenforced Bond must persist pending readiness state: %#v", created.Status)
+	}
+	reasons := map[string]bool{}
+	for _, condition := range created.Status.Conditions {
+		reasons[condition.Reason] = true
+	}
+	for _, reason := range []string{"OptionalMemoryProviderUnavailable", "OptionalNetworkProviderUnavailable", "BondPolicyNotEnforced"} {
+		if !reasons[reason] {
+			t.Fatalf("admission condition %q was not persisted: %#v", reason, created.Status.Conditions)
+		}
+	}
+	if created.Spec.Namespace != "default" || created.Spec.Restart.Mode != "on-failure" || created.Spec.Deployment.Strategy != "rolling" {
+		t.Fatalf("normalized spec was not persisted: %#v", created.Spec)
+	}
+}
+
+func TestCreateRejectsRequiredCapabilitiesWithTypedSafeErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+		code   string
+	}{
+		{"restricted native isolation", func(s *domain.AtomSpec) { s.Security.Isolation = domain.IsolationRestricted }, "unsupported_capability"},
+		{"required network", func(s *domain.AtomSpec) { s.Network.Provider = "vnet"; s.Network.Required = true }, "unsupported_capability"},
+		{"required memory provider", func(s *domain.AtomSpec) { s.Security.MemoryProvider = "memguard"; s.Security.MemoryRequired = true }, "unsupported_capability"},
+		{"required signature verification", func(s *domain.AtomSpec) {
+			s.Security.VerifySignature = true
+			s.Digest = "sha256:" + strings.Repeat("a", 64)
+		}, "unsupported_capability"},
+		{"runtime unavailable", func(s *domain.AtomSpec) { s.Runtime = domain.RuntimeOCI }, "unsupported_runtime"},
+		{"architecture invalid", func(s *domain.AtomSpec) { s.Placement.Architectures = []string{"riscv64"} }, "invalid_spec"},
+		{"architecture duplicate", func(s *domain.AtomSpec) { s.Placement.Architectures = []string{"amd64", "amd64"} }, "invalid_spec"},
+		{"selector key empty", func(s *domain.AtomSpec) { s.Placement.NodeSelector = map[string]string{"": "node"} }, "invalid_spec"},
+		{"selector value empty", func(s *domain.AtomSpec) { s.Placement.NodeSelector = map[string]string{"node.k18.io/pool": " "} }, "invalid_spec"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+			spec := validSpec()
+			tc.mutate(&spec)
+			body, err := json.Marshal(createDeploymentRequest{Spec: spec})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := request(s, http.MethodPost, "/v1/deployments", token, string(body))
+			if w.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+			}
+			var envelope errorEnvelope
+			if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.Error.Code != tc.code {
+				t.Fatalf("error code = %q, want %q (%s)", envelope.Error.Code, tc.code, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), "modernc") || strings.Contains(w.Body.String(), "internal/") {
+				t.Fatalf("admission error exposed implementation detail: %s", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestCreateRejectsProviderAllowlistPolicyViolation(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	spec := validSpec()
+	spec.Security.AllowedProviders = []string{"vnet"}
+	spec.Security.MemoryProvider = "memguard"
+	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(s, http.MethodPost, "/v1/deployments", token, string(body))
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), `"code":"policy_violation"`) {
+		t.Fatalf("policy violation mapping: %d %s", w.Code, w.Body.String())
 	}
 }
 

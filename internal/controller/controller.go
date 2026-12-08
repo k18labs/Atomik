@@ -1,0 +1,984 @@
+// Package controller reconciles standalone desired atoms with trusted native
+// processes. It does not provide adoption after a daemon crash: workloads whose
+// persisted status is active but whose runtime identity is unavailable are
+// marked RuntimeStateUnknown and are not restarted automatically.
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/scheduler"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+const (
+	DefaultPollInterval = time.Second
+	DefaultStopGrace    = 2 * time.Second
+	DefaultMaxReplicas  = 128
+	DefaultMaxProcesses = 512
+	DefaultLogTailBytes = 16 * 1024
+	MaxLogTailBytes     = 64 * 1024
+)
+
+var ErrReplicaNotFound = errors.New("replica process not found")
+
+// Store is the desired-state subset used by standalone reconciliation.
+type Store interface {
+	ListAtoms(ctx context.Context, namespace string) ([]domain.Atom, error)
+	GetAtom(ctx context.Context, id string) (domain.Atom, error)
+	UpdateStatus(ctx context.Context, id string, expectedResourceVersion int64, status domain.AtomStatus) (domain.Atom, error)
+}
+
+// Runtime is the process lifecycle subset supplied by the native adapter.
+type Runtime interface {
+	Prepare(ctx context.Context, spec domain.AtomSpec) (native.Prepared, error)
+	Start(ctx context.Context, prepared native.Prepared) (native.Handle, error)
+	Inspect(ctx context.Context, handle native.Handle) (native.ProcessStatus, error)
+	Logs(ctx context.Context, handle native.Handle) (native.LogOutput, error)
+	Stop(ctx context.Context, handle native.Handle, grace time.Duration) error
+	Cleanup(ctx context.Context, handle native.Handle) error
+}
+
+type Option func(*Controller)
+
+func WithPollInterval(value time.Duration) Option {
+	return func(c *Controller) {
+		if value > 0 {
+			c.pollInterval = value
+		}
+	}
+}
+
+func WithStopGrace(value time.Duration) Option {
+	return func(c *Controller) {
+		if value >= 0 {
+			c.stopGrace = value
+		}
+	}
+}
+
+func WithMaxReplicas(value int) Option {
+	return func(c *Controller) {
+		if value > 0 {
+			c.maxReplicas = value
+		}
+	}
+}
+
+func WithMaxProcesses(value int) Option {
+	return func(c *Controller) {
+		if value > 0 {
+			c.maxProcesses = value
+		}
+	}
+}
+
+type Controller struct {
+	store        Store
+	runtime      Runtime
+	pollInterval time.Duration
+	stopGrace    time.Duration
+	maxReplicas  int
+	maxProcesses int
+	nodeProvider func() (scheduler.Node, error)
+
+	reconcileMu sync.Mutex
+	mu          sync.RWMutex
+	workloads   map[string]*workload
+	started     bool
+	closed      bool
+}
+
+type workload struct {
+	generation    int64
+	resources     domain.ResourceRequest
+	instances     map[int]instance
+	retries       map[int]int
+	exhausted     map[int]bool
+	nextAttempt   map[int]time.Time
+	lastError     string
+	failureReason string
+}
+
+type instance struct {
+	handle    native.Handle
+	startedAt time.Time
+}
+
+// ProcessSnapshot is a redacted operational view suitable for later logs and
+// inspection endpoints. It contains no workload environment values.
+type ProcessSnapshot struct {
+	AtomID     string               `json:"atom_id"`
+	Namespace  string               `json:"namespace"`
+	Name       string               `json:"name"`
+	Generation int64                `json:"generation"`
+	Replica    int                  `json:"replica"`
+	Status     native.ProcessStatus `json:"status"`
+	Logs       native.LogOutput     `json:"logs"`
+}
+
+func New(store Store, runtime Runtime, options ...Option) *Controller {
+	c := &Controller{
+		store: store, runtime: runtime,
+		pollInterval: DefaultPollInterval,
+		stopGrace:    DefaultStopGrace,
+		maxReplicas:  DefaultMaxReplicas,
+		maxProcesses: DefaultMaxProcesses,
+		nodeProvider: localNode,
+		workloads:    make(map[string]*workload),
+	}
+	for _, option := range options {
+		if option != nil {
+			option(c)
+		}
+	}
+	return c
+}
+
+// Run reconciles immediately and then on a bounded interval. It stops owned
+// processes and resets their observed phase to Pending when ctx is cancelled.
+func (c *Controller) Run(ctx context.Context) error {
+	if c.store == nil || c.runtime == nil {
+		return errors.New("controller requires a state store and runtime")
+	}
+	if err := c.ReconcileOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Warn("initial reconciliation had errors", "error", err)
+	}
+	ticker := time.NewTicker(c.pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return c.Shutdown(shutdownCtx)
+		case <-ticker.C:
+			if err := c.ReconcileOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("reconciliation had errors", "error", err)
+			}
+		}
+	}
+}
+
+// ReconcileOnce observes desired atoms and starts, inspects, restarts, or stops
+// their local process instances. Calls are serialized to preserve idempotence.
+func (c *Controller) ReconcileOnce(ctx context.Context) error {
+	if c.store == nil || c.runtime == nil {
+		return errors.New("controller requires a state store and runtime")
+	}
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return errors.New("controller is shut down")
+	}
+	atoms, err := c.store.ListAtoms(ctx, "")
+	if err != nil {
+		return fmt.Errorf("list desired atoms: %w", err)
+	}
+	c.mu.Lock()
+	startup := !c.started
+	c.started = true
+	c.mu.Unlock()
+	var failures []error
+	sort.Slice(atoms, func(i, j int) bool {
+		if atoms[i].Metadata.Namespace != atoms[j].Metadata.Namespace {
+			return atoms[i].Metadata.Namespace < atoms[j].Metadata.Namespace
+		}
+		if atoms[i].Metadata.Name != atoms[j].Metadata.Name {
+			return atoms[i].Metadata.Name < atoms[j].Metadata.Name
+		}
+		return atoms[i].Metadata.ID < atoms[j].Metadata.ID
+	})
+	node, nodeErr := c.nodeProvider()
+	if nodeErr != nil {
+		slog.Warn("local scheduling capacity unavailable", "error", nodeErr)
+	}
+	reservations := c.currentReservations(atoms)
+	for i := range atoms {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		skipPlanning := atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status)
+		if _, _, blocked := readinessBlock(atoms[i].Status); blocked {
+			skipPlanning = true
+		}
+		if startup && isActivePhase(atoms[i].Status.Phase) && !c.hasOwnedWorkload(atoms[i]) {
+			skipPlanning = true
+		}
+		plan, plannedReplicas := scheduler.Plan{}, []int{}
+		var planErr error
+		if !skipPlanning {
+			plan, plannedReplicas, planErr = c.planAtom(atoms[i], node, reservations)
+		}
+		if planErr != nil {
+			failures = append(failures, fmt.Errorf("%s/%s scheduling: %w", atoms[i].Metadata.Namespace, atoms[i].Metadata.Name, planErr))
+			statusErr := c.updateStatus(ctx, &atoms[i], domain.PhaseFailed, "SchedulingFailed", planErr.Error(), atoms[i].Status.ReadyReplicas, 0)
+			if statusErr != nil {
+				failures = append(failures, statusErr)
+			}
+			continue
+		}
+		for _, placement := range plan.Placements {
+			reservations = append(reservations, scheduler.Reservation{NodeID: placement.NodeID, AtomID: atoms[i].Metadata.ID, Generation: atoms[i].Metadata.Generation, Replica: plannedReplicas[placement.Replica], Resources: placement.Resources})
+		}
+		pendingReasons := make(map[int]string, len(plan.Pending))
+		for _, pending := range plan.Pending {
+			if pending.Replica >= 0 && pending.Replica < len(plannedReplicas) {
+				pendingReasons[plannedReplicas[pending.Replica]] = pending.Reason.Message
+			}
+		}
+		if err := c.reconcileAtom(ctx, &atoms[i], startup, plannedReplicasForPlan(plan, plannedReplicas), pendingReasons); err != nil {
+			failures = append(failures, fmt.Errorf("%s/%s: %w", atoms[i].Metadata.Namespace, atoms[i].Metadata.Name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, startup bool, planned map[int]bool, pending map[int]string) error {
+	if atom.Metadata.ID == "" {
+		return errors.New("atom has no stable ID")
+	}
+	if runtimeIdentityUnknown(atom.Status) {
+		if reason, message, blocked := readinessBlock(atom.Status); blocked {
+			if atom.Status.Phase == domain.PhasePending && (atom.Status.Reason == reason || atom.Status.Reason == "NetworkPolicyEnforcementPending") {
+				return nil
+			}
+			return c.updateStatus(ctx, atom, domain.PhasePending, reason, message, 0, 0)
+		}
+		if atom.Status.Phase == domain.PhaseFailed && atom.Status.Reason == "RuntimeStateUnknown" {
+			return nil
+		}
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RuntimeStateUnknown", "persisted workload has no verifiable process identity; automatic restart is blocked", atom.Status.ReadyReplicas, 0)
+	}
+	c.mu.Lock()
+	w := c.workloads[atom.Metadata.ID]
+	if w != nil && w.generation != atom.Metadata.Generation {
+		c.mu.Unlock()
+		if err := c.stopWorkload(ctx, atom, w, "desired generation changed", domain.PhasePending); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		delete(c.workloads, atom.Metadata.ID)
+		w = nil
+	}
+	if w == nil {
+		_, _, admissionBlocked := readinessBlock(atom.Status)
+		if startup && isActivePhase(atom.Status.Phase) && !admissionBlocked {
+			c.mu.Unlock()
+			addUnknownRuntimeCondition(atom)
+			return c.updateStatus(ctx, atom, domain.PhaseFailed, "RuntimeStateUnknown", "persisted status is active but this daemon has no verifiable process identity; automatic restart is blocked", atom.Status.ReadyReplicas, 0)
+		}
+		if startup && isActivePhase(atom.Status.Phase) && admissionBlocked {
+			addUnknownRuntimeCondition(atom)
+		}
+		if atom.Status.Phase == domain.PhaseStopped {
+			c.mu.Unlock()
+			return nil
+		}
+		retries, exhausted := retryStateFromStatus(atom.Status)
+		w = &workload{generation: atom.Metadata.Generation, resources: atom.Spec.Resources, instances: make(map[int]instance), retries: retries, exhausted: exhausted, nextAttempt: make(map[int]time.Time)}
+		c.workloads[atom.Metadata.ID] = w
+	}
+	c.mu.Unlock()
+
+	if atom.Status.Phase == domain.PhaseStopped {
+		return c.stopWorkload(ctx, atom, w, "workload is stopped", domain.PhaseStopped)
+	}
+	if reason, message, blocked := readinessBlock(atom.Status); blocked {
+		if len(w.instances) > 0 {
+			return c.stopWorkload(ctx, atom, w, message, domain.PhasePending)
+		}
+		if atom.Status.Phase == domain.PhasePending && atom.Status.Reason == reason {
+			return nil
+		}
+		return c.updateStatus(ctx, atom, domain.PhasePending, reason, message, 0, 0)
+	}
+	if atom.Status.Phase == domain.PhaseFailed && atom.Status.Reason == "RuntimeStateUnknown" {
+		return nil
+	}
+	if atom.Spec.Replicas < 1 || atom.Spec.Replicas > c.maxReplicas {
+		return c.failAtom(ctx, atom, w, "ReplicaLimitExceeded", fmt.Sprintf("replicas must be between 1 and %d", c.maxReplicas))
+	}
+	if atom.Spec.Health.Kind != "" {
+		return c.failAtom(ctx, atom, w, "UnsupportedHealthCheck", fmt.Sprintf("health check kind %q is configured but the native runtime does not enforce health probes; refusing to report Ready", atom.Spec.Health.Kind))
+	}
+	if atom.Spec.Restart.Mode == "" {
+		atom.Spec.Restart = domain.RestartPolicy{Mode: "on-failure", MaxRetries: 3, BackoffMillis: 1000}
+	}
+	if err := c.inspectInstances(ctx, atom, w); err != nil {
+		return err
+	}
+	return c.startMissing(ctx, atom, w, planned, pending)
+}
+
+func (c *Controller) inspectInstances(ctx context.Context, atom *domain.Atom, w *workload) error {
+	indices := make([]int, 0, len(w.instances))
+	for index := range w.instances {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	for _, index := range indices {
+		current := w.instances[index]
+		status, err := c.runtime.Inspect(ctx, current.handle)
+		if err != nil {
+			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "native runtime could not confirm process state: "+err.Error())
+		}
+		if status.State == native.ProcessRunning {
+			continue
+		}
+		if status.State != native.ProcessExited {
+			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "native runtime returned an unknown process state; refusing to restart it")
+		}
+		if err := c.runtime.Cleanup(ctx, current.handle); err != nil {
+			return c.failAtom(ctx, atom, w, "CleanupFailed", "process exit was confirmed but runtime cleanup failed: "+err.Error())
+		}
+		delete(w.instances, index)
+		reason, message := "WorkloadExited", fmt.Sprintf("replica %d exited with code %v", index, status.ExitCode)
+		shouldRetry := atom.Spec.Restart.Mode == "always" || (atom.Spec.Restart.Mode == "on-failure" && (status.ExitCode == nil || *status.ExitCode != 0))
+		if shouldRetry && c.allowRetry(atom, w, index) {
+			w.retries[index]++
+			if err := c.persistRetryState(ctx, atom, index, w.retries[index], false); err != nil {
+				return err
+			}
+			w.nextAttempt[index] = time.Now().Add(retryDelay(atom.Spec.Restart, w.retries[index]))
+			w.lastError = message
+			phase := domain.PhasePending
+			if len(w.instances) > 0 {
+				phase = domain.PhaseRunning
+			}
+			if err := c.updateStatus(ctx, atom, phase, "RestartBackoff", message, len(w.instances), atom.Metadata.Generation); err != nil {
+				return err
+			}
+			continue
+		}
+		w.exhausted[index] = true
+		if err := c.persistRetryState(ctx, atom, index, w.retries[index], true); err != nil {
+			return err
+		}
+		if shouldRetry {
+			reason = "RetriesExhausted"
+			message = fmt.Sprintf("replica %d exited and exhausted %d retries", index, atom.Spec.Restart.MaxRetries)
+		}
+		w.failureReason = reason
+		w.lastError = message
+		ready := len(w.instances)
+		if err := c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, ready, atom.Metadata.Generation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *workload, planned map[int]bool, pending map[int]string) error {
+	for index := 0; index < atom.Spec.Replicas; index++ {
+		if _, exists := w.instances[index]; exists {
+			continue
+		}
+		if !planned[index] {
+			continue
+		}
+		if w.exhausted[index] {
+			continue
+		}
+		if next := w.nextAttempt[index]; !next.IsZero() && time.Now().Before(next) {
+			continue
+		}
+		if c.totalInstances() >= c.maxProcesses {
+			return c.failAtom(ctx, atom, w, "ProcessLimitExceeded", fmt.Sprintf("controller process limit %d is reached", c.maxProcesses))
+		}
+		if err := c.updateStatus(ctx, atom, domain.PhasePreparing, "", "preparing trusted native workload", len(w.instances), 0); err != nil {
+			return err
+		}
+		prepared, err := c.runtime.Prepare(ctx, atom.Spec)
+		if err != nil {
+			w.exhausted[index] = true
+			return c.failAtom(ctx, atom, w, "PrepareFailed", err.Error())
+		}
+		handle, err := c.runtime.Start(ctx, prepared)
+		if err != nil {
+			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", err)
+		}
+		status, err := c.runtime.Inspect(ctx, handle)
+		if err != nil {
+			_ = c.runtime.Stop(ctx, handle, c.stopGrace)
+			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "process started but its state cannot be confirmed: "+err.Error())
+		}
+		if status.State != native.ProcessRunning {
+			_ = c.runtime.Cleanup(ctx, handle)
+			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", errors.New("process exited before it became ready"))
+		}
+		w.instances[index] = instance{handle: handle, startedAt: status.StartedAt}
+		delete(w.nextAttempt, index)
+		if err := c.updateStatus(ctx, atom, domain.PhaseRunning, "", "native process is running", len(w.instances), atom.Metadata.Generation); err != nil {
+			_ = c.runtime.Stop(context.Background(), handle, c.stopGrace)
+			_ = c.runtime.Cleanup(context.Background(), handle)
+			delete(w.instances, index)
+			return err
+		}
+	}
+	if len(w.instances) == atom.Spec.Replicas {
+		return c.updateStatus(ctx, atom, domain.PhaseReady, "", "all requested native processes are running; no health probe is configured", len(w.instances), atom.Metadata.Generation)
+	}
+	if w.failureReason != "" {
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, w.failureReason, w.lastError, len(w.instances), atom.Metadata.Generation)
+	}
+	if len(w.instances) > 0 {
+		for index := 0; index < atom.Spec.Replicas; index++ {
+			if _, running := w.instances[index]; !running && pending[index] != "" {
+				return c.updateStatus(ctx, atom, domain.PhaseRunning, "SchedulingPending", pending[index], len(w.instances), 0)
+			}
+		}
+		return c.updateStatus(ctx, atom, domain.PhaseRunning, "RestartBackoff", w.lastError, len(w.instances), atom.Metadata.Generation)
+	}
+	for index := 0; index < atom.Spec.Replicas; index++ {
+		if pending[index] != "" {
+			return c.updateStatus(ctx, atom, domain.PhasePending, "SchedulingPending", pending[index], 0, 0)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) recordStartFailure(ctx context.Context, atom *domain.Atom, w *workload, index int, reason string, startErr error) error {
+	if atom.Spec.Restart.Mode == "" {
+		atom.Spec.Restart = domain.RestartPolicy{Mode: "on-failure", MaxRetries: 3, BackoffMillis: 1000}
+	}
+	shouldRetry := atom.Spec.Restart.Mode == "always" || atom.Spec.Restart.Mode == "on-failure"
+	if shouldRetry && c.allowRetry(atom, w, index) {
+		w.retries[index]++
+		if err := c.persistRetryState(ctx, atom, index, w.retries[index], false); err != nil {
+			return err
+		}
+		w.nextAttempt[index] = time.Now().Add(retryDelay(atom.Spec.Restart, w.retries[index]))
+		w.lastError = startErr.Error()
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RestartBackoff", startErr.Error(), len(w.instances), atom.Metadata.Generation)
+	}
+	w.exhausted[index] = true
+	if err := c.persistRetryState(ctx, atom, index, w.retries[index], true); err != nil {
+		return err
+	}
+	w.failureReason = reason
+	return c.failAtom(ctx, atom, w, reason, startErr.Error())
+}
+
+func (c *Controller) allowRetry(atom *domain.Atom, w *workload, index int) bool {
+	if atom.Spec.Restart.Mode == "never" {
+		return false
+	}
+	max := atom.Spec.Restart.MaxRetries
+	if max == 0 && atom.Spec.Restart.Mode == "" {
+		max = 3
+	}
+	return w.retries[index] < max
+}
+
+func retryDelay(policy domain.RestartPolicy, attempt int) time.Duration {
+	base := time.Duration(policy.BackoffMillis) * time.Millisecond
+	if base <= 0 {
+		base = time.Second
+	}
+	if attempt > 1 {
+		for i := 1; i < attempt && base < 30*time.Second; i++ {
+			base *= 2
+		}
+	}
+	if base > 30*time.Second {
+		base = 30 * time.Second
+	}
+	return base
+}
+
+func (c *Controller) failAtom(ctx context.Context, atom *domain.Atom, w *workload, reason, message string) error {
+	w.lastError = message
+	w.failureReason = reason
+	for _, condition := range atom.Status.Conditions {
+		if atom.Status.Phase == domain.PhaseFailed && atom.Status.Reason == reason && atom.Status.ReadyReplicas == len(w.instances) && condition.Type == "Ready" && condition.Status == "False" && condition.Reason == reason && condition.Message == message {
+			return nil
+		}
+	}
+	return c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, len(w.instances), 0)
+}
+
+func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase domain.Phase, reason, message string, ready int, observed int64) error {
+	status := atom.Status
+	if status.DesiredReplicas == 0 {
+		status.DesiredReplicas = atom.Spec.Replicas
+	}
+	readyStatus, readyReason := "False", reason
+	if phase == domain.PhaseReady {
+		readyStatus, readyReason = "True", "ProcessesRunning"
+	}
+	for _, condition := range status.Conditions {
+		if condition.Type == "Ready" && status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
+			return nil
+		}
+	}
+	if status.Phase != phase {
+		status.LastTransitionTime = time.Now().UTC()
+	}
+	status.Phase = phase
+	status.ReadyReplicas = ready
+	status.ObservedGeneration = observed
+	status.Reason = reason
+	conditions := make([]domain.Condition, 0, len(status.Conditions)+1)
+	resourceConditionPresent := false
+	for _, condition := range status.Conditions {
+		if condition.Type != "Ready" {
+			conditions = append(conditions, condition)
+		}
+		if condition.Type == "ResourceLimitsEnforced" && condition.Status == "False" {
+			resourceConditionPresent = true
+		}
+	}
+	if !resourceConditionPresent {
+		conditions = append(conditions, domain.Condition{Type: "ResourceLimitsEnforced", Status: "False", Reason: "PlacementOnly", Message: "CPU, memory, and PID requests guide placement but the native runtime does not enforce hard limits", LastTransitionTime: time.Now().UTC()})
+	}
+	conditions = append(conditions, domain.Condition{Type: "Ready", Status: "False", Reason: reason, Message: message, LastTransitionTime: time.Now().UTC()})
+	status.Conditions = conditions
+	if phase == domain.PhaseReady {
+		readyCondition := &status.Conditions[len(status.Conditions)-1]
+		readyCondition.Status = "True"
+		readyCondition.Reason = "ProcessesRunning"
+	}
+	updated, err := c.store.UpdateStatus(ctx, atom.Metadata.ID, atom.Metadata.ResourceVersion, status)
+	if errors.Is(err, state.ErrConflict) {
+		return fmt.Errorf("atom status changed concurrently; retry on next reconcile: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("update observed atom status: %w", err)
+	}
+	*atom = updated
+	return nil
+}
+
+func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *workload, message string, finalPhase domain.Phase) error {
+	if len(w.instances) == 0 {
+		if finalPhase == domain.PhasePending {
+			return c.updateStatus(ctx, atom, finalPhase, "GenerationChanged", message, 0, 0)
+		}
+		return nil
+	}
+	if err := c.updateStatus(ctx, atom, domain.PhaseDraining, "Stopping", message, len(w.instances), 0); err != nil {
+		return err
+	}
+	indices := make([]int, 0, len(w.instances))
+	for index := range w.instances {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	var failures []error
+	for _, index := range indices {
+		current := w.instances[index]
+		if err := c.runtime.Stop(ctx, current.handle, c.stopGrace); err != nil {
+			failures = append(failures, fmt.Errorf("stop replica %d: %w", index, err))
+			continue
+		}
+		status, err := c.runtime.Inspect(ctx, current.handle)
+		if err != nil || status.State != native.ProcessExited {
+			if err == nil {
+				err = errors.New("runtime did not confirm process exit")
+			}
+			failures = append(failures, fmt.Errorf("confirm replica %d exit: %w", index, err))
+			continue
+		}
+		if err := c.runtime.Cleanup(ctx, current.handle); err != nil {
+			failures = append(failures, fmt.Errorf("clean replica %d: %w", index, err))
+			continue
+		}
+		delete(w.instances, index)
+	}
+	if err := errors.Join(failures...); err != nil {
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, "StopUnconfirmed", err.Error(), len(w.instances), 0)
+	}
+	return c.updateStatus(ctx, atom, finalPhase, map[domain.Phase]string{domain.PhasePending: "GenerationChanged", domain.PhaseStopped: "Stopped"}[finalPhase], message, 0, 0)
+}
+
+func isActivePhase(phase domain.Phase) bool {
+	switch phase {
+	case domain.PhaseAssigned, domain.PhasePreparing, domain.PhaseRunning, domain.PhaseReady, domain.PhaseDraining:
+		return true
+	default:
+		return false
+	}
+}
+
+func readinessBlock(status domain.AtomStatus) (string, string, bool) {
+	if status.Reason == "ReadinessBlocked" {
+		return "ReadinessBlocked", "admission reports that readiness requirements are not enforced", true
+	}
+	if status.Reason == "NetworkPolicyEnforcementPending" {
+		return "NetworkPolicyEnforcementPending", "network policy is not enforced; workload readiness is blocked", true
+	}
+	for _, condition := range status.Conditions {
+		if condition.Type == "ReadinessBlocked" {
+			return "ReadinessBlocked", condition.Message, true
+		}
+		if condition.Type == "NetworkPolicyEnforced" && (condition.Status == "False" || condition.Status == "Unknown") {
+			message := condition.Message
+			if message == "" {
+				message = "network policy is not enforced; workload readiness is blocked"
+			}
+			return "NetworkPolicyEnforcementPending", message, true
+		}
+	}
+	return "", "", false
+}
+
+func runtimeIdentityUnknown(status domain.AtomStatus) bool {
+	if status.Reason == "RuntimeStateUnknown" {
+		return true
+	}
+	for _, condition := range status.Conditions {
+		if condition.Type == "RuntimeStateUnknown" && strings.EqualFold(condition.Status, "true") {
+			return true
+		}
+	}
+	return false
+}
+
+func addUnknownRuntimeCondition(atom *domain.Atom) {
+	for _, condition := range atom.Status.Conditions {
+		if condition.Type == "RuntimeStateUnknown" {
+			return
+		}
+	}
+	atom.Status.Conditions = append(atom.Status.Conditions, domain.Condition{Type: "RuntimeStateUnknown", Status: "True", Reason: "ProcessIdentityUnavailable", Message: "this daemon cannot verify or adopt the process recorded by prior status", LastTransitionTime: time.Now().UTC()})
+}
+
+func (c *Controller) totalInstances() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	total := 0
+	for _, w := range c.workloads {
+		total += len(w.instances)
+	}
+	return total
+}
+
+// currentReservations counts locally running replicas. Native execution does
+// not enforce these requested limits; they only keep placement decisions
+// within the agent's advertised local capacity.
+func (c *Controller) currentReservations(atoms []domain.Atom) []scheduler.Reservation {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var reservations []scheduler.Reservation
+	desired := make(map[string]domain.Atom, len(atoms))
+	for _, atom := range atoms {
+		desired[atom.Metadata.ID] = atom
+	}
+	for atomID, w := range c.workloads {
+		atom, exists := desired[atomID]
+		if !exists || atom.Metadata.Generation != w.generation || atom.Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atom.Status) {
+			continue
+		}
+		if _, _, blocked := readinessBlock(atom.Status); blocked {
+			continue
+		}
+		for replica := range w.instances {
+			reservations = append(reservations, scheduler.Reservation{
+				NodeID: localNodeID, AtomID: atomID, Generation: w.generation, Replica: replica,
+				Resources: w.resources,
+			})
+		}
+	}
+	return reservations
+}
+
+func (c *Controller) hasOwnedWorkload(atom domain.Atom) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	w := c.workloads[atom.Metadata.ID]
+	return w != nil && w.generation == atom.Metadata.Generation
+}
+
+const localNodeID = "standalone-local"
+
+func localNode() (scheduler.Node, error) {
+	node := scheduler.Node{
+		ID: localNodeID, OperatingSystem: runtime.GOOS, Architecture: runtime.GOARCH,
+		Online: true, Runtimes: []domain.RuntimeKind{domain.RuntimeNative},
+		IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted},
+		Labels:           map[string]string{"mode": "standalone"},
+	}
+	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
+		// Give unsupported platforms enough valid capacity for BuildPlan to
+		// return its explicit unsupported_platform reason.
+		node.Capacity = domain.ResourceRequest{CPUMilli: 1000, MemoryBytes: 1, PIDs: 1}
+		return node, nil
+	}
+	memory, err := linuxMemoryBytes()
+	if err != nil {
+		node.Online = false
+		return node, nil
+	}
+	node.Capacity = domain.ResourceRequest{CPUMilli: int64(runtime.NumCPU()) * 1000, MemoryBytes: memory, PIDs: 4096}
+	return node, nil
+}
+
+func linuxMemoryBytes() (int64, error) {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "MemAvailable:" {
+			continue
+		}
+		kib, parseErr := strconv.ParseInt(fields[1], 10, 64)
+		if parseErr != nil || kib <= 0 {
+			return 0, errors.New("invalid MemAvailable in /proc/meminfo")
+		}
+		return kib * 1024, nil
+	}
+	return 0, errors.New("MemAvailable is missing from /proc/meminfo")
+}
+
+func retryStateFromStatus(status domain.AtomStatus) (map[int]int, map[int]bool) {
+	retries, exhausted := make(map[int]int), make(map[int]bool)
+	for _, condition := range status.Conditions {
+		if condition.Type != "ReplicaRetry" && condition.Type != "ReplicaRetryExhausted" {
+			continue
+		}
+		var replica, count int
+		if _, err := fmt.Sscanf(condition.Reason, "replica-%d", &replica); err != nil {
+			continue
+		}
+		if condition.Type == "ReplicaRetry" {
+			if _, err := fmt.Sscanf(condition.Message, "retries=%d", &count); err == nil && count > retries[replica] {
+				retries[replica] = count
+			}
+		} else {
+			exhausted[replica] = true
+		}
+	}
+	return retries, exhausted
+}
+
+func (c *Controller) persistRetryState(ctx context.Context, atom *domain.Atom, replica, count int, exhausted bool) error {
+	status := atom.Status
+	conditions := make([]domain.Condition, 0, len(status.Conditions)+1)
+	for _, condition := range status.Conditions {
+		if (condition.Type == "ReplicaRetry" || condition.Type == "ReplicaRetryExhausted") && condition.Reason == fmt.Sprintf("replica-%d", replica) {
+			continue
+		}
+		conditions = append(conditions, condition)
+	}
+	typ, message := "ReplicaRetry", fmt.Sprintf("retries=%d", count)
+	if exhausted {
+		typ, message = "ReplicaRetryExhausted", "retry limit reached"
+	}
+	conditions = append(conditions, domain.Condition{Type: typ, Status: "True", Reason: fmt.Sprintf("replica-%d", replica), Message: message, LastTransitionTime: time.Now().UTC()})
+	status.Conditions = conditions
+	updated, err := c.store.UpdateStatus(ctx, atom.Metadata.ID, atom.Metadata.ResourceVersion, status)
+	if errors.Is(err, state.ErrConflict) {
+		return fmt.Errorf("atom status changed while persisting retry state: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("persist retry state: %w", err)
+	}
+	*atom = updated
+	return nil
+}
+
+func (c *Controller) planAtom(atom domain.Atom, node scheduler.Node, reservations []scheduler.Reservation) (scheduler.Plan, []int, error) {
+	if atom.Spec.Replicas < 1 || atom.Spec.Replicas > c.maxReplicas {
+		return scheduler.Plan{}, nil, nil // reconcileAtom records the controller replica cap.
+	}
+	c.mu.RLock()
+	w := c.workloads[atom.Metadata.ID]
+	existing := make(map[int]struct{})
+	backoff := make(map[int]bool)
+	_, exhausted := retryStateFromStatus(atom.Status)
+	if w != nil && w.generation == atom.Metadata.Generation {
+		for replica := range w.instances {
+			existing[replica] = struct{}{}
+		}
+		for replica, until := range w.nextAttempt {
+			if time.Now().Before(until) {
+				backoff[replica] = true
+			}
+		}
+		for replica := range w.exhausted {
+			exhausted[replica] = true
+		}
+	}
+	c.mu.RUnlock()
+	missing := make([]int, 0, atom.Spec.Replicas-len(existing))
+	for replica := 0; replica < atom.Spec.Replicas; replica++ {
+		if _, ok := existing[replica]; !ok && !exhausted[replica] && !backoff[replica] {
+			missing = append(missing, replica)
+		}
+	}
+	if len(missing) == 0 {
+		return scheduler.Plan{Placements: []scheduler.Placement{}, Pending: []scheduler.PendingReplica{}}, missing, nil
+	}
+	spec := atom.Spec
+	availableProcesses := c.maxProcesses - c.totalInstances()
+	plannedCount := min(len(missing), max(0, availableProcesses))
+	if plannedCount == 0 {
+		plan := scheduler.Plan{Placements: []scheduler.Placement{}, Pending: make([]scheduler.PendingReplica, len(missing))}
+		for i := range missing {
+			plan.Pending[i] = scheduler.PendingReplica{Replica: i, Reason: scheduler.PendingReason{Code: "process_limit_exceeded", Message: fmt.Sprintf("controller process limit %d is reached", c.maxProcesses)}}
+		}
+		return plan, missing, nil
+	}
+	spec.Replicas = plannedCount
+	plan, err := scheduler.BuildPlan(spec, []scheduler.Node{node}, reservations)
+	if err == nil && plannedCount < len(missing) {
+		for i := plannedCount; i < len(missing); i++ {
+			plan.Pending = append(plan.Pending, scheduler.PendingReplica{Replica: i, Reason: scheduler.PendingReason{Code: "process_limit_exceeded", Message: fmt.Sprintf("controller process limit %d is reached", c.maxProcesses)}})
+		}
+	}
+	return plan, missing, err
+}
+
+func plannedReplicasForPlan(plan scheduler.Plan, replicas []int) map[int]bool {
+	planned := make(map[int]bool, len(plan.Placements))
+	for _, placement := range plan.Placements {
+		if placement.Replica >= 0 && placement.Replica < len(replicas) {
+			planned[replicas[placement.Replica]] = true
+		}
+	}
+	return planned
+}
+
+// Snapshot returns sorted process status and bounded logs for one atom.
+func (c *Controller) Snapshot(ctx context.Context, atomID string) ([]ProcessSnapshot, error) {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	c.mu.RLock()
+	w := c.workloads[atomID]
+	if w == nil {
+		c.mu.RUnlock()
+		return []ProcessSnapshot{}, nil
+	}
+	instances := make(map[int]instance, len(w.instances))
+	for k, v := range w.instances {
+		instances[k] = v
+	}
+	c.mu.RUnlock()
+	indices := make([]int, 0, len(instances))
+	for index := range instances {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	atom, err := c.store.GetAtom(ctx, atomID)
+	if err != nil {
+		return nil, fmt.Errorf("load atom for process snapshot: %w", err)
+	}
+	out := make([]ProcessSnapshot, 0, len(indices))
+	for _, index := range indices {
+		current := instances[index]
+		status, err := c.runtime.Inspect(ctx, current.handle)
+		if err != nil {
+			return nil, fmt.Errorf("inspect replica %d: %w", index, err)
+		}
+		logs, err := c.runtime.Logs(ctx, current.handle)
+		if err != nil {
+			return nil, fmt.Errorf("read logs for replica %d: %w", index, err)
+		}
+		out = append(out, ProcessSnapshot{AtomID: atomID, Namespace: atom.Metadata.Namespace, Name: atom.Metadata.Name, Generation: w.generation, Replica: index, Status: status, Logs: logs})
+	}
+	return out, nil
+}
+
+// SnapshotReplica returns status and the bounded log tail for one replica. The
+// returned stdout and stderr each contain at most 64 KiB; nonpositive requests
+// use a 16 KiB tail. This avoids materializing logs for every process in an atom.
+func (c *Controller) SnapshotReplica(ctx context.Context, atomID string, replica int, tailBytes int) (ProcessSnapshot, error) {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	if tailBytes <= 0 {
+		tailBytes = DefaultLogTailBytes
+	}
+	if tailBytes > MaxLogTailBytes {
+		tailBytes = MaxLogTailBytes
+	}
+	c.mu.RLock()
+	w := c.workloads[atomID]
+	if w == nil {
+		c.mu.RUnlock()
+		return ProcessSnapshot{}, ErrReplicaNotFound
+	}
+	current, ok := w.instances[replica]
+	generation := w.generation
+	c.mu.RUnlock()
+	if !ok {
+		return ProcessSnapshot{}, ErrReplicaNotFound
+	}
+	atom, err := c.store.GetAtom(ctx, atomID)
+	if err != nil {
+		return ProcessSnapshot{}, fmt.Errorf("load atom for process snapshot: %w", err)
+	}
+	status, err := c.runtime.Inspect(ctx, current.handle)
+	if err != nil {
+		return ProcessSnapshot{}, fmt.Errorf("inspect replica %d: %w", replica, err)
+	}
+	logs, err := c.runtime.Logs(ctx, current.handle)
+	if err != nil {
+		return ProcessSnapshot{}, fmt.Errorf("read logs for replica %d: %w", replica, err)
+	}
+	logs.Stdout = tail(logs.Stdout, tailBytes)
+	logs.Stderr = tail(logs.Stderr, tailBytes)
+	logs.Limit = tailBytes
+	return ProcessSnapshot{AtomID: atomID, Namespace: atom.Metadata.Namespace, Name: atom.Metadata.Name, Generation: generation, Replica: replica, Status: status, Logs: logs}, nil
+}
+
+func tail(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	return value[len(value)-limit:]
+}
+
+// Shutdown stops each process and records Pending only after exit is confirmed.
+// Any process whose exit cannot be confirmed remains Failed/StopUnconfirmed.
+func (c *Controller) Shutdown(ctx context.Context) error {
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	workloads := make(map[string]*workload, len(c.workloads))
+	for id, w := range c.workloads {
+		workloads[id] = w
+	}
+	c.mu.Unlock()
+	atoms, err := c.store.ListAtoms(ctx, "")
+	if err != nil {
+		return fmt.Errorf("list atoms during shutdown: %w", err)
+	}
+	byID := make(map[string]domain.Atom, len(atoms))
+	for _, atom := range atoms {
+		byID[atom.Metadata.ID] = atom
+	}
+	var failures []error
+	for id, w := range workloads {
+		atom, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if err := c.stopWorkload(ctx, &atom, w, "controller is shutting down", domain.PhasePending); err != nil {
+			failures = append(failures, fmt.Errorf("shutdown %s/%s: %w", atom.Metadata.Namespace, atom.Metadata.Name, err))
+		}
+	}
+	return errors.Join(failures...)
+}

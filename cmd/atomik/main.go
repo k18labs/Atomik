@@ -71,6 +71,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.atomsCommand(args[1:])
 	case "inspect":
 		err = c.inspectCommand(args[1:])
+	case "logs":
+		err = c.logsCommand(args[1:])
 	case "status":
 		err = c.statusCommand(args[1:])
 	case "nodes":
@@ -98,6 +100,7 @@ Usage:
   atomik deploy <manifest.toml>
   atomik atoms list
   atomik inspect <id|namespace/name>
+  atomik logs <id|namespace/name> [--replica 0] [--tail 16384]
   atomik status
   atomik nodes list
   atomik doctor
@@ -206,6 +209,9 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 		fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
 		fmt.Fprintln(c.out, "CPU/memory values are scheduling requests; native runtime does not enforce hard limits.")
 		fmt.Fprintln(c.out, "Network policy and Bonds are not enforced without a configured provider.")
+		if result.ReadinessBlocked {
+			fmt.Fprintln(c.out, "Readiness blocked: requested Bonds policy is not enforced.")
+		}
 		fmt.Fprintln(c.out, "No workload has been started.")
 	}
 	return nil
@@ -302,6 +308,39 @@ func (c *cli) inspectCommand(args []string) error {
 		identifier = atom.Metadata.ID
 	}
 	data, err := c.request(context.Background(), http.MethodGet, "/v1/deployments/"+url.PathEscape(identifier), nil, true)
+	if err != nil {
+		return err
+	}
+	return printJSON(c.out, data)
+}
+
+func (c *cli) logsCommand(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	replica := fs.Int("replica", 0, "replica index")
+	tailBytes := fs.Int("tail", 16<<10, "bytes to return per output stream (maximum 65536)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" || *replica < 0 || *tailBytes < 1 || *tailBytes > 64<<10 {
+		return errors.New("usage: atomik logs <id|namespace/name> [--replica 0] [--tail 16384]")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	identifier := fs.Arg(0)
+	if strings.Contains(identifier, "/") {
+		atom, err := c.findAtomByName(context.Background(), identifier)
+		if err != nil {
+			return err
+		}
+		if atom == nil {
+			return fmt.Errorf("atom %q was not found", identifier)
+		}
+		identifier = atom.Metadata.ID
+	}
+	path := fmt.Sprintf("/v1/deployments/%s/logs?replica=%d&tail=%d", url.PathEscape(identifier), *replica, *tailBytes)
+	data, err := c.request(context.Background(), http.MethodGet, path, nil, true)
 	if err != nil {
 		return err
 	}

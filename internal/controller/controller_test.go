@@ -1,0 +1,570 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/scheduler"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+type memoryStore struct {
+	mu    sync.Mutex
+	atoms map[string]domain.Atom
+}
+
+func newMemoryStore(atom domain.Atom) *memoryStore {
+	if atom.Metadata.ResourceVersion == 0 {
+		atom.Metadata.ResourceVersion = 1
+	}
+	if atom.Metadata.Generation == 0 {
+		atom.Metadata.Generation = 1
+	}
+	if atom.Status.Phase == "" {
+		atom.Status.Phase = domain.PhasePending
+	}
+	if atom.Status.DesiredReplicas == 0 {
+		atom.Status.DesiredReplicas = atom.Spec.Replicas
+	}
+	return &memoryStore{atoms: map[string]domain.Atom{atom.Metadata.ID: atom}}
+}
+
+func (s *memoryStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var atoms []domain.Atom
+	for _, atom := range s.atoms {
+		if namespace == "" || atom.Metadata.Namespace == namespace {
+			atoms = append(atoms, atom)
+		}
+	}
+	return atoms, nil
+}
+
+func (s *memoryStore) GetAtom(_ context.Context, id string) (domain.Atom, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	atom, ok := s.atoms[id]
+	if !ok {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	return atom, nil
+}
+
+func (s *memoryStore) UpdateStatus(_ context.Context, id string, expected int64, status domain.AtomStatus) (domain.Atom, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	atom, ok := s.atoms[id]
+	if !ok {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	if atom.Metadata.ResourceVersion != expected {
+		return domain.Atom{}, state.ErrConflict
+	}
+	atom.Status = status
+	atom.Metadata.ResourceVersion++
+	s.atoms[id] = atom
+	return atom, nil
+}
+
+func (s *memoryStore) atom() domain.Atom {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, atom := range s.atoms {
+		return atom
+	}
+	return domain.Atom{}
+}
+
+type fakeRuntime struct {
+	mu            sync.Mutex
+	starts        int
+	startFailures int
+	prepareErr    error
+	processes     map[string]native.ProcessStatus
+	logs          map[string]native.LogOutput
+	cleanups      int
+	stops         int
+}
+
+func newFakeRuntime() *fakeRuntime {
+	return &fakeRuntime{processes: make(map[string]native.ProcessStatus), logs: make(map[string]native.LogOutput)}
+}
+
+func newTestController(store Store, runtime Runtime) *Controller {
+	c := New(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}, Labels: map[string]string{"mode": "standalone"}}, nil
+	}
+	return c
+}
+
+func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (native.Prepared, error) {
+	if r.prepareErr != nil {
+		return native.Prepared{}, r.prepareErr
+	}
+	if spec.Security.Isolation != domain.IsolationTrusted {
+		return native.Prepared{}, native.ErrUnsupportedPolicy
+	}
+	return native.Prepared{}, nil
+}
+
+func (r *fakeRuntime) Start(_ context.Context, _ native.Prepared) (native.Handle, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starts++
+	if r.starts <= r.startFailures {
+		return native.Handle{}, errors.New("temporary process table exhaustion")
+	}
+	id := fmt.Sprintf("process-%d", r.starts)
+	r.processes[id] = native.ProcessStatus{ID: id, PID: r.starts, State: native.ProcessRunning, StartedAt: time.Now().UTC()}
+	r.logs[id] = native.LogOutput{Stdout: "out", Stderr: "err", Limit: 32}
+	return native.Handle{ID: id}, nil
+}
+
+func (r *fakeRuntime) Inspect(_ context.Context, handle native.Handle) (native.ProcessStatus, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status, ok := r.processes[handle.ID]
+	if !ok {
+		return native.ProcessStatus{}, native.ErrUnknownHandle
+	}
+	return status, nil
+}
+
+func (r *fakeRuntime) Logs(_ context.Context, handle native.Handle) (native.LogOutput, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	logs, ok := r.logs[handle.ID]
+	if !ok {
+		return native.LogOutput{}, native.ErrUnknownHandle
+	}
+	return logs, nil
+}
+
+func (r *fakeRuntime) Stop(_ context.Context, handle native.Handle, _ time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status, ok := r.processes[handle.ID]
+	if !ok {
+		return native.ErrUnknownHandle
+	}
+	status.State = native.ProcessExited
+	code := 0
+	status.ExitCode = &code
+	status.FinishedAt = time.Now().UTC()
+	r.processes[handle.ID] = status
+	r.stops++
+	return nil
+}
+
+func (r *fakeRuntime) Cleanup(_ context.Context, handle native.Handle) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status, ok := r.processes[handle.ID]
+	if !ok {
+		return native.ErrUnknownHandle
+	}
+	if status.State != native.ProcessExited {
+		return errors.New("process is still running")
+	}
+	delete(r.processes, handle.ID)
+	delete(r.logs, handle.ID)
+	r.cleanups++
+	return nil
+}
+
+func (r *fakeRuntime) exit(id string, code int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status := r.processes[id]
+	status.State = native.ProcessExited
+	status.ExitCode = &code
+	status.FinishedAt = time.Now().UTC()
+	r.processes[id] = status
+}
+
+func (r *fakeRuntime) counts() (starts, stops, cleanups int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts, r.stops, r.cleanups
+}
+
+func testAtom() domain.Atom {
+	return domain.Atom{
+		Metadata: domain.ObjectMeta{ID: "atom-1", Namespace: "apps", Name: "backend"},
+		Spec: domain.AtomSpec{
+			SchemaVersion: 1, Name: "backend", Namespace: "apps", Runtime: domain.RuntimeNative,
+			Artifact: "/bin/echo", Replicas: 1,
+			Resources: domain.ResourceRequest{CPUMilli: 100, MemoryBytes: 1 << 20},
+			Security:  domain.SecurityContract{Isolation: domain.IsolationTrusted},
+			Restart:   domain.RestartPolicy{Mode: "on-failure", MaxRetries: 2, BackoffMillis: 1},
+		},
+		Status: domain.AtomStatus{Phase: domain.PhasePending, DesiredReplicas: 1},
+	}
+}
+
+func TestPendingAtomBecomesReadyAndSnapshotIsBoundedAndRedacted(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Environment = map[string]string{"TOKEN": "secret-value"}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status.Phase; got != domain.PhaseReady {
+		t.Fatalf("phase = %s, want Ready", got)
+	}
+	resourceLimitsCondition := false
+	for _, condition := range store.atom().Status.Conditions {
+		if condition.Type == "ResourceLimitsEnforced" && condition.Status == "False" && strings.Contains(condition.Message, "does not enforce hard limits") {
+			resourceLimitsCondition = true
+		}
+	}
+	if !resourceLimitsCondition {
+		t.Fatal("ready status did not disclose that native resource limits are placement-only")
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 1 {
+		t.Fatalf("process starts = %d, want 1", starts)
+	}
+	snapshots, err := c.Snapshot(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].Status.State != native.ProcessRunning || snapshots[0].Logs.Limit != 32 {
+		t.Fatalf("unexpected snapshot: %#v", snapshots)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", snapshots), "secret-value") {
+		t.Fatal("snapshot exposed workload environment")
+	}
+}
+
+func TestStartRetriesAreBounded(t *testing.T) {
+	store, runtime := newMemoryStore(testAtom()), newFakeRuntime()
+	runtime.startFailures = 10
+	c := newTestController(store, runtime)
+	for attempt := 0; attempt < 4; attempt++ {
+		if err := c.ReconcileOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		if w := c.workloads["atom-1"]; w != nil {
+			delete(w.nextAttempt, 0)
+		}
+		c.mu.Unlock()
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 3 {
+		t.Fatalf("process starts = %d, want initial attempt plus two retries", starts)
+	}
+	atom := store.atom()
+	if atom.Status.Phase != domain.PhaseFailed || atom.Status.Reason != "StartFailed" {
+		t.Fatalf("final status = %#v", atom.Status)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ = runtime.counts()
+	if starts != 3 {
+		t.Fatalf("controller retried exhausted workload: starts=%d", starts)
+	}
+}
+
+func TestExitedProcessUsesBoundedRestartPolicy(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Restart.MaxRetries = 1
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.exit("process-1", 1)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	delete(c.workloads["atom-1"].nextAttempt, 0)
+	c.mu.Unlock()
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.exit("process-2", 1)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, cleanups := runtime.counts()
+	if starts != 2 || cleanups != 2 {
+		t.Fatalf("starts=%d cleanups=%d, want 2 each", starts, cleanups)
+	}
+	if status := store.atom().Status; status.Phase != domain.PhaseFailed || status.Reason != "RetriesExhausted" {
+		t.Fatalf("status = %#v", status)
+	}
+}
+
+func TestConfiguredHealthProbeBlocksReadinessAndExecution(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: "http://127.0.0.1/health", Interval: time.Second, Timeout: time.Second}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhaseFailed || got.Reason != "UnsupportedHealthCheck" {
+		t.Fatalf("status = %#v", got)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d processes despite unsupported health probe", starts)
+	}
+}
+
+func TestShutdownStopsConfirmsAndCleansOwnedProcesses(t *testing.T) {
+	store, runtime := newMemoryStore(testAtom()), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, cleanups := runtime.counts()
+	if starts != 1 || stops != 1 || cleanups != 1 {
+		t.Fatalf("starts=%d stops=%d cleanups=%d", starts, stops, cleanups)
+	}
+	if got := store.atom().Status.Phase; got != domain.PhasePending {
+		t.Fatalf("shutdown phase=%s, want Pending", got)
+	}
+	if snapshots, err := c.Snapshot(context.Background(), "atom-1"); err != nil || len(snapshots) != 0 {
+		t.Fatalf("post-shutdown snapshot=%#v, err=%v", snapshots, err)
+	}
+}
+
+func TestActivePersistedStateIsNotTreatedAsStopped(t *testing.T) {
+	atom := testAtom()
+	atom.Status = domain.AtomStatus{Phase: domain.PhaseReady, DesiredReplicas: 1, ReadyReplicas: 1, ObservedGeneration: 1, Reason: "ProcessesRunning"}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhaseFailed || got.Reason != "RuntimeStateUnknown" {
+		t.Fatalf("status = %#v", got)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d processes while prior runtime state was unknown", starts)
+	}
+}
+
+func TestAdmissionReadinessBlockKeepsAtomPending(t *testing.T) {
+	atom := testAtom()
+	atom.Status.Conditions = []domain.Condition{{Type: "NetworkPolicyEnforced", Status: "False", Reason: "NoProvider", Message: "Bonds are not enforced"}}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhasePending || got.Reason != "NetworkPolicyEnforcementPending" {
+		t.Fatalf("status = %#v", got)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d processes despite admission readiness block", starts)
+	}
+}
+
+func TestSnapshotReplicaReturnsOnlyRequestedCappedLogTail(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Replicas = 2
+	atom.Status.DesiredReplicas = 2
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	runtime.logs["process-1"] = native.LogOutput{Stdout: strings.Repeat("a", 128), Stderr: strings.Repeat("b", 128), Limit: 256}
+	runtime.logs["process-2"] = native.LogOutput{Stdout: strings.Repeat("c", 2*MaxLogTailBytes), Stderr: strings.Repeat("d", 2*MaxLogTailBytes), Limit: 2 * MaxLogTailBytes}
+	runtime.mu.Unlock()
+	snapshot, err := c.SnapshotReplica(context.Background(), atom.Metadata.ID, 0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Replica != 0 || snapshot.Logs.Stdout != "aaaaaaaa" || snapshot.Logs.Stderr != "bbbbbbbb" || snapshot.Logs.Limit != 8 {
+		t.Fatalf("unexpected tail snapshot: %#v", snapshot)
+	}
+	large, err := c.SnapshotReplica(context.Background(), atom.Metadata.ID, 1, MaxLogTailBytes+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(large.Logs.Stdout) != MaxLogTailBytes || len(large.Logs.Stderr) != MaxLogTailBytes || large.Logs.Limit != MaxLogTailBytes {
+		t.Fatalf("log tail cap mismatch: stdout=%d stderr=%d limit=%d", len(large.Logs.Stdout), len(large.Logs.Stderr), large.Logs.Limit)
+	}
+	if _, err := c.SnapshotReplica(context.Background(), atom.Metadata.ID, 9, 10); !errors.Is(err, ErrReplicaNotFound) {
+		t.Fatalf("missing replica error=%v", err)
+	}
+}
+
+func TestSchedulerReservationsKeepSecondAtomPending(t *testing.T) {
+	first, second := testAtom(), testAtom()
+	second.Metadata.ID, second.Metadata.Name = "atom-2", "worker"
+	store := newMemoryStore(first)
+	second.Metadata.ResourceVersion, second.Metadata.Generation = 1, 1
+	store.mu.Lock()
+	store.atoms[second.Metadata.ID] = second
+	store.mu.Unlock()
+	runtime := newFakeRuntime()
+	c := newTestController(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 150, MemoryBytes: 2 << 20, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}, Labels: map[string]string{"mode": "standalone"}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 1 {
+		t.Fatalf("started %d processes; only one replica fits local capacity", starts)
+	}
+	secondStatus, err := store.GetAtom(context.Background(), "atom-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondStatus.Status.Phase != domain.PhasePending || secondStatus.Status.Reason != "SchedulingPending" {
+		t.Fatalf("second atom status=%#v; want pending scheduling status", secondStatus.Status)
+	}
+	found := false
+	for _, condition := range secondStatus.Status.Conditions {
+		if strings.Contains(condition.Message, "lacks unreserved") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("second atom has no actionable scheduler reason: %#v", secondStatus.Status.Conditions)
+	}
+}
+
+func TestUnsupportedLocalPlatformDoesNotStartNativeProcess(t *testing.T) {
+	store, runtime := newMemoryStore(testAtom()), newFakeRuntime()
+	c := newTestController(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "windows", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 1000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d native processes on an unsupported platform", starts)
+	}
+	status := store.atom().Status
+	if status.Phase != domain.PhasePending || status.Reason != "SchedulingPending" {
+		t.Fatalf("status=%#v", status)
+	}
+	if !strings.Contains(status.Conditions[0].Message, "unsupported") && !strings.Contains(status.Conditions[len(status.Conditions)-1].Message, "unsupported") {
+		found := false
+		for _, condition := range status.Conditions {
+			if strings.Contains(condition.Message, "supported Linux") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("unsupported platform reason missing: %#v", status.Conditions)
+		}
+	}
+}
+
+func TestRetryBudgetSurvivesControllerRestart(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Restart.MaxRetries = 2
+	store := newMemoryStore(atom)
+	firstRuntime := newFakeRuntime()
+	firstRuntime.startFailures = 10
+	firstController := newTestController(store, firstRuntime)
+	if err := firstController.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	secondRuntime := newFakeRuntime()
+	secondRuntime.startFailures = 10
+	secondController := newTestController(store, secondRuntime)
+	if err := secondController.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	thirdRuntime := newFakeRuntime()
+	thirdRuntime.startFailures = 10
+	thirdController := newTestController(store, thirdRuntime)
+	if err := thirdController.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := thirdRuntime.counts()
+	if starts != 1 {
+		t.Fatalf("third controller starts=%d, want final allowed retry", starts)
+	}
+	status := store.atom().Status
+	if status.Phase != domain.PhaseFailed || status.Reason != "StartFailed" {
+		t.Fatalf("final status=%#v", status)
+	}
+	foundExhausted := false
+	for _, condition := range status.Conditions {
+		if condition.Type == "ReplicaRetryExhausted" && condition.Reason == "replica-0" {
+			foundExhausted = true
+		}
+	}
+	if !foundExhausted {
+		t.Fatalf("retry exhaustion was not persisted: %#v", status.Conditions)
+	}
+
+	fourthRuntime := newFakeRuntime()
+	fourthRuntime.startFailures = 10
+	fourthController := newTestController(store, fourthRuntime)
+	if err := fourthController.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ = fourthRuntime.counts()
+	if starts != 0 {
+		t.Fatalf("restarted controller retried exhausted replica %d times", starts)
+	}
+}
+
+func TestActiveStateWithNetworkBlockNeverStartsAfterConditionClears(t *testing.T) {
+	atom := testAtom()
+	atom.Status = domain.AtomStatus{Phase: domain.PhaseReady, DesiredReplicas: 1, ReadyReplicas: 1, ObservedGeneration: 1, Reason: "ProcessesRunning", Conditions: []domain.Condition{{Type: "NetworkPolicyEnforced", Status: "False", Reason: "NoProvider", Message: "Bonds are not enforced"}}}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhasePending || got.Reason != "NetworkPolicyEnforcementPending" {
+		t.Fatalf("status = %#v", got)
+	}
+	store.mu.Lock()
+	current := store.atoms[atom.Metadata.ID]
+	current.Status.Conditions = nil // Simulate the provider condition disappearing after this daemon has marked runtime state unknown.
+	store.atoms[atom.Metadata.ID] = current
+	store.mu.Unlock()
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d processes after an unverified prior process lost its network block", starts)
+	}
+}

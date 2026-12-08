@@ -24,9 +24,6 @@ privileged = false
 provider = "vnet"
 network = "production"
 required = false
-[health]
-interval = "10s"
-timeout = "2s"
 [deployment]
 strategy = "rolling"
 max_unavailable = 1
@@ -44,10 +41,7 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	if result.Spec.Resources.CPUMilli != 2000 || result.Spec.Resources.MemoryBytes != 536870912 {
 		t.Fatalf("unexpected resources: %#v", result.Spec.Resources)
 	}
-	if result.Spec.Health.Interval.String() != "10s" || result.Spec.Health.Timeout.String() != "2s" {
-		t.Fatalf("unexpected health values: %#v", result.Spec.Health)
-	}
-	if len(result.Degraded) != 1 || !strings.Contains(result.Degraded[0], "not enforced") {
+	if len(result.Degraded) == 0 || !strings.Contains(strings.Join(result.Degraded, " "), "network") {
 		t.Fatalf("expected explicit network degradation, got %#v", result.Degraded)
 	}
 }
@@ -61,7 +55,7 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 
 func TestParseRejectsUnavailableMandatorySecurity(t *testing.T) {
 	manifest := strings.Replace(validManifest, "isolation = \"trusted\"", "isolation = \"restricted\"", 1)
-	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "not sandboxes") {
+	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cannot enforce isolation") {
 		t.Fatalf("expected native isolation refusal, got %v", err)
 	}
 }
@@ -80,5 +74,58 @@ func TestParseRejectsMissingRequiredFieldsAndInvalidResourceRanges(t *testing.T)
 	manifest := strings.Replace(validManifest, "cpu_millicores = 2000", "cpu_millicores = 0", 1)
 	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cpu_millicores") {
 		t.Fatalf("expected invalid CPU request error, got %v", err)
+	}
+}
+
+func TestParsePlacementConstraints(t *testing.T) {
+	manifest := validManifest + `
+[placement]
+architectures = ["amd64", "arm64"]
+node_selector = { region = "us-east", "k18.io/tier" = "edge" }
+spread_failure_domains = true
+`
+	result, err := Parse(strings.NewReader(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement := result.Spec.Placement
+	if len(placement.Architectures) != 2 || placement.Architectures[0] != "amd64" || placement.Architectures[1] != "arm64" {
+		t.Fatalf("unexpected architecture placement constraint: %#v", placement.Architectures)
+	}
+	if placement.NodeSelector["region"] != "us-east" || placement.NodeSelector["k18.io/tier"] != "edge" || !placement.SpreadFailureDomains {
+		t.Fatalf("unexpected placement constraints: %#v", placement)
+	}
+}
+
+func TestParseRejectsUnsupportedArchitectureAndInvalidNodeSelector(t *testing.T) {
+	unsupported := validManifest + "\n[placement]\narchitectures = [\"riscv64\"]\n"
+	if _, err := Parse(strings.NewReader(unsupported)); err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("expected unsupported placement architecture error, got %v", err)
+	}
+	invalidSelector := validManifest + "\n[placement]\nnode_selector = { \"bad key\" = \"value\" }\n"
+	if _, err := Parse(strings.NewReader(invalidSelector)); err == nil || !strings.Contains(err.Error(), "invalid key") {
+		t.Fatalf("expected invalid node selector key error, got %v", err)
+	}
+	invalidValue := validManifest + "\n[placement]\nnode_selector = { region = \"bad value\" }\n"
+	if _, err := Parse(strings.NewReader(invalidValue)); err == nil || !strings.Contains(err.Error(), "invalid value") {
+		t.Fatalf("expected invalid node selector value error, got %v", err)
+	}
+}
+
+func TestParseRejectsUnsupportedNativeHealthChecks(t *testing.T) {
+	manifest := validManifest + "\n[health]\nkind = \"process\"\ninterval = \"10s\"\ntimeout = \"2s\"\n"
+	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cannot enforce") {
+		t.Fatalf("expected native health check refusal, got %v", err)
+	}
+}
+
+func TestParseMarksUnenforcedOptionalBondsReadinessBlocked(t *testing.T) {
+	manifest := validManifest + "\n[[network.bonds]]\nsource = \"frontend\"\ndestination = \"backend\"\nprotocol = \"tcp\"\nports = [8080]\n"
+	result, err := Parse(strings.NewReader(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.ReadinessBlocked {
+		t.Fatalf("expected readiness block for unenforced Bonds policy: %#v", result)
 	}
 }

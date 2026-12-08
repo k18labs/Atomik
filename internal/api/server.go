@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -34,6 +35,9 @@ type Server struct {
 	store       Store
 	credentials *auth.Manager
 	localNode   map[string]any
+	processes   interface {
+		SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
+	}
 }
 
 type identityKey struct{}
@@ -98,10 +102,14 @@ type createDeploymentRequest struct {
 	Spec domain.AtomSpec `json:"spec"`
 }
 
-var namePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-
-func New(store Store, credentials *auth.Manager) *Server {
-	return &Server{store: store, credentials: credentials}
+func New(store Store, credentials *auth.Manager, processes ...interface {
+	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
+}) *Server {
+	server := &Server{store: store, credentials: credentials}
+	if len(processes) > 0 {
+		server.processes = processes[0]
+	}
+	return server
 }
 
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
@@ -268,19 +276,20 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if spec.Namespace == "" && identity.Role != auth.RoleAdmin && identity.Namespace != "" {
 		spec.Namespace = identity.Namespace
 	}
-	degraded, err := validateSpec(&spec)
+	admitted, err := admission.Validate(spec, admission.NativeCapabilities())
 	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "invalid_spec", bounded(err.Error(), 256))
+		writeAdmissionError(w, err)
 		return
 	}
+	spec = admitted.Spec
 	if !identity.Allows("write", spec.Namespace) {
 		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
 		return
 	}
 	now := time.Now().UTC()
-	status := domain.AtomStatus{Phase: domain.PhasePending, DesiredReplicas: spec.Replicas, LastTransitionTime: now}
-	for _, message := range degraded {
-		status.Conditions = append(status.Conditions, domain.Condition{Type: "Degraded", Status: "True", Reason: "OptionalProviderUnavailable", Message: message, LastTransitionTime: now})
+	status := domain.AtomStatus{Phase: domain.PhasePending, DesiredReplicas: spec.Replicas, LastTransitionTime: now, Conditions: admitted.Conditions}
+	if admitted.ReadinessBlocked {
+		status.Reason = "NetworkPolicyEnforcementPending"
 	}
 	atom := domain.Atom{Metadata: domain.ObjectMeta{Namespace: spec.Namespace, Name: spec.Name}, Spec: spec, Status: status}
 	created, err := s.store.CreateAtom(r.Context(), atom)
@@ -305,6 +314,10 @@ func (s *Server) deploymentRoute(w http.ResponseWriter, r *http.Request, suffix 
 	id := parts[0]
 	if strings.Contains(id, "%") || len(id) > 128 {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	if len(parts) == 2 && parts[1] == "logs" {
+		s.deploymentLogs(w, r, id)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "revisions" {
@@ -360,120 +373,58 @@ func (s *Server) deploymentRoute(w http.ResponseWriter, r *http.Request, suffix 
 	writeJSON(w, http.StatusOK, redactAtom(atom))
 }
 
-func validateSpec(spec *domain.AtomSpec) ([]string, error) {
-	if spec.SchemaVersion != domain.CurrentSchemaVersion {
-		return nil, fmt.Errorf("schema_version must be %d", domain.CurrentSchemaVersion)
-	}
-	if !namePattern.MatchString(spec.Name) {
-		return nil, errors.New("spec.name must be a valid lowercase DNS-style name")
-	}
-	if spec.Namespace == "" {
-		spec.Namespace = "default"
-	}
-	if !namePattern.MatchString(spec.Namespace) {
-		return nil, errors.New("spec.namespace must be a valid lowercase DNS-style name")
-	}
-	if spec.Runtime != domain.RuntimeNative {
-		return nil, fmt.Errorf("runtime %q is unavailable; supported runtime: native", spec.Runtime)
-	}
-	if strings.TrimSpace(spec.Artifact) == "" || strings.ContainsRune(spec.Artifact, '\x00') {
-		return nil, errors.New("spec.artifact must be a non-empty executable path")
-	}
-	if spec.Replicas < 1 || spec.Replicas > 10000 {
-		return nil, errors.New("spec.replicas must be between 1 and 10000")
-	}
-	if spec.Resources.CPUMilli <= 0 || spec.Resources.MemoryBytes <= 0 {
-		return nil, errors.New("positive CPU and memory requests are required")
-	}
-	if spec.Resources.PIDs < 0 {
-		return nil, errors.New("resources.pids cannot be negative")
-	}
-	if spec.Security.Isolation != domain.IsolationTrusted {
-		return nil, errors.New("native workloads require security.isolation=trusted; native process supervision is not a sandbox")
-	}
-	if spec.Security.VerifySignature {
-		return nil, errors.New("signature verification is required but no verifier is available")
-	}
-	if spec.Security.Privileged {
-		return nil, errors.New("privileged workloads are unsupported")
-	}
-	if spec.Security.MemoryRequired {
-		return nil, fmt.Errorf("required memory provider %q is unavailable", spec.Security.MemoryProvider)
-	}
-	if spec.Security.NetworkRequired || spec.Network.Required {
-		return nil, fmt.Errorf("required network provider %q is unavailable", firstNonEmpty(spec.Security.NetworkProvider, spec.Network.Provider))
-	}
-	if spec.Network.Public {
-		return nil, errors.New("public network exposure is unsupported without an exposure controller")
-	}
-	if strings.ContainsRune(spec.WorkingDir, '\x00') {
-		return nil, errors.New("working_dir contains a NUL byte")
-	}
-	for key, value := range spec.Environment {
-		if !validEnvName(key) || strings.ContainsRune(value, '\x00') {
-			return nil, fmt.Errorf("invalid environment entry %q", key)
-		}
-	}
-	for _, arg := range spec.Args {
-		if strings.ContainsRune(arg, '\x00') {
-			return nil, errors.New("args contain a NUL byte")
-		}
-	}
-	if spec.Health.Kind != "" {
-		if spec.Health.Kind != "process" && spec.Health.Kind != "http" && spec.Health.Kind != "exec" {
-			return nil, errors.New("health.kind must be process, http, or exec")
-		}
-		if spec.Health.Interval <= 0 || spec.Health.Timeout <= 0 || spec.Health.Timeout > spec.Health.Interval {
-			return nil, errors.New("health timeout and interval are invalid")
-		}
-		if (spec.Health.Kind == "http" || spec.Health.Kind == "exec") && strings.TrimSpace(spec.Health.Target) == "" {
-			return nil, errors.New("health.target is required for HTTP and exec checks")
-		}
-	}
-	if spec.Restart.Mode != "" && spec.Restart.Mode != "never" && spec.Restart.Mode != "on-failure" && spec.Restart.Mode != "always" {
-		return nil, errors.New("restart.mode must be never, on-failure, or always")
-	}
-	if spec.Restart.MaxRetries < 0 || spec.Restart.MaxRetries > 100 || spec.Restart.BackoffMillis < 0 || spec.Restart.BackoffMillis > 86_400_000 {
-		return nil, errors.New("restart retry or backoff limits are invalid")
-	}
-	if spec.Deployment.Strategy != "" && spec.Deployment.Strategy != "rolling" && spec.Deployment.Strategy != "recreate" {
-		return nil, errors.New("deployment.strategy must be rolling or recreate")
-	}
-	if spec.Deployment.MaxUnavailable < 0 || spec.Deployment.MaxUnavailable > spec.Replicas {
-		return nil, errors.New("deployment.max_unavailable is outside replica range")
-	}
-	var degraded []string
-	if spec.Security.MemoryProvider != "" {
-		degraded = append(degraded, fmt.Sprintf("optional memory provider %q is not installed; memory hardening is not enforced", spec.Security.MemoryProvider))
-	}
-	if provider := firstNonEmpty(spec.Security.NetworkProvider, spec.Network.Provider); provider != "" {
-		degraded = append(degraded, fmt.Sprintf("optional network provider %q is not installed; network policy is not enforced", provider))
-	}
-	if len(spec.Network.Bonds) > 0 {
-		degraded = append(degraded, "Bonds are recorded as intent only; no network policy backend enforces them")
-	}
-	return degraded, nil
-}
+const defaultLogTailBytes = 16 << 10
+const maxLogTailBytes = 64 << 10
 
-func validEnvName(s string) bool {
-	if s == "" {
-		return false
+func (s *Server) deploymentLogs(w http.ResponseWriter, r *http.Request, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
 	}
-	for i, c := range s {
-		if !(c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || i > 0 && c >= '0' && c <= '9') {
-			return false
+	atom, err := s.store.GetAtom(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !identityFrom(r).Allows("read", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "namespace access is not allowed")
+		return
+	}
+	if s.processes == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "process log provider is unavailable")
+		return
+	}
+	query := r.URL.Query()
+	if len(query["replica"]) > 1 || len(query["tail"]) > 1 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "replica and tail may appear once")
+		return
+	}
+	replica, tailBytes := 0, defaultLogTailBytes
+	if values, ok := query["replica"]; ok {
+		n, parseErr := strconv.Atoi(values[0])
+		if parseErr != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_query", "replica must be a nonnegative integer")
+			return
 		}
+		replica = n
 	}
-	return true
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
+	if values, ok := query["tail"]; ok {
+		n, parseErr := strconv.Atoi(values[0])
+		if parseErr != nil || n < 1 || n > maxLogTailBytes {
+			writeError(w, http.StatusBadRequest, "invalid_query", "tail must be between 1 and 65536 bytes")
+			return
 		}
+		tailBytes = n
 	}
-	return ""
+	snapshot, err := s.processes.SnapshotReplica(r.Context(), id, replica, tailBytes)
+	if errors.Is(err, controller.ErrReplicaNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "replica process not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not read replica logs")
+		return
+	}
+	writeJSON(w, http.StatusOK, snapshot)
 }
 
 func isJSON(r *http.Request) bool {
@@ -501,6 +452,21 @@ func bounded(value string, limit int) string {
 		return value
 	}
 	return string(runes[:limit])
+}
+
+func writeAdmissionError(w http.ResponseWriter, err error) {
+	var admissionErr *admission.Error
+	if !errors.As(err, &admissionErr) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_spec", "workload spec did not pass admission checks")
+		return
+	}
+	code := string(admissionErr.Code)
+	switch admissionErr.Code {
+	case admission.CodeInvalidSpec, admission.CodeUnsupportedRuntime, admission.CodeUnsupportedCapability, admission.CodePolicyViolation:
+	default:
+		code = "invalid_spec"
+	}
+	writeError(w, http.StatusUnprocessableEntity, code, bounded(admissionErr.Error(), 256))
 }
 
 func redactRevision(revision domain.Revision) (domain.Revision, error) {
