@@ -1,5 +1,7 @@
 # Security Policy
 
+This repository follows the [K18Labs organization security policy](https://github.com/k18labs/.github/blob/main/SECURITY.md). The project-specific notes below supplement that shared reporting and disclosure policy.
+
 Atomik is experimental. Do not rely on it for hostile workload isolation or production security guarantees until the design's release gates and an independent security review are complete.
 
 ## Scope and guarantees
