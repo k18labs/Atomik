@@ -16,6 +16,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -24,11 +25,12 @@ const DefaultPageSize = 100
 const MaxPageSize = state.MaxPageLimit
 
 type Store interface {
-	CreateAtom(context.Context, domain.Atom) (domain.Atom, error)
+	CreateAtomAudited(context.Context, string, domain.Atom) (domain.Atom, error)
 	GetAtom(context.Context, string) (domain.Atom, error)
 	GetAtomByName(context.Context, string, string) (domain.Atom, error)
-	UpdateSpec(context.Context, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
-	UpdateSpecRollback(context.Context, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
+	UpdateSpecAudited(context.Context, string, string, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
+	UpdateSpecRollbackAudited(context.Context, string, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
+	ListAuditEvents(context.Context, string, int, int) ([]state.AuditEvent, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
@@ -37,6 +39,7 @@ type Store interface {
 type Server struct {
 	store       Store
 	credentials *auth.Manager
+	metrics     *observability.Metrics
 	localNode   map[string]any
 	processes   interface {
 		SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
@@ -125,14 +128,58 @@ type rollbackDeploymentRequest struct {
 func New(store Store, credentials *auth.Manager, processes ...interface {
 	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
 }) *Server {
-	server := &Server{store: store, credentials: credentials}
+	server := &Server{store: store, credentials: credentials, metrics: observability.NewMetrics()}
 	if len(processes) > 0 {
 		server.processes = processes[0]
 	}
 	return server
 }
 
-func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		tracked := &statusResponseWriter{ResponseWriter: w}
+		s.serveHTTP(tracked, r)
+		status := tracked.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		s.metrics.ObserveRequest(r.URL.Path, r.Method, status, time.Since(started))
+	})
+}
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusResponseWriter) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusResponseWriter) Write(body []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func boundedRequestBody(w http.ResponseWriter, r *http.Request) io.ReadCloser {
+	if unwrapped, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+		w = unwrapped.Unwrap()
+	}
+	return http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+}
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/livez" {
@@ -141,6 +188,26 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	if r.URL.Path == "/metrics" {
+		if s.credentials == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token required")
+			return
+		}
+		identity, err := bearerIdentity(r, s.credentials)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token required")
+			return
+		}
+		if !identity.Allows("read", identity.Namespace) {
+			writeError(w, http.StatusForbidden, "forbidden", "read access is not allowed")
+			return
+		}
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		s.metrics.Handler().ServeHTTP(w, r)
 		return
 	}
 	if r.URL.Path == "/v1" || strings.HasPrefix(r.URL.Path, "/v1/") {
@@ -199,9 +266,11 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"features": map[string]bool{
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
-				"health_checks": len(nativeCaps.HealthChecks) > 0,
+				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 			},
 		})
+	case path == "/v1/audit":
+		s.listAuditEvents(w, r)
 	case path == "/v1/nodes":
 		id := identityFrom(r)
 		if !id.Allows("read", id.Namespace) {
@@ -264,6 +333,41 @@ func (s *Server) listAtoms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newPageResponse(page, items, total))
 }
 
+func (s *Server) listAuditEvents(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	identity := identityFrom(r)
+	if identity.Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required for audit events")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	atomIDs, exists := r.URL.Query()["atom_id"]
+	if exists && len(atomIDs) != 1 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "atom_id must appear once")
+		return
+	}
+	atomID := ""
+	if len(atomIDs) == 1 {
+		atomID = atomIDs[0]
+	}
+	items, err := s.store.ListAuditEvents(r.Context(), atomID, page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
+}
+
 func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -285,7 +389,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	r.Body = boundedRequestBody(w, r)
 	defer r.Body.Close()
 	var body createDeploymentRequest
 	decoder := json.NewDecoder(r.Body)
@@ -323,7 +427,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		status.Reason = "NetworkPolicyEnforcementPending"
 	}
 	atom := domain.Atom{Metadata: domain.ObjectMeta{Namespace: spec.Namespace, Name: spec.Name}, Spec: spec, Status: status}
-	created, err := s.store.CreateAtom(r.Context(), atom)
+	created, err := s.store.CreateAtomAudited(r.Context(), identity.ID, atom)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -438,7 +542,7 @@ func (s *Server) stopDeployment(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	r.Body = boundedRequestBody(w, r)
 	defer r.Body.Close()
 	var body stopDeploymentRequest
 	decoder := json.NewDecoder(r.Body)
@@ -461,7 +565,7 @@ func (s *Server) stopDeployment(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	atom.Spec.Suspended = true
-	updated, err := s.store.UpdateSpec(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, atom.Spec)
+	updated, err := s.store.UpdateSpecAudited(r.Context(), identity.ID, state.AuditActionStop, id, body.ExpectedGeneration, body.ExpectedResourceVersion, atom.Spec)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -479,7 +583,8 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 		writeStoreError(w, err)
 		return
 	}
-	if !identityFrom(r).Allows("write", atom.Metadata.Namespace) {
+	identity := identityFrom(r)
+	if !identity.Allows("write", atom.Metadata.Namespace) {
 		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
 		return
 	}
@@ -491,7 +596,7 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	r.Body = boundedRequestBody(w, r)
 	defer r.Body.Close()
 	var body scaleDeploymentRequest
 	decoder := json.NewDecoder(r.Body)
@@ -529,7 +634,7 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 		writeAdmissionError(w, err)
 		return
 	}
-	updated, err := s.store.UpdateSpec(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec)
+	updated, err := s.store.UpdateSpecAudited(r.Context(), identity.ID, state.AuditActionScale, id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -547,7 +652,8 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id s
 		writeStoreError(w, err)
 		return
 	}
-	if !identityFrom(r).Allows("write", atom.Metadata.Namespace) {
+	identity := identityFrom(r)
+	if !identity.Allows("write", atom.Metadata.Namespace) {
 		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
 		return
 	}
@@ -559,7 +665,7 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id s
 		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	r.Body = boundedRequestBody(w, r)
 	defer r.Body.Close()
 	var body rollbackDeploymentRequest
 	decoder := json.NewDecoder(r.Body)
@@ -647,7 +753,7 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id s
 		writeJSON(w, http.StatusOK, redactAtom(atom))
 		return
 	}
-	updated, err := s.store.UpdateSpecRollback(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec, body.Revision)
+	updated, err := s.store.UpdateSpecRollbackAudited(r.Context(), identity.ID, id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec, body.Revision)
 	if err != nil {
 		writeStoreError(w, err)
 		return

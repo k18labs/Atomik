@@ -131,8 +131,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 2 {
-		t.Fatalf("schema version=%d err=%v, want 2", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 3 {
+		t.Fatalf("schema version=%d err=%v, want 3", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {

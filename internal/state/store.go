@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -168,6 +168,33 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if current < 3 {
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS audit_events (
+				sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+				id TEXT NOT NULL UNIQUE,
+				occurred_at TEXT NOT NULL,
+				actor_id TEXT NOT NULL CHECK (length(actor_id) <= 128),
+				action TEXT NOT NULL CHECK (action IN ('deploy','stop','scale','rollback')),
+				atom_id TEXT NOT NULL REFERENCES atoms(id) ON DELETE RESTRICT,
+				generation INTEGER NOT NULL CHECK (generation > 0),
+				resource_version INTEGER NOT NULL CHECK (resource_version > 0),
+				revision INTEGER NOT NULL CHECK (revision > 0),
+				rollback_target INTEGER NOT NULL DEFAULT 0 CHECK (rollback_target >= 0)
+			)`,
+			`CREATE INDEX IF NOT EXISTS audit_events_atom_sequence ON audit_events(atom_id, sequence DESC)`,
+			`CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+				BEFORE UPDATE ON audit_events
+				BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END`,
+			`CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+				BEFORE DELETE ON audit_events
+				BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END`,
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return fmt.Errorf("create audit event schema: %w", err)
+			}
+		}
+	}
 	if current < schemaVersion {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, schemaVersion, timestamp(time.Now())); err != nil {
 			return fmt.Errorf("record schema version: %w", err)
@@ -182,6 +209,19 @@ func (s *Store) migrate(ctx context.Context) error {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) CreateAtom(ctx context.Context, atom domain.Atom) (domain.Atom, error) {
+	return s.createAtom(ctx, "", atom)
+}
+
+// CreateAtomAudited creates a deployment and records the authenticated actor in
+// the immutable revision and audit log in the same transaction.
+func (s *Store) CreateAtomAudited(ctx context.Context, actorID string, atom domain.Atom) (domain.Atom, error) {
+	if err := validateAuditActor(actorID); err != nil {
+		return domain.Atom{}, err
+	}
+	return s.createAtom(ctx, actorID, atom)
+}
+
+func (s *Store) createAtom(ctx context.Context, actorID string, atom domain.Atom) (domain.Atom, error) {
 	if atom.Spec.Name == "" {
 		atom.Spec.Name = atom.Metadata.Name
 	}
@@ -263,9 +303,12 @@ func (s *Store) CreateAtom(ctx context.Context, atom domain.Atom) (domain.Atom, 
 		}
 		return domain.Atom{}, fmt.Errorf("insert atom: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by) VALUES(?,?,?,?,?,?,?)`, revisionID, atom.Metadata.ID, 1, digest, specJSON, timestamp(now), "")
+	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by) VALUES(?,?,?,?,?,?,?)`, revisionID, atom.Metadata.ID, 1, digest, specJSON, timestamp(now), actorID)
 	if err != nil {
 		return domain.Atom{}, fmt.Errorf("insert initial revision: %w", err)
+	}
+	if err := insertAuditEvent(ctx, tx, actorID, AuditActionDeploy, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, 1, 0); err != nil {
+		return domain.Atom{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.Atom{}, fmt.Errorf("commit atom creation: %w", err)
@@ -367,7 +410,19 @@ func (s *Store) ListAtomsPage(ctx context.Context, namespace string, limit, offs
 }
 
 func (s *Store) UpdateSpec(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
-	return s.updateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec, 0)
+	return s.updateSpec(ctx, "", "", id, expectedGeneration, expectedResourceVersion, spec, 0)
+}
+
+// UpdateSpecAudited appends an attributed revision and audit record for a
+// management mutation. Only the fixed management actions are accepted.
+func (s *Store) UpdateSpecAudited(ctx context.Context, actorID, action, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
+	if err := validateAuditActor(actorID); err != nil {
+		return domain.Atom{}, err
+	}
+	if action != AuditActionDeploy && action != AuditActionStop && action != AuditActionScale {
+		return domain.Atom{}, fmt.Errorf("%w: unsupported audit action", ErrInvalid)
+	}
+	return s.updateSpec(ctx, actorID, action, id, expectedGeneration, expectedResourceVersion, spec, 0)
 }
 
 // UpdateSpecRollback appends a desired revision and records which immutable
@@ -376,10 +431,22 @@ func (s *Store) UpdateSpecRollback(ctx context.Context, id string, expectedGener
 	if rollbackTarget <= 0 {
 		return domain.Atom{}, fmt.Errorf("%w: rollback target must be positive", ErrInvalid)
 	}
-	return s.updateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
+	return s.updateSpec(ctx, "", "", id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
 }
 
-func (s *Store) updateSpec(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
+// UpdateSpecRollbackAudited records a rollback together with its actor and
+// immutable target marker in one transaction.
+func (s *Store) UpdateSpecRollbackAudited(ctx context.Context, actorID, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
+	if err := validateAuditActor(actorID); err != nil {
+		return domain.Atom{}, err
+	}
+	if rollbackTarget <= 0 {
+		return domain.Atom{}, fmt.Errorf("%w: rollback target must be positive", ErrInvalid)
+	}
+	return s.updateSpec(ctx, actorID, AuditActionRollback, id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
+}
+
+func (s *Store) updateSpec(ctx context.Context, actorID, auditAction, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
 	if expectedGeneration <= 0 || expectedResourceVersion <= 0 {
 		return domain.Atom{}, fmt.Errorf("%w: expected versions must be positive", ErrInvalid)
 	}
@@ -434,7 +501,7 @@ func (s *Store) updateSpec(ctx context.Context, id string, expectedGeneration, e
 			return domain.Atom{}, fmt.Errorf("%w: rollback target must be an earlier revision", ErrInvalid)
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by,rollback_target) VALUES(?,?,?,?,?,?,?,?)`, revisionID, id, next, digest, specJSON, timestamp(now), "", rollbackTarget)
+	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by,rollback_target) VALUES(?,?,?,?,?,?,?,?)`, revisionID, id, next, digest, specJSON, timestamp(now), actorID, rollbackTarget)
 	if err != nil {
 		return domain.Atom{}, fmt.Errorf("append immutable revision: %w", err)
 	}
@@ -451,6 +518,9 @@ func (s *Store) updateSpec(ctx context.Context, id string, expectedGeneration, e
 		return domain.Atom{}, fmt.Errorf("update desired replica status: %w", err)
 	}
 	a.Status.DesiredReplicas = spec.Replicas
+	if err := insertAuditEvent(ctx, tx, actorID, auditAction, id, a.Metadata.Generation, a.Metadata.ResourceVersion, next, rollbackTarget); err != nil {
+		return domain.Atom{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.Atom{}, fmt.Errorf("commit spec update: %w", err)
 	}

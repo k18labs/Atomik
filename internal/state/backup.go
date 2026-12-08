@@ -133,6 +133,21 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 	if result.SchemaVersion < 1 {
 		return result, fmt.Errorf("backup schema version %d is unsupported", result.SchemaVersion)
 	}
+	if result.SchemaVersion >= 3 {
+		for _, name := range []string{"audit_events", "audit_events_no_update", "audit_events_no_delete"} {
+			objectType := "table"
+			if strings.HasPrefix(name, "audit_events_no_") {
+				objectType = "trigger"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup audit schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {
 		return result, fmt.Errorf("count backup atoms: %w", err)
 	}

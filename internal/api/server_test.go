@@ -22,6 +22,7 @@ import (
 type fakeStore struct {
 	atoms     map[string]domain.Atom
 	revisions map[string][]domain.Revision
+	audit     []state.AuditEvent
 	nextID    int
 }
 
@@ -43,6 +44,16 @@ func (f *fakeStore) CreateAtom(_ context.Context, atom domain.Atom) (domain.Atom
 	b, _ := json.Marshal(atom.Spec)
 	f.revisions[atom.Metadata.ID] = []domain.Revision{{ID: "revision-1", AtomID: atom.Metadata.ID, Number: 1, Digest: "sha256:abc", Spec: b, CreatedAt: atom.Metadata.CreatedAt}}
 	return atom, nil
+}
+
+func (f *fakeStore) CreateAtomAudited(ctx context.Context, actorID string, atom domain.Atom) (domain.Atom, error) {
+	created, err := f.CreateAtom(ctx, atom)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	f.revisions[created.Metadata.ID][0].CreatedBy = actorID
+	f.appendAudit(actorID, state.AuditActionDeploy, created, 1, 0)
+	return created, nil
 }
 
 func (f *fakeStore) GetAtom(_ context.Context, id string) (domain.Atom, error) {
@@ -80,6 +91,19 @@ func (f *fakeStore) UpdateSpec(_ context.Context, id string, expectedGeneration,
 	return atom, nil
 }
 
+func (f *fakeStore) UpdateSpecAudited(ctx context.Context, actorID, action, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
+	updated, err := f.UpdateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	revisions := f.revisions[id]
+	revision := &revisions[len(revisions)-1]
+	revision.CreatedBy = actorID
+	f.revisions[id] = revisions
+	f.appendAudit(actorID, action, updated, revision.Number, 0)
+	return updated, nil
+}
+
 func (f *fakeStore) UpdateSpecRollback(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, target int64) (domain.Atom, error) {
 	atom, err := f.UpdateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec)
 	if err != nil {
@@ -89,6 +113,44 @@ func (f *fakeStore) UpdateSpecRollback(ctx context.Context, id string, expectedG
 	revisions[len(revisions)-1].RollbackTarget = target
 	f.revisions[id] = revisions
 	return atom, nil
+}
+
+func (f *fakeStore) UpdateSpecRollbackAudited(ctx context.Context, actorID, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, target int64) (domain.Atom, error) {
+	updated, err := f.UpdateSpecRollback(ctx, id, expectedGeneration, expectedResourceVersion, spec, target)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	revisions := f.revisions[id]
+	revision := &revisions[len(revisions)-1]
+	revision.CreatedBy = actorID
+	f.revisions[id] = revisions
+	f.appendAudit(actorID, state.AuditActionRollback, updated, revision.Number, target)
+	return updated, nil
+}
+
+func (f *fakeStore) appendAudit(actorID, action string, atom domain.Atom, revision, rollbackTarget int64) {
+	f.audit = append(f.audit, state.AuditEvent{
+		ID: fmt.Sprintf("audit-%d", len(f.audit)+1), OccurredAt: time.Now().UTC(), ActorID: actorID,
+		Action: action, AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation,
+		ResourceVersion: atom.Metadata.ResourceVersion, Revision: revision, RollbackTarget: rollbackTarget,
+	})
+}
+
+func (f *fakeStore) ListAuditEvents(_ context.Context, atomID string, limit, offset int) ([]state.AuditEvent, error) {
+	items := make([]state.AuditEvent, 0, len(f.audit))
+	for i := len(f.audit) - 1; i >= 0; i-- {
+		if atomID == "" || f.audit[i].AtomID == atomID {
+			items = append(items, f.audit[i])
+		}
+	}
+	if offset >= len(items) {
+		return []state.AuditEvent{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end], nil
 }
 
 func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
@@ -188,6 +250,117 @@ func request(server *Server, method, target, token, body string) *httptest.Respo
 	w := httptest.NewRecorder()
 	server.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestMetricsEndpointRequiresAuthenticationAndUsesBoundedRoutes(t *testing.T) {
+	server, token, _ := newTestServer(t, auth.RoleViewer, "default")
+	request(server, http.MethodGet, "/v1/capabilities", token, "")
+	metrics := request(server, http.MethodGet, "/metrics", token, "")
+	if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), `atomik_http_requests_total{route="/v1/capabilities",method="GET",status="2xx"} 1`) {
+		t.Fatalf("authenticated metrics status=%d body=%q", metrics.Code, metrics.Body.String())
+	}
+	if strings.Contains(metrics.Body.String(), token) {
+		t.Fatal("metrics output leaked the bearer token")
+	}
+	unauthorized := request(server, http.MethodGet, "/metrics", "", "")
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated metrics status=%d, want %d", unauthorized.Code, http.StatusUnauthorized)
+	}
+}
+
+type multiStatusResponseWriter struct {
+	header   http.Header
+	statuses []int
+}
+
+func (w *multiStatusResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *multiStatusResponseWriter) Write(body []byte) (int, error) { return len(body), nil }
+func (w *multiStatusResponseWriter) WriteHeader(status int) {
+	w.statuses = append(w.statuses, status)
+}
+
+func TestMetricsStatusWriterCapturesFinalResponseAfterInterim(t *testing.T) {
+	inner := &multiStatusResponseWriter{}
+	tracked := &statusResponseWriter{ResponseWriter: inner}
+	tracked.WriteHeader(http.StatusContinue)
+	tracked.WriteHeader(http.StatusNoContent)
+	if tracked.status != http.StatusNoContent {
+		t.Fatalf("recorded status=%d, want final status %d", tracked.status, http.StatusNoContent)
+	}
+	if len(inner.statuses) != 2 || inner.statuses[0] != http.StatusContinue || inner.statuses[1] != http.StatusNoContent {
+		t.Fatalf("underlying response statuses=%v", inner.statuses)
+	}
+}
+
+func TestAuditAPIAttributesCommittedDeployAndScaleWithoutPayloads(t *testing.T) {
+	ctx := context.Background()
+	store, err := state.Open(filepath.Join(t.TempDir(), "atomik.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator, token, err := manager.Create("operator", auth.RoleAdmin, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := New(store, manager)
+	body, err := json.Marshal(createDeploymentRequest{Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdResponse := request(server, http.MethodPost, "/v1/deployments", token, string(body))
+	if createdResponse.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", createdResponse.Code, createdResponse.Body.String())
+	}
+	var created domain.Atom
+	if err := json.Unmarshal(createdResponse.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	scaleBody := fmt.Sprintf(`{"replicas":2,"expected_generation":%d,"expected_resource_version":%d}`, created.Metadata.Generation, created.Metadata.ResourceVersion)
+	scaled := request(server, http.MethodPost, "/v1/deployments/"+created.Metadata.ID+"/scale", token, scaleBody)
+	if scaled.Code != http.StatusAccepted {
+		t.Fatalf("scale status=%d body=%s", scaled.Code, scaled.Body.String())
+	}
+	malformed := request(server, http.MethodPost, "/v1/deployments", token, `{"spec":{}}`)
+	if malformed.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("malformed deployment status=%d body=%s", malformed.Code, malformed.Body.String())
+	}
+	events, err := store.ListAuditEvents(ctx, created.Metadata.ID, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Action != state.AuditActionScale || events[1].Action != state.AuditActionDeploy {
+		t.Fatalf("audit event sequence=%#v", events)
+	}
+	for _, event := range events {
+		if event.ActorID != operator.ID || event.AtomID != created.Metadata.ID {
+			t.Errorf("audit event attribution=%#v", event)
+		}
+	}
+	revision, err := store.GetRevision(ctx, created.Metadata.ID, 1)
+	if err != nil || revision.CreatedBy != operator.ID {
+		t.Fatalf("initial revision actor=%q err=%v", revision.CreatedBy, err)
+	}
+	listed := request(server, http.MethodGet, "/v1/audit?atom_id="+created.Metadata.ID, token, "")
+	if listed.Code != http.StatusOK || strings.Contains(listed.Body.String(), "do-not-return") {
+		t.Fatalf("audit listing status=%d body=%s", listed.Code, listed.Body.String())
+	}
+	viewer, viewerToken, err := manager.Create("viewer", auth.RoleViewer, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := request(server, http.MethodGet, "/v1/audit", viewerToken, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("non-admin audit access status=%d, want forbidden for %s", response.Code, viewer.ID)
+	}
 }
 
 func TestDeploymentLogsRequireNamespaceReadAndCapTail(t *testing.T) {
@@ -711,6 +884,9 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	}
 	if !result.Features["health_checks"] {
 		t.Fatalf("health_checks must be advertised when native checks are enforced: %s", w.Body.String())
+	}
+	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] {
+		t.Fatalf("implemented observability features are missing from capabilities: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {
 		t.Fatalf("native health check kinds are missing from capabilities: %s", w.Body.String())
