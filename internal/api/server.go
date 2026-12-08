@@ -28,6 +28,8 @@ type Store interface {
 	GetAtom(context.Context, string) (domain.Atom, error)
 	GetAtomByName(context.Context, string, string) (domain.Atom, error)
 	UpdateSpec(context.Context, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
+	UpdateSpecRollback(context.Context, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
+	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
 }
@@ -110,6 +112,12 @@ type stopDeploymentRequest struct {
 
 type scaleDeploymentRequest struct {
 	Replicas                int   `json:"replicas"`
+	ExpectedGeneration      int64 `json:"expected_generation"`
+	ExpectedResourceVersion int64 `json:"expected_resource_version"`
+}
+
+type rollbackDeploymentRequest struct {
+	Revision                int64 `json:"revision,omitempty"`
 	ExpectedGeneration      int64 `json:"expected_generation"`
 	ExpectedResourceVersion int64 `json:"expected_resource_version"`
 }
@@ -340,6 +348,10 @@ func (s *Server) deploymentRoute(w http.ResponseWriter, r *http.Request, suffix 
 		s.scaleDeployment(w, r, id)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "rollback" {
+		s.rollbackDeployment(w, r, id)
+		return
+	}
 	if len(parts) == 2 && parts[1] == "revisions" {
 		if !requireMethod(w, r, http.MethodGet) {
 			return
@@ -512,6 +524,125 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 	w.Header().Set("Location", "/v1/deployments/"+id)
+	writeJSON(w, http.StatusAccepted, redactAtom(updated))
+}
+
+func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	atom, err := s.store.GetAtom(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !identityFrom(r).Allows("write", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
+		return
+	}
+	if !isJSON(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content type must be application/json")
+		return
+	}
+	if r.ContentLength > MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	defer r.Body.Close()
+	var body rollbackDeploymentRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must include expected_generation and expected_resource_version")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) || body.ExpectedGeneration < 1 || body.ExpectedResourceVersion < 1 || body.Revision < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request must contain one object with positive versions and a nonnegative revision")
+		return
+	}
+	if body.ExpectedGeneration != atom.Metadata.Generation || body.ExpectedResourceVersion != atom.Metadata.ResourceVersion {
+		writeError(w, http.StatusConflict, "conflict", "deployment changed; inspect it again before rolling back")
+		return
+	}
+	if body.Revision == 0 {
+		_, total, err := s.store.ListRevisionsPage(r.Context(), id, 1, 0)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if total < 2 || total > int64(^uint(0)>>1) {
+			writeError(w, http.StatusConflict, "no_previous_revision", "deployment has no previous revision to restore")
+			return
+		}
+		latest, _, err := s.store.ListRevisionsPage(r.Context(), id, 1, int(total-1))
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if len(latest) != 1 || latest[0].Number < 2 {
+			writeError(w, http.StatusConflict, "no_previous_revision", "deployment has no previous revision to restore")
+			return
+		}
+		body.Revision = latest[0].RollbackTarget
+		if body.Revision == 0 {
+			body.Revision = latest[0].Number - 1
+		}
+	}
+	revision, err := s.store.GetRevision(r.Context(), id, body.Revision)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var restored domain.AtomSpec
+	if err := json.Unmarshal(revision.Spec, &restored); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "stored revision is invalid")
+		return
+	}
+	if restored.Name != atom.Metadata.Name || (restored.Namespace != "" && restored.Namespace != atom.Metadata.Namespace) {
+		writeError(w, http.StatusUnprocessableEntity, "rollback_identity_change", "rollback cannot change the deployment name or namespace")
+		return
+	}
+	// Older manifests may omit namespace. Keep rollback scoped to the current
+	// object rather than allowing admission defaults to move it elsewhere.
+	restored.Namespace = atom.Metadata.Namespace
+	admitted, err := admission.Validate(restored, admission.NativeCapabilities())
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	if admitted.Spec.Replicas > controller.DefaultMaxReplicas {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_replicas", fmt.Sprintf("restored revision exceeds the controller limit of %d replicas", controller.DefaultMaxReplicas))
+		return
+	}
+	currentSpec, err := json.Marshal(atom.Spec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not compare deployment specs")
+		return
+	}
+	rollbackSpec, err := json.Marshal(admitted.Spec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not encode rollback spec")
+		return
+	}
+	if string(currentSpec) == string(rollbackSpec) {
+		w.Header().Set("Location", "/v1/deployments/"+id)
+		w.Header().Set("Warning", `299 atomik "rollback restores desired state; it cannot undo external side effects and may resume workloads"`)
+		writeJSON(w, http.StatusOK, redactAtom(atom))
+		return
+	}
+	updated, err := s.store.UpdateSpecRollback(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec, body.Revision)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/deployments/"+id)
+	w.Header().Set("Warning", `299 atomik "rollback restores desired state; it cannot undo external side effects and may resume workloads"`)
 	writeJSON(w, http.StatusAccepted, redactAtom(updated))
 }
 

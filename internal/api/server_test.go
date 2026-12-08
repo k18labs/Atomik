@@ -79,6 +79,17 @@ func (f *fakeStore) UpdateSpec(_ context.Context, id string, expectedGeneration,
 	return atom, nil
 }
 
+func (f *fakeStore) UpdateSpecRollback(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, target int64) (domain.Atom, error) {
+	atom, err := f.UpdateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	revisions := f.revisions[id]
+	revisions[len(revisions)-1].RollbackTarget = target
+	f.revisions[id] = revisions
+	return atom, nil
+}
+
 func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
 	out := []domain.Atom{}
 	for _, a := range f.atoms {
@@ -110,6 +121,18 @@ func (f *fakeStore) ListRevisions(_ context.Context, id string) ([]domain.Revisi
 		return nil, state.ErrNotFound
 	}
 	return f.revisions[id], nil
+}
+
+func (f *fakeStore) GetRevision(_ context.Context, id string, number int64) (domain.Revision, error) {
+	if _, ok := f.atoms[id]; !ok {
+		return domain.Revision{}, state.ErrNotFound
+	}
+	for _, revision := range f.revisions[id] {
+		if revision.Number == number {
+			return revision, nil
+		}
+	}
+	return domain.Revision{}, state.ErrNotFound
 }
 
 func (f *fakeStore) ListRevisionsPage(ctx context.Context, id string, limit, offset int) ([]domain.Revision, int64, error) {
@@ -294,6 +317,96 @@ func TestScaleDeploymentUsesCASBoundsAndIsIdempotent(t *testing.T) {
 	w = request(viewerServer, http.MethodPost, "/v1/deployments/"+viewerAtom.Metadata.ID+"/scale", viewerToken, makeBody(2, viewerAtom.Metadata.Generation, viewerAtom.Metadata.ResourceVersion))
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("viewer scale status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestRollbackDeploymentRestoresImmutableRevisionAndIsIdempotent(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := atom.Spec
+	changed.Replicas = 3
+	current, err := store.UpdateSpec(context.Background(), atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, current.Metadata.Generation, current.Metadata.ResourceVersion)
+	path := "/v1/deployments/" + atom.Metadata.ID + "/rollback"
+	w := request(s, http.MethodPost, path, token, body)
+	if w.Code != http.StatusAccepted || !strings.Contains(strings.ToLower(w.Header().Get("Warning")), "external side effects") {
+		t.Fatalf("rollback status=%d warning=%q body=%s", w.Code, w.Header().Get("Warning"), w.Body.String())
+	}
+	rolledBack, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBack.Spec.Replicas != 1 || rolledBack.Metadata.Generation != current.Metadata.Generation+1 {
+		t.Fatalf("rollback did not restore revision 1: spec=%#v metadata=%#v", rolledBack.Spec, rolledBack.Metadata)
+	}
+	rollbackCount := len(store.revisions[atom.Metadata.ID])
+	defaultRepeat := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, rolledBack.Metadata.Generation, rolledBack.Metadata.ResourceVersion)
+	w = request(s, http.MethodPost, path, token, defaultRepeat)
+	if w.Code != http.StatusOK || len(store.revisions[atom.Metadata.ID]) != rollbackCount {
+		t.Fatalf("repeated default rollback should be idempotent; status=%d revisions=%d body=%s", w.Code, len(store.revisions[atom.Metadata.ID]), w.Body.String())
+	}
+	repeat := fmt.Sprintf(`{"revision":1,"expected_generation":%d,"expected_resource_version":%d}`, rolledBack.Metadata.Generation, rolledBack.Metadata.ResourceVersion)
+	w = request(s, http.MethodPost, path, token, repeat)
+	if w.Code != http.StatusOK || len(store.revisions[atom.Metadata.ID]) != rollbackCount {
+		t.Fatalf("repeated rollback status=%d revisions=%d body=%s", w.Code, len(store.revisions[atom.Metadata.ID]), w.Body.String())
+	}
+	stale := request(s, http.MethodPost, path, token, body)
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale rollback status=%d body=%s", stale.Code, stale.Body.String())
+	}
+}
+
+func TestRollbackWithoutPreviousRevisionAndViewerAreRejected(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, atom.Metadata.Generation, atom.Metadata.ResourceVersion)
+	path := "/v1/deployments/" + atom.Metadata.ID + "/rollback"
+	w := request(s, http.MethodPost, path, token, body)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "no_previous_revision") {
+		t.Fatalf("rollback without history status=%d body=%s", w.Code, w.Body.String())
+	}
+	viewer, viewerToken, viewerStore := newTestServer(t, auth.RoleViewer, "default")
+	viewerAtom, err := viewerStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerBody := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, viewerAtom.Metadata.Generation, viewerAtom.Metadata.ResourceVersion)
+	w = request(viewer, http.MethodPost, "/v1/deployments/"+viewerAtom.Metadata.ID+"/rollback", viewerToken, viewerBody)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("viewer rollback status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestRollbackRejectsInvalidStoredRevisionJSON(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := atom.Spec
+	changed.Replicas = 2
+	current, err := store.UpdateSpec(context.Background(), atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.revisions[atom.Metadata.ID][0].Spec = []byte("{")
+	body := fmt.Sprintf(`{"revision":1,"expected_generation":%d,"expected_resource_version":%d}`, current.Metadata.Generation, current.Metadata.ResourceVersion)
+	w := request(s, http.MethodPost, "/v1/deployments/"+atom.Metadata.ID+"/rollback", token, body)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"code":"internal"`) {
+		t.Fatalf("invalid stored revision status=%d body=%s", w.Code, w.Body.String())
+	}
+	unchanged, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil || unchanged.Spec.Replicas != 2 || unchanged.Metadata.Generation != current.Metadata.Generation {
+		t.Fatalf("invalid revision mutated desired state: atom=%#v err=%v", unchanged, err)
 	}
 }
 

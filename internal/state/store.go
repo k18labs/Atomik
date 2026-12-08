@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -111,6 +111,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			spec_json BLOB NOT NULL,
 			created_at TEXT NOT NULL,
 			created_by TEXT NOT NULL DEFAULT '',
+			rollback_target INTEGER NOT NULL DEFAULT 0 CHECK (rollback_target >= 0),
 			UNIQUE(atom_id, number)
 		)`,
 		`CREATE INDEX IF NOT EXISTS revisions_atom_number ON revisions(atom_id, number DESC)`,
@@ -133,6 +134,39 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if current > schemaVersion {
 		return fmt.Errorf("database schema version %d is newer than supported version %d", current, schemaVersion)
+	}
+	if current < 2 {
+		// Version 1 databases already have the revisions table, but do not
+		// record the rollback target of append-only rollback revisions.
+		rows, err := tx.QueryContext(ctx, `PRAGMA table_info(revisions)`)
+		if err != nil {
+			return fmt.Errorf("inspect revision schema: %w", err)
+		}
+		hasRollbackTarget := false
+		for rows.Next() {
+			var cid, notNull, primaryKey int
+			var name, columnType string
+			var defaultValue any
+			if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("read revision schema: %w", err)
+			}
+			if name == "rollback_target" {
+				hasRollbackTarget = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate revision schema: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close revision schema: %w", err)
+		}
+		if !hasRollbackTarget {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE revisions ADD COLUMN rollback_target INTEGER NOT NULL DEFAULT 0 CHECK (rollback_target >= 0)`); err != nil {
+				return fmt.Errorf("add revision rollback target: %w", err)
+			}
+		}
 	}
 	if current < schemaVersion {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, schemaVersion, timestamp(time.Now())); err != nil {
@@ -333,6 +367,19 @@ func (s *Store) ListAtomsPage(ctx context.Context, namespace string, limit, offs
 }
 
 func (s *Store) UpdateSpec(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
+	return s.updateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec, 0)
+}
+
+// UpdateSpecRollback appends a desired revision and records which immutable
+// revision it restores so retrying the default rollback is idempotent.
+func (s *Store) UpdateSpecRollback(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
+	if rollbackTarget <= 0 {
+		return domain.Atom{}, fmt.Errorf("%w: rollback target must be positive", ErrInvalid)
+	}
+	return s.updateSpec(ctx, id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
+}
+
+func (s *Store) updateSpec(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
 	if expectedGeneration <= 0 || expectedResourceVersion <= 0 {
 		return domain.Atom{}, fmt.Errorf("%w: expected versions must be positive", ErrInvalid)
 	}
@@ -374,7 +421,20 @@ func (s *Store) UpdateSpec(ctx context.Context, id string, expectedGeneration, e
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0)+1 FROM revisions WHERE atom_id=?`, id).Scan(&next); err != nil {
 		return domain.Atom{}, fmt.Errorf("read revision number: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by) VALUES(?,?,?,?,?,?,?)`, revisionID, id, next, digest, specJSON, timestamp(now), "")
+	if rollbackTarget > 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM revisions WHERE atom_id=? AND number=?`, id, rollbackTarget).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Atom{}, fmt.Errorf("%w: rollback target revision %d does not exist for atom %s", ErrInvalid, rollbackTarget, id)
+		}
+		if err != nil {
+			return domain.Atom{}, fmt.Errorf("validate rollback target: %w", err)
+		}
+		if rollbackTarget >= next {
+			return domain.Atom{}, fmt.Errorf("%w: rollback target must be an earlier revision", ErrInvalid)
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by,rollback_target) VALUES(?,?,?,?,?,?,?,?)`, revisionID, id, next, digest, specJSON, timestamp(now), "", rollbackTarget)
 	if err != nil {
 		return domain.Atom{}, fmt.Errorf("append immutable revision: %w", err)
 	}
@@ -522,7 +582,7 @@ func (s *Store) conflictOrMissing(ctx context.Context, tx *sql.Tx, id string) er
 }
 
 const atomSelect = `SELECT id,namespace,name,generation,resource_version,created_at,updated_at,spec_json,status_json FROM atoms`
-const revisionSelect = `SELECT id,atom_id,number,digest,spec_json,created_at,created_by FROM revisions`
+const revisionSelect = `SELECT id,atom_id,number,digest,spec_json,created_at,created_by,rollback_target FROM revisions`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -557,7 +617,7 @@ func scanAtom(row scanner) (domain.Atom, error) {
 func scanRevision(row scanner) (domain.Revision, error) {
 	var r domain.Revision
 	var created string
-	err := row.Scan(&r.ID, &r.AtomID, &r.Number, &r.Digest, &r.Spec, &created, &r.CreatedBy)
+	err := row.Scan(&r.ID, &r.AtomID, &r.Number, &r.Digest, &r.Spec, &created, &r.CreatedBy, &r.RollbackTarget)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Revision{}, ErrNotFound
 	}

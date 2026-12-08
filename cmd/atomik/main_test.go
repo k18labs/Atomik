@@ -355,6 +355,50 @@ func TestScaleUsesObservedGenerationResourceVersionAndReplicaTarget(t *testing.T
 	}
 }
 
+func TestRollbackUsesCASAndRequestedRevision(t *testing.T) {
+	const token = "atk_rollback-version-check"
+	atom := cliTestAtom("atom-rollback", "backend")
+	atom.Metadata.Generation, atom.Metadata.ResourceVersion = 8, 12
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/deployments/atom-rollback" {
+			_ = json.NewEncoder(w).Encode(atom)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/deployments/atom-rollback/rollback" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]int64
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if body["revision"] != 2 || body["expected_generation"] != 8 || body["expected_resource_version"] != 12 {
+			t.Errorf("rollback request = %#v", body)
+		}
+		atom.Spec.Replicas = 1
+		atom.Metadata.Generation++
+		atom.Metadata.ResourceVersion++
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(atom)
+	}))
+	defer server.Close()
+	t.Setenv("ATOMIK_ENDPOINT", server.URL)
+	t.Setenv("ATOMIK_TOKEN", token)
+	var out, errOut bytes.Buffer
+	if code := run([]string{"rollback", "atom-rollback", "--revision", "2"}, &out, &errOut); code != 0 {
+		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
+	}
+	for _, want := range []string{"Rollback restores desired configuration only", "external side effects", `"replicas": 1`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("rollback output missing %q: %s", want, out.String())
+		}
+	}
+}
+
 func TestStatusAggregatesEveryAtomPage(t *testing.T) {
 	const token = "atk_status-pagination"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

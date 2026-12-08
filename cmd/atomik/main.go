@@ -77,6 +77,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.stopCommand(args[1:])
 	case "scale":
 		err = c.scaleCommand(args[1:])
+	case "rollback":
+		err = c.rollbackCommand(args[1:])
 	case "status":
 		err = c.statusCommand(args[1:])
 	case "nodes":
@@ -107,6 +109,7 @@ Usage:
   atomik logs <id|namespace/name> [--replica 0] [--tail 16384]
   atomik stop <id|namespace/name>
   atomik scale <id|namespace/name> --replicas N
+  atomik rollback <id|namespace/name> [--revision N]
   atomik status
   atomik nodes list
   atomik doctor
@@ -445,6 +448,59 @@ func (c *cli) scaleCommand(args []string) error {
 		return err
 	}
 	fmt.Fprintln(c.out, "Scale requested; the daemon will reconcile using the recreate strategy.")
+	return printJSON(c.out, data)
+}
+
+func (c *cli) rollbackCommand(args []string) error {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: atomik rollback <id|namespace/name> [--revision N]")
+	}
+	identifier := args[0]
+	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	revision := fs.Int64("revision", 0, "immutable revision to restore (default: previous revision)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *revision < 0 {
+		return errors.New("usage: atomik rollback <id|namespace/name> [--revision N]")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	var atom domain.Atom
+	if strings.Contains(identifier, "/") {
+		found, err := c.findAtomByName(context.Background(), identifier)
+		if err != nil {
+			return err
+		}
+		if found == nil {
+			return fmt.Errorf("atom %q was not found", identifier)
+		}
+		atom, identifier = *found, found.Metadata.ID
+	} else {
+		data, err := c.request(context.Background(), http.MethodGet, "/v1/deployments/"+url.PathEscape(identifier), nil, true)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &atom); err != nil {
+			return fmt.Errorf("decode deployment: %w", err)
+		}
+	}
+	body, err := json.Marshal(map[string]int64{
+		"revision":                  *revision,
+		"expected_generation":       atom.Metadata.Generation,
+		"expected_resource_version": atom.Metadata.ResourceVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("encode rollback request: %w", err)
+	}
+	path := "/v1/deployments/" + url.PathEscape(identifier) + "/rollback"
+	data, err := c.request(context.Background(), http.MethodPost, path, body, true)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "Rollback restores desired configuration only; it cannot undo external side effects and may resume workloads.")
 	return printJSON(c.out, data)
 }
 

@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,6 +103,109 @@ func TestCreatePersistsAcrossReopenAndRevisionsAreImmutable(t *testing.T) {
 	}
 	if len(revisions) != 2 {
 		t.Fatalf("got %d revisions, want 2", len(revisions))
+	}
+}
+
+func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
+	path := t.TempDir() + "/legacy.db"
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`,
+		`INSERT INTO schema_migrations(version, applied_at) VALUES(1, '2026-01-01T00:00:00Z')`,
+		`CREATE TABLE revisions (id TEXT PRIMARY KEY, atom_id TEXT NOT NULL, number INTEGER NOT NULL, digest TEXT NOT NULL, spec_json BLOB NOT NULL, created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '', UNIQUE(atom_id, number))`,
+	}
+	for _, statement := range legacyDDL {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() legacy schema: %v", err)
+	}
+	defer store.Close()
+	var version int
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("schema version=%d err=%v, want 2", version, err)
+	}
+	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			t.Fatal(err)
+		}
+		found = found || name == "rollback_target"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("schema upgrade did not add revisions.rollback_target")
+	}
+
+	atom, err := store.CreateAtom(context.Background(), testAtom("rollback-target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedSpec := atom.Spec
+	updatedSpec.Replicas = 2
+	updated, err := store.UpdateSpecRollback(context.Background(), atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, updatedSpec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := store.GetRevision(context.Background(), atom.Metadata.ID, 2)
+	if err != nil || revision.RollbackTarget != 1 || updated.Spec.Replicas != 2 {
+		t.Fatalf("rollback revision=%#v updated=%#v err=%v", revision, updated, err)
+	}
+}
+
+func TestUpdateSpecRollbackRejectsMissingOrForeignTarget(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	atom, err := s.CreateAtom(ctx, testAtom("rollback-owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreateAtom(ctx, testAtom("other-owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSpec := other.Spec
+	otherSpec.Replicas = 2
+	other, err = s.UpdateSpec(ctx, other.Metadata.ID, other.Metadata.Generation, other.Metadata.ResourceVersion, otherSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherRev, err := s.GetRevision(ctx, other.Metadata.ID, 2); err != nil || otherRev.Number != 2 {
+		t.Fatalf("other atom revision 2 = %#v err=%v", otherRev, err)
+	}
+	for _, target := range []int64{2, 99} {
+		updatedSpec := atom.Spec
+		updatedSpec.Replicas = 3
+		if _, err := s.UpdateSpecRollback(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, updatedSpec, target); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("UpdateSpecRollback(target=%d) error=%v, want ErrInvalid", target, err)
+		}
+		current, err := s.GetAtom(ctx, atom.Metadata.ID)
+		if err != nil || current.Metadata.Generation != atom.Metadata.Generation || current.Spec.Replicas != atom.Spec.Replicas {
+			t.Fatalf("invalid rollback target mutated atom: atom=%#v err=%v", current, err)
+		}
+		revisions, err := s.ListRevisions(ctx, atom.Metadata.ID)
+		if err != nil || len(revisions) != 1 {
+			t.Fatalf("invalid rollback target appended revision: revisions=%#v err=%v", revisions, err)
+		}
 	}
 }
 

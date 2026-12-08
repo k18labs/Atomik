@@ -159,13 +159,14 @@ type Atom struct {
 }
 
 type Revision struct {
-	ID        string          `json:"id"`
-	AtomID    string          `json:"atom_id"`
-	Number    int64           `json:"number"`
-	Digest    string          `json:"digest"`
-	Spec      json.RawMessage `json:"spec"`
-	CreatedAt time.Time       `json:"created_at"`
-	CreatedBy string          `json:"created_by,omitempty"`
+	ID             string          `json:"id"`
+	AtomID         string          `json:"atom_id"`
+	Number         int64           `json:"number"`
+	Digest         string          `json:"digest"`
+	Spec           json.RawMessage `json:"spec"`
+	CreatedAt      time.Time       `json:"created_at"`
+	CreatedBy      string          `json:"created_by,omitempty"`
+	RollbackTarget int64           `json:"rollback_target,omitempty"`
 }
 
 func DigestSpec(spec AtomSpec) (string, error) {

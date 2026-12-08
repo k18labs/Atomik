@@ -67,7 +67,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Wire standalone mode with local reconciliation, deploy/validate/plan/inspect/logs/status/stop, and clean shutdown.
 - [x] Implement user initiated stop with generation/resource-version checks and confirmed shutdown status.
 - [x] Implement explicit replica scaling with generation/resource-version checks and idempotent same-count requests.
-- [ ] Implement rollback with generation-aware revision restoration.
+- [x] Implement revision rollback with generation/resource-version checks and append-only rollback target markers.
 - [x] Bound in-memory stdout/stderr tails and persist bounded restart budgets.
 - [ ] Add Linux resource enforcement, health checks, and configurable log rotation/retention quotas.
 - [ ] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.
