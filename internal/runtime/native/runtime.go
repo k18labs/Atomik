@@ -5,6 +5,7 @@ package native
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,7 +22,9 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 )
 
-const defaultLogLimit = 1 << 20
+// Retain a bounded tail for each stream. At the controller's 512-process
+// ceiling this limits in-memory log storage to 64 MiB.
+const defaultLogLimit = 64 << 10
 
 var runtimeIdentityCounter atomic.Uint64
 
@@ -215,7 +218,33 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if err := validatePlatformExecutable(executable); err != nil {
 		return Prepared{}, err
 	}
+	if err := verifyDigest(executable, spec.Digest); err != nil {
+		return Prepared{}, err
+	}
 	return Prepared{runtimeID: r.identity, spec: spec, executable: executable}, nil
+}
+
+func verifyDigest(path, expected string) error {
+	if expected == "" {
+		return nil
+	}
+	if !strings.HasPrefix(expected, "sha256:") || len(expected) != len("sha256:")+sha256.Size*2 {
+		return errors.New("artifact digest must use sha256:<64 lowercase hex characters>")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open artifact for digest verification: %w", err)
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return fmt.Errorf("read artifact for digest verification: %w", err)
+	}
+	actual := "sha256:" + hex.EncodeToString(hash.Sum(nil))
+	if actual != expected {
+		return fmt.Errorf("artifact digest mismatch: expected %s, got %s", expected, actual)
+	}
+	return nil
 }
 
 func validateEnvironment(values map[string]string) error {
@@ -265,6 +294,9 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 	}
 	if prepared.runtimeID != r.identity || prepared.executable == "" {
 		return Handle{}, errors.New("prepared workload was not created by this native runtime")
+	}
+	if err := verifyDigest(prepared.executable, prepared.spec.Digest); err != nil {
+		return Handle{}, err
 	}
 	args := append([]string(nil), prepared.spec.Args...)
 	cmd := exec.CommandContext(r.ctx, prepared.executable, args...)

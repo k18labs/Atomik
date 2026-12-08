@@ -61,6 +61,24 @@ func (f *fakeStore) GetAtomByName(_ context.Context, namespace, name string) (do
 	return domain.Atom{}, state.ErrNotFound
 }
 
+func (f *fakeStore) UpdateSpec(_ context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
+	atom, ok := f.atoms[id]
+	if !ok {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	if atom.Metadata.Generation != expectedGeneration || atom.Metadata.ResourceVersion != expectedResourceVersion {
+		return domain.Atom{}, state.ErrConflict
+	}
+	atom.Spec = spec
+	atom.Metadata.Generation++
+	atom.Metadata.ResourceVersion++
+	atom.Status.DesiredReplicas = spec.Replicas
+	f.atoms[id] = atom
+	encoded, _ := json.Marshal(spec)
+	f.revisions[id] = append(f.revisions[id], domain.Revision{ID: fmt.Sprintf("revision-%d", len(f.revisions[id])+1), AtomID: id, Number: int64(len(f.revisions[id]) + 1), Digest: "sha256:updated", Spec: encoded, CreatedAt: time.Now().UTC()})
+	return atom, nil
+}
+
 func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
 	out := []domain.Atom{}
 	for _, a := range f.atoms {
@@ -186,6 +204,52 @@ func TestDeploymentLogsRequireNamespaceReadAndCapTail(t *testing.T) {
 	}
 }
 
+func TestStopDeploymentUsesOptimisticVersionsAndOperatorAuthorization(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, atom.Metadata.Generation, atom.Metadata.ResourceVersion)
+	w := request(s, http.MethodPost, "/v1/deployments/"+atom.Metadata.ID+"/stop", token, body)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("stop status=%d body=%s", w.Code, w.Body.String())
+	}
+	updated, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.Spec.Suspended || updated.Metadata.Generation != atom.Metadata.Generation+1 {
+		t.Fatalf("stop did not persist a new suspended generation: %#v", updated)
+	}
+	stale := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, atom.Metadata.Generation, atom.Metadata.ResourceVersion)
+	w = request(s, http.MethodPost, "/v1/deployments/"+atom.Metadata.ID+"/stop", token, stale)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale stop status=%d body=%s", w.Code, w.Body.String())
+	}
+	current := fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, updated.Metadata.Generation, updated.Metadata.ResourceVersion)
+	w = request(s, http.MethodPost, "/v1/deployments/"+atom.Metadata.ID+"/stop", token, current)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("repeated stop status=%d body=%s", w.Code, w.Body.String())
+	}
+	again, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil || again.Metadata.Generation != updated.Metadata.Generation {
+		t.Fatalf("repeated stop should be idempotent, got atom=%#v err=%v", again, err)
+	}
+	viewerServer, viewerToken, viewerStore := newTestServer(t, auth.RoleViewer, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerAtom, err := viewerStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = request(viewerServer, http.MethodPost, "/v1/deployments/"+viewerAtom.Metadata.ID+"/stop", viewerToken, fmt.Sprintf(`{"expected_generation":%d,"expected_resource_version":%d}`, viewerAtom.Metadata.Generation, viewerAtom.Metadata.ResourceVersion))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("viewer stop status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
 func validSpec() domain.AtomSpec {
 	return domain.AtomSpec{
 		SchemaVersion: 1, Name: "api", Runtime: domain.RuntimeNative, Artifact: "/bin/echo", Replicas: 1,
@@ -294,7 +358,7 @@ func TestCreatePersistsAdmissionDegradationAndBlocksReadinessForUnenforcedBonds(
 			t.Fatalf("admission condition %q was not persisted: %#v", reason, created.Status.Conditions)
 		}
 	}
-	if created.Spec.Namespace != "default" || created.Spec.Restart.Mode != "on-failure" || created.Spec.Deployment.Strategy != "rolling" {
+	if created.Spec.Namespace != "default" || created.Spec.Restart.Mode != "on-failure" || created.Spec.Deployment.Strategy != "recreate" {
 		t.Fatalf("normalized spec was not persisted: %#v", created.Spec)
 	}
 }

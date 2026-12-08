@@ -25,7 +25,7 @@ provider = "vnet"
 network = "production"
 required = false
 [deployment]
-strategy = "rolling"
+strategy = "recreate"
 max_unavailable = 1
 rollback_on_failure = true
 `

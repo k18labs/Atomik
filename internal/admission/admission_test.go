@@ -32,11 +32,21 @@ func TestValidateNativeSpecAndReportsUnenforcedRequests(t *testing.T) {
 	if result.ReadinessBlocked {
 		t.Fatal("ordinary native spec should not be blocked from readiness")
 	}
-	if result.Spec.Restart.Mode != "on-failure" || result.Spec.Restart.MaxRetries != 3 || result.Spec.Deployment.Strategy != "rolling" {
+	if result.Spec.Restart.Mode != "on-failure" || result.Spec.Restart.MaxRetries != 3 || result.Spec.Deployment.Strategy != "recreate" {
 		t.Fatalf("lifecycle defaults not applied: restart=%#v deployment=%#v", result.Spec.Restart, result.Spec.Deployment)
 	}
 	if len(result.Conditions) != 3 || result.Conditions[0].Reason != "CPURequestNotEnforced" || result.Conditions[1].Reason != "MemoryRequestNotEnforced" || result.Conditions[2].Reason != "PIDRequestNotEnforced" {
 		t.Fatalf("native resource requests must remain clearly degraded: %#v", result.Conditions)
+	}
+}
+
+func TestValidateRejectsUnimplementedRollingStrategy(t *testing.T) {
+	spec := nativeSpec()
+	spec.Deployment.Strategy = "rolling"
+	_, err := Validate(spec, NativeCapabilities())
+	var admissionErr *Error
+	if !errors.As(err, &admissionErr) || admissionErr.Code != CodeUnsupportedCapability || admissionErr.Field != "deployment.strategy" {
+		t.Fatalf("rolling strategy error = %#v", err)
 	}
 }
 

@@ -2,7 +2,10 @@ package native
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +28,42 @@ func TestPrepareRejectsUnsupportedSecurityRequirements(t *testing.T) {
 	spec.Security.VerifySignature = true
 	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), ErrUnsupportedPolicy.Error()) {
 		t.Fatalf("Prepare() with required signature verification error = %v, want unsupported-policy error", err)
+	}
+}
+
+func TestArtifactDigestIsCheckedBeforePrepareAndStart(t *testing.T) {
+	r := New()
+	t.Cleanup(func() { _ = r.Close() })
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(t.TempDir(), "atomik-test-binary"+filepath.Ext(bin))
+	if err := os.WriteFile(artifact, contents, 0700); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(contents)
+	spec := domain.AtomSpec{
+		Runtime: domain.RuntimeNative, Artifact: artifact, Digest: "sha256:" + hex.EncodeToString(digest[:]),
+		Security: domain.SecurityContract{Isolation: domain.IsolationTrusted},
+	}
+	prepared, err := r.Prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Prepare() valid digest: %v", err)
+	}
+	if err := os.WriteFile(artifact, []byte("changed after prepare"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Start(context.Background(), prepared); err == nil || !strings.Contains(err.Error(), "artifact digest mismatch") {
+		t.Fatalf("Start() error = %v, want digest mismatch", err)
+	}
+	spec.Digest = "sha256:" + strings.Repeat("0", 64)
+	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "artifact digest mismatch") {
+		t.Fatalf("Prepare() mismatched digest error = %v", err)
 	}
 }
 

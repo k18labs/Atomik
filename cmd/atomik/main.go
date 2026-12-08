@@ -73,6 +73,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.inspectCommand(args[1:])
 	case "logs":
 		err = c.logsCommand(args[1:])
+	case "stop":
+		err = c.stopCommand(args[1:])
 	case "status":
 		err = c.statusCommand(args[1:])
 	case "nodes":
@@ -101,6 +103,7 @@ Usage:
   atomik atoms list
   atomik inspect <id|namespace/name>
   atomik logs <id|namespace/name> [--replica 0] [--tail 16384]
+  atomik stop <id|namespace/name>
   atomik status
   atomik nodes list
   atomik doctor
@@ -344,6 +347,48 @@ func (c *cli) logsCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	return printJSON(c.out, data)
+}
+
+func (c *cli) stopCommand(args []string) error {
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: atomik stop <id|namespace/name>")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	identifier := args[0]
+	var atom domain.Atom
+	if strings.Contains(identifier, "/") {
+		found, err := c.findAtomByName(context.Background(), identifier)
+		if err != nil {
+			return err
+		}
+		if found == nil {
+			return fmt.Errorf("atom %q was not found", identifier)
+		}
+		atom, identifier = *found, found.Metadata.ID
+	} else {
+		data, err := c.request(context.Background(), http.MethodGet, "/v1/deployments/"+url.PathEscape(identifier), nil, true)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &atom); err != nil {
+			return fmt.Errorf("decode deployment: %w", err)
+		}
+	}
+	body, err := json.Marshal(map[string]int64{
+		"expected_generation":       atom.Metadata.Generation,
+		"expected_resource_version": atom.Metadata.ResourceVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("encode stop request: %w", err)
+	}
+	data, err := c.request(context.Background(), http.MethodPost, "/v1/deployments/"+url.PathEscape(identifier)+"/stop", body, true)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "Stop requested; the daemon will stop replicas and confirm the Stopped status.")
 	return printJSON(c.out, data)
 }
 

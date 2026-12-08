@@ -8,7 +8,7 @@ The architecture and requirements live in [`DESIGN.md`](DESIGN.md). The implemen
 
 ## Current status
 
-Atomik is under active development. The standalone daemon now reconciles desired replicas to trusted native host processes, schedules them against local capacity, and exposes authenticated deployment inspection and bounded replica logs. It does not provide sandbox isolation or hard CPU/memory enforcement, health probes, rolling updates, scale/rollback controls, distributed agents, or OCI/WASI runtimes. Native processes run with the daemon user's privileges.
+Atomik is under active development. The standalone daemon reconciles desired replicas to trusted native host processes, schedules them against local capacity, and exposes authenticated inspection, bounded replica logs, and stop requests. A provided SHA-256 digest is checked before prepare and start, but artifacts are not staged in an immutable store and signatures are not verified. Native CPU, memory, and PID values are placement requests, not hard limits; workloads run with the daemon user's privileges. Health probes, rolling updates, scale/rollback controls, distributed agents, and OCI/WASI runtimes are not implemented. After a daemon crash, unverifiable process identities remain `RuntimeStateUnknown` and are not restarted automatically.
 
 Until the standalone lifecycle and documented release gates are complete, treat the project as experimental and do not use it to protect hostile workloads.
 
@@ -20,7 +20,7 @@ go run ./cmd/atomik init
 go run ./cmd/atomikd standalone
 ```
 
-In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, `atomik atoms list`, `atomik inspect <id|namespace/name>`, and `atomik logs <id|namespace/name>`. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
+In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, `atomik atoms list`, `atomik inspect <id|namespace/name>`, `atomik logs <id|namespace/name>`, and `atomik stop <id|namespace/name>`. Stop requests are recorded as a new desired generation; the daemon reports Stopped after it confirms process exit. If process identity is unknown after a daemon restart, Atomik reports that uncertainty instead of claiming the workload stopped. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
 
 ## Design goals
 

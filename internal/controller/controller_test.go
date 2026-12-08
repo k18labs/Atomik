@@ -349,6 +349,34 @@ func TestShutdownStopsConfirmsAndCleansOwnedProcesses(t *testing.T) {
 	}
 }
 
+func TestSuspendedGenerationStopsOwnedReplicasAndDoesNotRestart(t *testing.T) {
+	store, runtime := newMemoryStore(testAtom()), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	atom := store.atoms["atom-1"]
+	atom.Spec.Suspended = true
+	atom.Metadata.Generation++
+	atom.Metadata.ResourceVersion++
+	store.atoms["atom-1"] = atom
+	store.mu.Unlock()
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom(); got.Status.Phase != domain.PhaseStopped || got.Status.ObservedGeneration != got.Metadata.Generation {
+		t.Fatalf("suspended workload status=%#v metadata=%#v", got.Status, got.Metadata)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, cleanups := runtime.counts()
+	if starts != 1 || stops != 1 || cleanups != 1 {
+		t.Fatalf("starts=%d stops=%d cleanups=%d; expected one start and confirmed stop", starts, stops, cleanups)
+	}
+}
+
 func TestActivePersistedStateIsNotTreatedAsStopped(t *testing.T) {
 	atom := testAtom()
 	atom.Status = domain.AtomStatus{Phase: domain.PhaseReady, DesiredReplicas: 1, ReadyReplicas: 1, ObservedGeneration: 1, Reason: "ProcessesRunning"}
@@ -366,6 +394,25 @@ func TestActivePersistedStateIsNotTreatedAsStopped(t *testing.T) {
 	starts, _, _ := runtime.counts()
 	if starts != 0 {
 		t.Fatalf("started %d processes while prior runtime state was unknown", starts)
+	}
+}
+
+func TestSuspendedPersistedActiveStateIsNotFalselyReportedStopped(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Suspended = true
+	atom.Status = domain.AtomStatus{Phase: domain.PhaseReady, DesiredReplicas: 1, ReadyReplicas: 1, ObservedGeneration: 1, Reason: "ProcessesRunning"}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := store.atom().Status
+	if got.Phase != domain.PhaseFailed || got.Reason != "RuntimeStateUnknown" {
+		t.Fatalf("unverifiable persisted process status=%#v", got)
+	}
+	starts, stops, _ := runtime.counts()
+	if starts != 0 || stops != 0 {
+		t.Fatalf("unknown process must not be started or falsely claimed stopped; starts=%d stops=%d", starts, stops)
 	}
 }
 

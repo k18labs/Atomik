@@ -213,7 +213,7 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		skipPlanning := atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status)
+		skipPlanning := atoms[i].Spec.Suspended || atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status)
 		if _, _, blocked := readinessBlock(atoms[i].Status); blocked {
 			skipPlanning = true
 		}
@@ -286,7 +286,7 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		if startup && isActivePhase(atom.Status.Phase) && admissionBlocked {
 			addUnknownRuntimeCondition(atom)
 		}
-		if atom.Status.Phase == domain.PhaseStopped {
+		if isCurrentStopped(atom) {
 			c.mu.Unlock()
 			return nil
 		}
@@ -296,7 +296,10 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	}
 	c.mu.Unlock()
 
-	if atom.Status.Phase == domain.PhaseStopped {
+	if atom.Spec.Suspended {
+		return c.stopWorkload(ctx, atom, w, "workload was stopped by the operator", domain.PhaseStopped)
+	}
+	if isCurrentStopped(atom) {
 		return c.stopWorkload(ctx, atom, w, "workload is stopped", domain.PhaseStopped)
 	}
 	if reason, message, blocked := readinessBlock(atom.Status); blocked {
@@ -324,6 +327,10 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		return err
 	}
 	return c.startMissing(ctx, atom, w, planned, pending)
+}
+
+func isCurrentStopped(atom *domain.Atom) bool {
+	return atom.Status.Phase == domain.PhaseStopped && atom.Status.ObservedGeneration >= atom.Metadata.Generation
 }
 
 func (c *Controller) inspectInstances(ctx context.Context, atom *domain.Atom, w *workload) error {
@@ -570,6 +577,9 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 		if finalPhase == domain.PhasePending {
 			return c.updateStatus(ctx, atom, finalPhase, "GenerationChanged", message, 0, 0)
 		}
+		if finalPhase == domain.PhaseStopped {
+			return c.updateStatus(ctx, atom, finalPhase, "Stopped", message, 0, atom.Metadata.Generation)
+		}
 		return nil
 	}
 	if err := c.updateStatus(ctx, atom, domain.PhaseDraining, "Stopping", message, len(w.instances), 0); err != nil {
@@ -604,7 +614,11 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 	if err := errors.Join(failures...); err != nil {
 		return c.updateStatus(ctx, atom, domain.PhaseFailed, "StopUnconfirmed", err.Error(), len(w.instances), 0)
 	}
-	return c.updateStatus(ctx, atom, finalPhase, map[domain.Phase]string{domain.PhasePending: "GenerationChanged", domain.PhaseStopped: "Stopped"}[finalPhase], message, 0, 0)
+	observed := int64(0)
+	if finalPhase == domain.PhaseStopped {
+		observed = atom.Metadata.Generation
+	}
+	return c.updateStatus(ctx, atom, finalPhase, map[domain.Phase]string{domain.PhasePending: "GenerationChanged", domain.PhaseStopped: "Stopped"}[finalPhase], message, 0, observed)
 }
 
 func isActivePhase(phase domain.Phase) bool {

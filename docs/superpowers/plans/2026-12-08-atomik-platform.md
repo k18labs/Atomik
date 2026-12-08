@@ -62,9 +62,13 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Implement transactional SQLite desired state and revision store.
 - [x] Implement local API authentication/authorization and management endpoints.
 - [x] Implement native runtime lifecycle and safe shutdown/recovery contracts.
-- [x] Wire standalone mode with local reconciliation, deploy/validate/plan/inspect/logs/status, and clean shutdown.
-- [ ] Implement user initiated stop, scale, and rollback operations with generation-aware state updates.
-- [ ] Add Linux resource enforcement, health checks, bounded log retention and restart budgets.
+- [x] Verify configured SHA-256 artifact digests before preparation and again before launch.
+- [x] Keep the native deployment strategy honest: default to recreate and reject unimplemented rolling updates.
+- [x] Wire standalone mode with local reconciliation, deploy/validate/plan/inspect/logs/status/stop, and clean shutdown.
+- [x] Implement user initiated stop with generation/resource-version checks and confirmed shutdown status.
+- [ ] Implement explicit scale and rollback operations with generation-aware state updates.
+- [x] Bound in-memory stdout/stderr tails and persist bounded restart budgets.
+- [ ] Add Linux resource enforcement, health checks, and configurable log rotation/retention quotas.
 - [ ] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.
 - [x] Add controller tests for bounded retries, pending placement, unknown runtime state, blocked readiness, and bounded logs; add API namespace and log bound checks.
 - [ ] Push verified changes continuously and review repository state after each integration.

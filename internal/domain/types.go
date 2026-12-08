@@ -39,6 +39,7 @@ type AtomSpec struct {
 	Replicas      int                  `json:"replicas"`
 	Resources     ResourceRequest      `json:"resources"`
 	Placement     PlacementConstraints `json:"placement,omitempty"`
+	Suspended     bool                 `json:"suspended,omitempty"`
 	Security      SecurityContract     `json:"security"`
 	Health        HealthCheck          `json:"health,omitempty"`
 	Restart       RestartPolicy        `json:"restart,omitempty"`

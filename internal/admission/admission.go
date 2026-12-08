@@ -270,6 +270,9 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	if err := validateDeployment(spec.Deployment, spec.Replicas); err != nil {
 		return Result{}, err
 	}
+	if spec.Deployment.Strategy == "rolling" {
+		return Result{}, unsupported("deployment.strategy", "staged rolling updates are not implemented; use recreate until readiness-aware rollouts are available")
+	}
 	if spec.Restart.Mode == "" {
 		spec.Restart.Mode = "on-failure"
 		if spec.Restart.MaxRetries == 0 && spec.Restart.BackoffMillis == 0 {
@@ -278,7 +281,7 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 		}
 	}
 	if spec.Deployment.Strategy == "" {
-		spec.Deployment.Strategy = "rolling"
+		spec.Deployment.Strategy = "recreate"
 	}
 	if spec.Network.Provider != "" && spec.Security.NetworkProvider != "" && spec.Network.Provider != spec.Security.NetworkProvider {
 		return Result{}, invalid("network.provider", "does not match security.network.provider")
