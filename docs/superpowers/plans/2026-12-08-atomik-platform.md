@@ -66,7 +66,8 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Keep the native deployment strategy honest: default to recreate and reject unimplemented rolling updates.
 - [x] Wire standalone mode with local reconciliation, deploy/validate/plan/inspect/logs/status/stop, and clean shutdown.
 - [x] Implement user initiated stop with generation/resource-version checks and confirmed shutdown status.
-- [ ] Implement explicit scale and rollback operations with generation-aware state updates.
+- [x] Implement explicit replica scaling with generation/resource-version checks and idempotent same-count requests.
+- [ ] Implement rollback with generation-aware revision restoration.
 - [x] Bound in-memory stdout/stderr tails and persist bounded restart budgets.
 - [ ] Add Linux resource enforcement, health checks, and configurable log rotation/retention quotas.
 - [ ] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.

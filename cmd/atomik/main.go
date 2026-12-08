@@ -75,6 +75,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.logsCommand(args[1:])
 	case "stop":
 		err = c.stopCommand(args[1:])
+	case "scale":
+		err = c.scaleCommand(args[1:])
 	case "status":
 		err = c.statusCommand(args[1:])
 	case "nodes":
@@ -104,6 +106,7 @@ Usage:
   atomik inspect <id|namespace/name>
   atomik logs <id|namespace/name> [--replica 0] [--tail 16384]
   atomik stop <id|namespace/name>
+  atomik scale <id|namespace/name> --replicas N
   atomik status
   atomik nodes list
   atomik doctor
@@ -389,6 +392,59 @@ func (c *cli) stopCommand(args []string) error {
 		return err
 	}
 	fmt.Fprintln(c.out, "Stop requested; the daemon will stop replicas and confirm the Stopped status.")
+	return printJSON(c.out, data)
+}
+
+func (c *cli) scaleCommand(args []string) error {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: atomik scale <id|namespace/name> --replicas N")
+	}
+	identifier := args[0]
+	fs := flag.NewFlagSet("scale", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	replicas := fs.Int("replicas", 0, "desired replica count")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *replicas < 1 {
+		return errors.New("usage: atomik scale <id|namespace/name> --replicas N")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	var atom domain.Atom
+	if strings.Contains(identifier, "/") {
+		found, err := c.findAtomByName(context.Background(), identifier)
+		if err != nil {
+			return err
+		}
+		if found == nil {
+			return fmt.Errorf("atom %q was not found", identifier)
+		}
+		atom, identifier = *found, found.Metadata.ID
+	} else {
+		data, err := c.request(context.Background(), http.MethodGet, "/v1/deployments/"+url.PathEscape(identifier), nil, true)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &atom); err != nil {
+			return fmt.Errorf("decode deployment: %w", err)
+		}
+	}
+	body, err := json.Marshal(map[string]int64{
+		"replicas":                  int64(*replicas),
+		"expected_generation":       atom.Metadata.Generation,
+		"expected_resource_version": atom.Metadata.ResourceVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("encode scale request: %w", err)
+	}
+	path := "/v1/deployments/" + url.PathEscape(identifier) + "/scale"
+	data, err := c.request(context.Background(), http.MethodPost, path, body, true)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "Scale requested; the daemon will reconcile using the recreate strategy.")
 	return printJSON(c.out, data)
 }
 

@@ -250,6 +250,53 @@ func TestStopDeploymentUsesOptimisticVersionsAndOperatorAuthorization(t *testing
 	}
 }
 
+func TestScaleDeploymentUsesCASBoundsAndIsIdempotent(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	spec := validSpec()
+	spec.Deployment.Strategy = "recreate"
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeBody := func(replicas int, generation, resourceVersion int64) string {
+		return fmt.Sprintf(`{"replicas":%d,"expected_generation":%d,"expected_resource_version":%d}`, replicas, generation, resourceVersion)
+	}
+	target := "/v1/deployments/" + atom.Metadata.ID + "/scale"
+	w := request(s, http.MethodPost, target, token, makeBody(3, atom.Metadata.Generation, atom.Metadata.ResourceVersion))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("scale status=%d body=%s", w.Code, w.Body.String())
+	}
+	updated, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Spec.Replicas != 3 || updated.Metadata.Generation != atom.Metadata.Generation+1 {
+		t.Fatalf("scale did not persist desired replicas: %#v", updated)
+	}
+	revisions := len(store.revisions[atom.Metadata.ID])
+	w = request(s, http.MethodPost, target, token, makeBody(3, updated.Metadata.Generation, updated.Metadata.ResourceVersion))
+	if w.Code != http.StatusOK || len(store.revisions[atom.Metadata.ID]) != revisions {
+		t.Fatalf("idempotent scale status=%d revisions=%d body=%s", w.Code, len(store.revisions[atom.Metadata.ID]), w.Body.String())
+	}
+	w = request(s, http.MethodPost, target, token, makeBody(2, atom.Metadata.Generation, atom.Metadata.ResourceVersion))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale scale status=%d body=%s", w.Code, w.Body.String())
+	}
+	w = request(s, http.MethodPost, target, token, makeBody(controller.DefaultMaxReplicas+1, updated.Metadata.Generation, updated.Metadata.ResourceVersion))
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("over-limit scale status=%d body=%s", w.Code, w.Body.String())
+	}
+	viewerServer, viewerToken, viewerStore := newTestServer(t, auth.RoleViewer, "default")
+	viewerAtom, err := viewerStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = request(viewerServer, http.MethodPost, "/v1/deployments/"+viewerAtom.Metadata.ID+"/scale", viewerToken, makeBody(2, viewerAtom.Metadata.Generation, viewerAtom.Metadata.ResourceVersion))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("viewer scale status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
 func validSpec() domain.AtomSpec {
 	return domain.AtomSpec{
 		SchemaVersion: 1, Name: "api", Runtime: domain.RuntimeNative, Artifact: "/bin/echo", Replicas: 1,

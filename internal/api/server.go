@@ -108,6 +108,12 @@ type stopDeploymentRequest struct {
 	ExpectedResourceVersion int64 `json:"expected_resource_version"`
 }
 
+type scaleDeploymentRequest struct {
+	Replicas                int   `json:"replicas"`
+	ExpectedGeneration      int64 `json:"expected_generation"`
+	ExpectedResourceVersion int64 `json:"expected_resource_version"`
+}
+
 func New(store Store, credentials *auth.Manager, processes ...interface {
 	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
 }) *Server {
@@ -330,6 +336,10 @@ func (s *Server) deploymentRoute(w http.ResponseWriter, r *http.Request, suffix 
 		s.stopDeployment(w, r, id)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "scale" {
+		s.scaleDeployment(w, r, id)
+		return
+	}
 	if len(parts) == 2 && parts[1] == "revisions" {
 		if !requireMethod(w, r, http.MethodGet) {
 			return
@@ -429,6 +439,74 @@ func (s *Server) stopDeployment(w http.ResponseWriter, r *http.Request, id strin
 	}
 	atom.Spec.Suspended = true
 	updated, err := s.store.UpdateSpec(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, atom.Spec)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/deployments/"+id)
+	writeJSON(w, http.StatusAccepted, redactAtom(updated))
+}
+
+func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	atom, err := s.store.GetAtom(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !identityFrom(r).Allows("write", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
+		return
+	}
+	if !isJSON(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content type must be application/json")
+		return
+	}
+	if r.ContentLength > MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBytes)
+	defer r.Body.Close()
+	var body scaleDeploymentRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must include replicas, expected_generation, and expected_resource_version")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) || body.ExpectedGeneration < 1 || body.ExpectedResourceVersion < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request must contain one object with positive versions")
+		return
+	}
+	if body.ExpectedGeneration != atom.Metadata.Generation || body.ExpectedResourceVersion != atom.Metadata.ResourceVersion {
+		writeError(w, http.StatusConflict, "conflict", "deployment changed; inspect it again before scaling")
+		return
+	}
+	if body.Replicas < 1 || body.Replicas > controller.DefaultMaxReplicas {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_replicas", fmt.Sprintf("replicas must be between 1 and %d", controller.DefaultMaxReplicas))
+		return
+	}
+	if atom.Spec.Replicas == body.Replicas {
+		w.Header().Set("Location", "/v1/deployments/"+id)
+		writeJSON(w, http.StatusOK, redactAtom(atom))
+		return
+	}
+	updatedSpec := atom.Spec
+	updatedSpec.Replicas = body.Replicas
+	admitted, err := admission.Validate(updatedSpec, admission.NativeCapabilities())
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	updated, err := s.store.UpdateSpec(r.Context(), id, body.ExpectedGeneration, body.ExpectedResourceVersion, admitted.Spec)
 	if err != nil {
 		writeStoreError(w, err)
 		return
