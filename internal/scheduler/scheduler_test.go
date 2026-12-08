@@ -50,6 +50,25 @@ func TestBuildPlanEmptyNodesReturnsActionablePendingReplicas(t *testing.T) {
 	}
 }
 
+func TestHardLimitsReserveCapacityAbovePlacementRequests(t *testing.T) {
+	spec := workload()
+	spec.Replicas = 2
+	spec.Resources.Limits = &domain.ResourceLimits{CPUMilli: 750, MemoryBytes: 600 << 20, PIDs: 20}
+	n := node("n1", "amd64", "zone-a")
+	n.Capacity = domain.ResourceRequest{CPUMilli: 1000, MemoryBytes: 1 << 30, PIDs: 30}
+	plan, err := BuildPlan(spec, []Node{n}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 1 || len(plan.Pending) != 1 {
+		t.Fatalf("expected limit-based capacity to fit only one replica: %#v", plan)
+	}
+	reserved := plan.Placements[0].Resources
+	if reserved.CPUMilli != 750 || reserved.MemoryBytes != 600<<20 || reserved.PIDs != 20 || reserved.Limits != nil {
+		t.Fatalf("placement reservation should use hard limits while retaining request-only reservation semantics: %#v", reserved)
+	}
+}
+
 func TestBuildPlanFiltersUnsupportedPlatformArchitectureRuntimeAndSelector(t *testing.T) {
 	spec := workload()
 	spec.Placement.Architectures = []string{"arm64"}

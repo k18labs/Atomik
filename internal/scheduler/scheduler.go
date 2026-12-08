@@ -83,6 +83,7 @@ func BuildPlan(spec domain.AtomSpec, nodes []Node, reservations []Reservation) (
 		return Plan{}, err
 	}
 	byID := make(map[string]Node, len(nodes))
+	resources := spec.Resources.SchedulingReservation()
 	for _, node := range nodes {
 		if strings.TrimSpace(node.ID) == "" {
 			return Plan{}, fmt.Errorf("%w: node ID is required", ErrInvalidNode)
@@ -144,8 +145,8 @@ func BuildPlan(spec domain.AtomSpec, nodes []Node, reservations []Reservation) (
 			return candidates[i].node.ID < candidates[j].node.ID
 		})
 		chosen := candidates[0]
-		plan.Placements = append(plan.Placements, Placement{Replica: replica, NodeID: chosen.node.ID, Resources: spec.Resources, Score: chosen.score})
-		used[chosen.node.ID] = addResources(used[chosen.node.ID], spec.Resources)
+		plan.Placements = append(plan.Placements, Placement{Replica: replica, NodeID: chosen.node.ID, Resources: resources, Score: chosen.score})
+		used[chosen.node.ID] = addResources(used[chosen.node.ID], resources)
 		domainAssignments[failureDomain(chosen.node)]++
 	}
 	return plan, nil
@@ -261,11 +262,11 @@ func eligibleCandidates(spec domain.AtomSpec, nodes []Node, used map[string]doma
 			addFailure("bond_enforcement_unavailable", fmt.Sprintf("node %q cannot enforce Bonds", node.ID))
 			continue
 		}
-		if !hasCapacity(node.Capacity, used[node.ID], spec.Resources) {
+		if !hasCapacity(node.Capacity, used[node.ID], spec.Resources.SchedulingReservation()) {
 			addFailure("insufficient_resources", fmt.Sprintf("node %q lacks unreserved CPU, memory, or PID capacity", node.ID))
 			continue
 		}
-		candidates = append(candidates, candidate{node: node, score: utilizationScore(node.Capacity, used[node.ID], spec.Resources)})
+		candidates = append(candidates, candidate{node: node, score: utilizationScore(node.Capacity, used[node.ID], spec.Resources.SchedulingReservation())})
 	}
 	result := make([]failure, 0, len(failures))
 	for _, f := range failures {

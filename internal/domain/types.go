@@ -52,9 +52,38 @@ type AtomSpec struct {
 }
 
 type ResourceRequest struct {
-	CPUMilli    int64 `json:"cpu_millicores"`
-	MemoryBytes int64 `json:"memory_bytes"`
+	CPUMilli    int64           `json:"cpu_millicores"`
+	MemoryBytes int64           `json:"memory_bytes"`
+	PIDs        int64           `json:"pids,omitempty"`
+	Limits      *ResourceLimits `json:"limits,omitempty"`
+}
+
+// ResourceLimits are hard runtime-enforced ceilings. They are separate from
+// ResourceRequest, which is used only for scheduling capacity decisions.
+type ResourceLimits struct {
+	CPUMilli    int64 `json:"cpu_millicores,omitempty"`
+	MemoryBytes int64 `json:"memory_bytes,omitempty"`
 	PIDs        int64 `json:"pids,omitempty"`
+}
+
+// SchedulingReservation returns the capacity that must be held for one
+// replica. A configured hard limit reserves at least that ceiling, preventing
+// the scheduler from overcommitting resources the process may consume.
+func (r ResourceRequest) SchedulingReservation() ResourceRequest {
+	reserved := ResourceRequest{CPUMilli: r.CPUMilli, MemoryBytes: r.MemoryBytes, PIDs: r.PIDs}
+	if r.Limits == nil {
+		return reserved
+	}
+	if r.Limits.CPUMilli > reserved.CPUMilli {
+		reserved.CPUMilli = r.Limits.CPUMilli
+	}
+	if r.Limits.MemoryBytes > reserved.MemoryBytes {
+		reserved.MemoryBytes = r.Limits.MemoryBytes
+	}
+	if r.Limits.PIDs > reserved.PIDs {
+		reserved.PIDs = r.Limits.PIDs
+	}
+	return reserved
 }
 
 // PlacementConstraints narrows the nodes on which a workload may run. An

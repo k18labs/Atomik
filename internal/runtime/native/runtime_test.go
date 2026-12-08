@@ -74,11 +74,35 @@ func TestCapabilitiesDoNotClaimSandboxOrResourceEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Sandbox || got.EnforcesCPU || got.EnforcesMemory || got.EnforcesNetworkBonds {
+	if got.Sandbox || got.EnforcesCPU || got.EnforcesMemory || got.EnforcesPIDs || got.EnforcesNetworkBonds {
 		t.Fatalf("native capabilities overstate enforcement: %+v", got)
 	}
 	if got.TrustModel != "trusted-host-process" {
 		t.Fatalf("TrustModel = %q", got.TrustModel)
+	}
+}
+
+func TestHardResourceLimitsFailClosedWithoutDelegatedCgroup(t *testing.T) {
+	r := New()
+	t.Cleanup(func() { _ = r.Close() })
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.AtomSpec{
+		Runtime: domain.RuntimeNative, Artifact: bin,
+		Resources: domain.ResourceRequest{CPUMilli: 100, MemoryBytes: 1 << 20, Limits: &domain.ResourceLimits{CPUMilli: 200, MemoryBytes: 2 << 20, PIDs: 16}},
+		Security:  domain.SecurityContract{Isolation: domain.IsolationTrusted},
+	}
+	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), ErrUnsupportedPolicy.Error()) {
+		t.Fatalf("Prepare() without delegated cgroup root error = %v", err)
+	}
+	caps, err := r.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.EnforcesCPU || caps.EnforcesMemory || caps.EnforcesPIDs {
+		t.Fatalf("runtime claimed cgroup limits without a configured root: %#v", caps)
 	}
 }
 

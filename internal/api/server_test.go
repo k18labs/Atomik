@@ -617,6 +617,31 @@ func TestStoreErrorsAreMappedWithoutDetails(t *testing.T) {
 	}
 }
 
+func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
+	t.Setenv("ATOMIK_CGROUP_ROOT", "")
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	w := request(s, http.MethodGet, "/v1/capabilities", token, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("capabilities status=%d body=%s", w.Code, w.Body.String())
+	}
+	var result struct {
+		Runtimes map[string]map[string]any `json:"runtimes"`
+		Features map[string]bool           `json:"features"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	nativeCaps := result.Runtimes["native"]
+	for _, key := range []string{"enforces_cpu_limits", "enforces_memory_limits", "enforces_pid_limits"} {
+		if nativeCaps[key] != false {
+			t.Fatalf("native capability %s=%v; response=%s", key, nativeCaps[key], w.Body.String())
+		}
+	}
+	if result.Features["hard_resource_limits"] {
+		t.Fatalf("hard_resource_limits must be false without delegated cgroup v2: %s", w.Body.String())
+	}
+}
+
 func TestAtomPaginationMetadataAndBounds(t *testing.T) {
 	s, token, store := newTestServer(t, auth.RoleAdmin, "")
 	for _, name := range []string{"api-one", "api-two", "api-three"} {

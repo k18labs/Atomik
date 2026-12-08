@@ -291,7 +291,7 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 			return nil
 		}
 		retries, exhausted := retryStateFromStatus(atom.Status)
-		w = &workload{generation: atom.Metadata.Generation, resources: atom.Spec.Resources, instances: make(map[int]instance), retries: retries, exhausted: exhausted, nextAttempt: make(map[int]time.Time)}
+		w = &workload{generation: atom.Metadata.Generation, resources: atom.Spec.Resources.SchedulingReservation(), instances: make(map[int]instance), retries: retries, exhausted: exhausted, nextAttempt: make(map[int]time.Time)}
 		c.workloads[atom.Metadata.ID] = w
 	}
 	c.mu.Unlock()
@@ -542,18 +542,25 @@ func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase 
 	status.ObservedGeneration = observed
 	status.Reason = reason
 	conditions := make([]domain.Condition, 0, len(status.Conditions)+1)
-	resourceConditionPresent := false
 	for _, condition := range status.Conditions {
-		if condition.Type != "Ready" {
+		if condition.Type != "Ready" && condition.Type != "ResourceLimitsEnforced" {
 			conditions = append(conditions, condition)
 		}
-		if condition.Type == "ResourceLimitsEnforced" && condition.Status == "False" {
-			resourceConditionPresent = true
+	}
+	resourceLimits := domain.Condition{Type: "ResourceLimitsEnforced", Status: "False", Reason: "PlacementOnly", Message: "CPU, memory, and PID requests guide placement; no hard limits were requested", LastTransitionTime: time.Now().UTC()}
+	if atom.Spec.Resources.Limits != nil {
+		resourceLimits.Reason = "LimitsPending"
+		resourceLimits.Message = "hard resource limits are requested and will be enforced as each replica starts"
+		if phase == domain.PhaseFailed || phase == domain.PhaseStopped {
+			resourceLimits.Reason = "LimitsNotActive"
+			resourceLimits.Message = "hard resource limits are requested but are not active because the workload is not running"
+		} else if phase == domain.PhaseReady && ready == atom.Spec.Replicas {
+			resourceLimits.Status = "True"
+			resourceLimits.Reason = "LimitsActive"
+			resourceLimits.Message = "hard resource limits are active for all desired replicas"
 		}
 	}
-	if !resourceConditionPresent {
-		conditions = append(conditions, domain.Condition{Type: "ResourceLimitsEnforced", Status: "False", Reason: "PlacementOnly", Message: "CPU, memory, and PID requests guide placement but the native runtime does not enforce hard limits", LastTransitionTime: time.Now().UTC()})
-	}
+	conditions = append(conditions, resourceLimits)
 	conditions = append(conditions, domain.Condition{Type: "Ready", Status: "False", Reason: reason, Message: message, LastTransitionTime: time.Now().UTC()})
 	status.Conditions = conditions
 	if phase == domain.PhaseReady {

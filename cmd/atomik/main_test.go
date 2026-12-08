@@ -58,7 +58,7 @@ func TestPlanStatesNativeEnforcementLimitsHonestly(t *testing.T) {
 	if code := run([]string{"plan", manifest}, &out, &errOut); code != 0 {
 		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
 	}
-	for _, phrase := range []string{"CPU/memory values are scheduling requests", "does not enforce hard limits", "No workload has been started"} {
+	for _, phrase := range []string{"[resources] values are scheduling requests, not hard limits.", "does not enforce a hard CPU limit", "No workload has been started"} {
 		if !strings.Contains(out.String(), phrase) {
 			t.Fatalf("plan missing %q: %s", phrase, out.String())
 		}

@@ -8,7 +8,7 @@ The architecture and requirements live in [`DESIGN.md`](DESIGN.md). The implemen
 
 ## Current status
 
-Atomik is under active development. The standalone daemon reconciles desired replicas to trusted native host processes, schedules them against local capacity, and exposes authenticated inspection, bounded replica logs, stop requests, explicit scaling, and revision rollback. Scaling and rollback use recreate behavior, so replicas may have downtime. Rollback restores a prior desired spec; it cannot undo external side effects and may resume workloads. A provided SHA-256 digest is checked before prepare and start, but artifacts are not staged in an immutable store and signatures are not verified. Native CPU, memory, and PID values are placement requests, not hard limits; workloads run with the daemon user's privileges. Health probes, rolling updates, distributed agents, and OCI/WASI runtimes are not implemented. After a daemon crash, unverifiable process identities remain `RuntimeStateUnknown` and are not restarted automatically.
+Atomik is under active development. The standalone daemon reconciles desired replicas to trusted native host processes, schedules them against local capacity, and exposes authenticated inspection, bounded replica logs, stop requests, explicit scaling, and revision rollback. Scaling and rollback use recreate behavior, so replicas may have downtime. Rollback restores a prior desired spec; it cannot undo external side effects and may resume workloads. A provided SHA-256 digest is checked before prepare and start, but artifacts are not staged in an immutable store and signatures are not verified. Values under `[resources]` are placement requests; optional `[resources.limits]` ceilings are enforced with cgroup v2 only when `ATOMIK_CGROUP_ROOT` points to a usable delegated subtree. These limits do not make a native process a sandbox: workloads still run with the daemon user's privileges. Health probes, rolling updates, distributed agents, and OCI/WASI runtimes are not implemented. After a daemon crash, unverifiable process identities remain `RuntimeStateUnknown` and are not restarted automatically.
 
 Until the standalone lifecycle and documented release gates are complete, treat the project as experimental and do not use it to protect hostile workloads.
 
@@ -21,6 +21,22 @@ go run ./cmd/atomikd standalone
 ```
 
 In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, `atomik atoms list`, `atomik inspect <id|namespace/name>`, `atomik logs <id|namespace/name>`, `atomik stop <id|namespace/name>`, `atomik scale <id|namespace/name> --replicas N`, and `atomik rollback <id|namespace/name>`. Stop requests are recorded as a new desired generation; the daemon reports Stopped after it confirms process exit. If process identity is unknown after a daemon restart, Atomik reports that uncertainty instead of claiming the workload stopped. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
+
+Hard native limits require an operator-provisioned, writable cgroup v2 subtree with `cpu`, `memory`, and `pids` delegated and enabled. Set `ATOMIK_CGROUP_ROOT` to that subtree in both shells before starting the daemon or validating manifests. Atomik checks `clone3(CLONE_INTO_CGROUP)` support and rejects limits if the probe fails; it never starts a workload without the requested limits as a fallback. It does not enable controllers in a parent cgroup.
+
+```toml
+[resources]
+cpu_millicores = 500
+memory_bytes = 268435456
+pids = 32
+
+[resources.limits]
+cpu_millicores = 1000
+memory_bytes = 536870912
+pids = 64
+```
+
+The `[resources]` values reserve scheduling capacity. The separate `[resources.limits]` values become hard per-workload cgroup ceilings and must be at least their matching requests. Native workloads remain trusted host processes, not isolated sandboxes.
 
 ## Design goals
 

@@ -226,7 +226,7 @@ func TestPendingAtomBecomesReadyAndSnapshotIsBoundedAndRedacted(t *testing.T) {
 	}
 	resourceLimitsCondition := false
 	for _, condition := range store.atom().Status.Conditions {
-		if condition.Type == "ResourceLimitsEnforced" && condition.Status == "False" && strings.Contains(condition.Message, "does not enforce hard limits") {
+		if condition.Type == "ResourceLimitsEnforced" && condition.Status == "False" && condition.Reason == "PlacementOnly" {
 			resourceLimitsCondition = true
 		}
 	}
@@ -246,6 +246,76 @@ func TestPendingAtomBecomesReadyAndSnapshotIsBoundedAndRedacted(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%+v", snapshots), "secret-value") {
 		t.Fatal("snapshot exposed workload environment")
+	}
+}
+
+func TestResourceLimitsConditionTracksReplicaReadiness(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Replicas = 2
+	atom.Spec.Resources.Limits = &domain.ResourceLimits{CPUMilli: 500, MemoryBytes: 8 << 20, PIDs: 64}
+	atom.Status.DesiredReplicas = 2
+	store := newMemoryStore(atom)
+	c := newTestController(store, newFakeRuntime())
+	atom = store.atom()
+
+	if err := c.updateStatus(context.Background(), &atom, domain.PhasePending, "Scheduling", "waiting", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	condition := resourceLimitsCondition(t, store.atom().Status.Conditions)
+	if condition.Status != "False" || condition.Reason != "LimitsPending" {
+		t.Fatalf("partial replicas condition = %#v, want pending/false", condition)
+	}
+
+	atom = store.atom()
+	if err := c.updateStatus(context.Background(), &atom, domain.PhaseReady, "Ready", "running", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	condition = resourceLimitsCondition(t, store.atom().Status.Conditions)
+	if condition.Status != "True" || condition.Reason != "LimitsActive" {
+		t.Fatalf("all replicas condition = %#v, want active/true", condition)
+	}
+
+	atom = store.atom()
+	if err := c.updateStatus(context.Background(), &atom, domain.PhaseFailed, "StartFailed", "failed", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	condition = resourceLimitsCondition(t, store.atom().Status.Conditions)
+	if condition.Status != "False" || condition.Reason != "LimitsNotActive" {
+		t.Fatalf("failed workload condition = %#v, want not-active/false", condition)
+	}
+}
+
+func resourceLimitsCondition(t *testing.T, conditions []domain.Condition) domain.Condition {
+	t.Helper()
+	for _, condition := range conditions {
+		if condition.Type == "ResourceLimitsEnforced" {
+			return condition
+		}
+	}
+	t.Fatal("ResourceLimitsEnforced condition missing")
+	return domain.Condition{}
+}
+
+func TestControllerReservationsUseHardLimitCeilings(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Resources.Limits = &domain.ResourceLimits{CPUMilli: 500, MemoryBytes: 8 << 20, PIDs: 64}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 2000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reservations := c.currentReservations([]domain.Atom{store.atom()})
+	if len(reservations) != 1 {
+		t.Fatalf("reservations = %#v, want one active replica", reservations)
+	}
+	got := reservations[0].Resources
+	if got.CPUMilli != 500 || got.MemoryBytes != 8<<20 || got.PIDs != 64 {
+		t.Fatalf("active reservation used request instead of hard limits: %#v", got)
 	}
 }
 

@@ -47,6 +47,13 @@ type atomManifest struct {
 }
 
 type resourceManifest struct {
+	CPUMilli    int64                  `toml:"cpu_millicores"`
+	MemoryBytes int64                  `toml:"memory_bytes"`
+	PIDs        int64                  `toml:"pids"`
+	Limits      *resourceLimitManifest `toml:"limits"`
+}
+
+type resourceLimitManifest struct {
 	CPUMilli    int64 `toml:"cpu_millicores"`
 	MemoryBytes int64 `toml:"memory_bytes"`
 	PIDs        int64 `toml:"pids"`
@@ -119,6 +126,10 @@ func LoadFile(path string) (Result, error) {
 // Parse decodes and validates one TOML manifest. Unknown keys are errors so
 // misspelled security or resource settings cannot silently be ignored.
 func Parse(r io.Reader) (Result, error) {
+	return parseWithCapabilities(r, admission.NativeCapabilities())
+}
+
+func parseWithCapabilities(r io.Reader, capabilities admission.Capabilities) (Result, error) {
 	var raw manifest
 	metadata, err := toml.NewDecoder(r).Decode(&raw)
 	if err != nil {
@@ -127,10 +138,10 @@ func Parse(r io.Reader) (Result, error) {
 	if unknown := metadata.Undecoded(); len(unknown) > 0 {
 		return Result{}, fmt.Errorf("unknown manifest field %q", unknown[0].String())
 	}
-	return validate(raw)
+	return validate(raw, capabilities)
 }
 
-func validate(m manifest) (Result, error) {
+func validate(m manifest, capabilities admission.Capabilities) (Result, error) {
 	if m.Atom == nil {
 		return Result{}, fmt.Errorf("[atom] is required")
 	}
@@ -142,6 +153,10 @@ func validate(m manifest) (Result, error) {
 	}
 
 	a, r, security := m.Atom, m.Resources, m.Security
+	resourceRequest := domain.ResourceRequest{CPUMilli: r.CPUMilli, MemoryBytes: r.MemoryBytes, PIDs: r.PIDs}
+	if r.Limits != nil {
+		resourceRequest.Limits = &domain.ResourceLimits{CPUMilli: r.Limits.CPUMilli, MemoryBytes: r.Limits.MemoryBytes, PIDs: r.Limits.PIDs}
+	}
 	spec := domain.AtomSpec{
 		SchemaVersion: m.SchemaVersion,
 		Name:          a.Name,
@@ -149,7 +164,7 @@ func validate(m manifest) (Result, error) {
 		Runtime:       domain.RuntimeKind(a.Runtime),
 		Artifact:      a.Artifact,
 		Replicas:      a.Replicas,
-		Resources:     domain.ResourceRequest{CPUMilli: r.CPUMilli, MemoryBytes: r.MemoryBytes, PIDs: r.PIDs},
+		Resources:     resourceRequest,
 		Security: domain.SecurityContract{
 			Isolation:        domain.IsolationClass(security.Isolation),
 			VerifySignature:  security.VerifySignature,
@@ -223,7 +238,7 @@ func validate(m manifest) (Result, error) {
 		}
 	}
 
-	admitted, err := admission.Validate(spec, admission.NativeCapabilities())
+	admitted, err := admission.Validate(spec, capabilities)
 	if err != nil {
 		return Result{}, fmt.Errorf("manifest admission: %w", err)
 	}

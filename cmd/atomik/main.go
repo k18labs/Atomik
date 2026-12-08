@@ -216,7 +216,10 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 	}
 	if plan {
 		fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
-		fmt.Fprintln(c.out, "CPU/memory values are scheduling requests; native runtime does not enforce hard limits.")
+		fmt.Fprintln(c.out, "[resources] values are scheduling requests, not hard limits.")
+		if spec.Resources.Limits != nil {
+			fmt.Fprintf(c.out, "[resources.limits] requests hard cgroup v2 ceilings: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
+		}
 		fmt.Fprintln(c.out, "Network policy and Bonds are not enforced without a configured provider.")
 		if result.ReadinessBlocked {
 			fmt.Fprintln(c.out, "Readiness blocked: requested Bonds policy is not enforced.")

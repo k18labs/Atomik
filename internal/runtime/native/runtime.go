@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/k18labs/atomik/internal/cgroup"
 	"github.com/k18labs/atomik/internal/domain"
 )
 
@@ -52,6 +53,7 @@ type Capabilities struct {
 	Sandbox              bool               `json:"sandbox"`
 	EnforcesCPU          bool               `json:"enforces_cpu"`
 	EnforcesMemory       bool               `json:"enforces_memory"`
+	EnforcesPIDs         bool               `json:"enforces_pids"`
 	EnforcesNetworkBonds bool               `json:"enforces_network_bonds"`
 	SupportsHealth       bool               `json:"supports_health_checks"`
 	SupportsLogCapture   bool               `json:"supports_log_capture"`
@@ -95,13 +97,15 @@ type LogOutput struct {
 }
 
 type Runtime struct {
-	mu        sync.RWMutex
-	processes map[string]*processRecord
-	logLimit  int
-	identity  string
-	closed    bool
-	ctx       context.Context
-	cancel    context.CancelFunc
+	mu              sync.RWMutex
+	processes       map[string]*processRecord
+	logLimit        int
+	identity        string
+	cgroupRoot      string
+	cgroupAvailable bool
+	closed          bool
+	ctx             context.Context
+	cancel          context.CancelFunc
 }
 
 type processRecord struct {
@@ -113,6 +117,13 @@ type processRecord struct {
 	exitCode   *int
 	waitErr    error
 	done       chan struct{}
+	cgroup     *cgroup.Group
+}
+
+// WithCgroupRoot configures an already delegated cgroup v2 subtree. Atomik
+// never enables controllers or creates groups outside this root.
+func WithCgroupRoot(root string) Option {
+	return func(r *Runtime) { r.cgroupRoot = root }
 }
 
 func New(options ...Option) *Runtime {
@@ -140,6 +151,9 @@ func newRuntime(identity string, options ...Option) *Runtime {
 			option(r)
 		}
 	}
+	if r.cgroupRoot != "" {
+		r.cgroupAvailable = CgroupResourceLimitsAvailable(r.cgroupRoot)
+	}
 	return r
 }
 
@@ -153,8 +167,9 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 		Runtime:              domain.RuntimeNative,
 		TrustModel:           "trusted-host-process",
 		Sandbox:              false,
-		EnforcesCPU:          false,
-		EnforcesMemory:       false,
+		EnforcesCPU:          r.cgroupAvailable,
+		EnforcesMemory:       r.cgroupAvailable,
+		EnforcesPIDs:         r.cgroupAvailable,
 		EnforcesNetworkBonds: false,
 		SupportsHealth:       false,
 		SupportsLogCapture:   true,
@@ -186,6 +201,9 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	}
 	if spec.Security.NetworkRequired || spec.Network.Required || len(spec.Network.Bonds) > 0 {
 		return Prepared{}, fmt.Errorf("native runtime cannot enforce required network policy or Bonds: %w", ErrUnsupportedPolicy)
+	}
+	if spec.Resources.Limits != nil && hasResourceLimits(*spec.Resources.Limits) && !r.cgroupAvailable {
+		return Prepared{}, fmt.Errorf("native runtime requires a delegated cgroup v2 root and CLONE_INTO_CGROUP for hard resource limits: %w", ErrUnsupportedPolicy)
 	}
 	if strings.TrimSpace(spec.Artifact) == "" {
 		return Prepared{}, errors.New("native workload artifact is required")
@@ -298,6 +316,30 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 	if err := verifyDigest(prepared.executable, prepared.spec.Digest); err != nil {
 		return Handle{}, err
 	}
+	id, err := newID()
+	if err != nil {
+		return Handle{}, fmt.Errorf("allocate process handle: %w", err)
+	}
+	var group *cgroup.Group
+	if limits := prepared.spec.Resources.Limits; limits != nil && hasResourceLimits(*limits) {
+		group, err = cgroup.Create(r.cgroupRoot, strings.ReplaceAll(id, "-", ""), cgroup.Limits{
+			CPUMilli: limits.CPUMilli, MemoryBytes: limits.MemoryBytes, PIDs: limits.PIDs,
+		}, nil)
+		if err != nil {
+			return Handle{}, fmt.Errorf("prepare hard resource limits: %w", err)
+		}
+	}
+	cleanupGroup := func() error {
+		if group == nil {
+			return nil
+		}
+		_ = group.Kill()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		waitErr := group.WaitEmpty(cleanupCtx)
+		removeErr := group.Remove()
+		return errors.Join(waitErr, removeErr)
+	}
 	args := append([]string(nil), prepared.spec.Args...)
 	cmd := exec.CommandContext(r.ctx, prepared.executable, args...)
 	cmd.Dir = prepared.spec.WorkingDir
@@ -307,34 +349,50 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	configureCommand(cmd)
+	if group != nil {
+		configureCgroupCommand(cmd, int(group.FD()))
+	}
 
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		_ = cleanupGroup()
 		return Handle{}, ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
+		_ = cleanupGroup()
 		return Handle{}, err
 	}
 	if err := cmd.Start(); err != nil {
 		r.mu.Unlock()
-		return Handle{}, fmt.Errorf("start trusted native process: %w", err)
+		cleanupErr := cleanupGroup()
+		if group != nil {
+			return Handle{}, errors.Join(fmt.Errorf("start trusted process with CLONE_INTO_CGROUP (no unrestricted fallback): %w", err), cleanupErr)
+		}
+		return Handle{}, errors.Join(fmt.Errorf("start trusted native process: %w", err), cleanupErr)
 	}
-	id, err := newID()
-	if err != nil {
-		// Start succeeded but the process could not be tracked. Kill it now.
-		_ = killProcess(cmd)
-		r.mu.Unlock()
-		return Handle{}, fmt.Errorf("allocate process handle: %w", err)
+	if group != nil {
+		if err := group.CloseFD(); err != nil {
+			_ = group.Kill()
+			_ = killProcess(cmd)
+			_ = cmd.Wait()
+			cleanupErr := cleanupGroup()
+			r.mu.Unlock()
+			return Handle{}, errors.Join(fmt.Errorf("close cgroup directory after start: %w", err), cleanupErr)
+		}
 	}
 	record := &processRecord{
-		cmd: cmd, stdout: stdout, stderr: stderr, startedAt: time.Now().UTC(), done: make(chan struct{}),
+		cmd: cmd, stdout: stdout, stderr: stderr, startedAt: time.Now().UTC(), done: make(chan struct{}), cgroup: group,
 	}
 	r.processes[id] = record
 	r.mu.Unlock()
 	go r.wait(id, record)
 	return Handle{ID: id}, nil
+}
+
+func hasResourceLimits(limits domain.ResourceLimits) bool {
+	return limits.CPUMilli > 0 || limits.MemoryBytes > 0 || limits.PIDs > 0
 }
 
 func explicitEnvironment(values map[string]string) []string {
@@ -423,6 +481,9 @@ func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) 
 	if err != nil {
 		return err
 	}
+	if record.cgroup != nil {
+		return r.stopCgroup(ctx, record, grace)
+	}
 	select {
 	case <-record.done:
 		return nil
@@ -466,6 +527,74 @@ func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) 
 	}
 }
 
+func (r *Runtime) stopCgroup(ctx context.Context, record *processRecord, grace time.Duration) error {
+	if grace < 0 {
+		grace = 0
+	}
+	if empty, err := record.cgroup.Empty(); err != nil {
+		return r.killAndWaitCgroup(record, fmt.Errorf("inspect cgroup before stop: %w", err))
+	} else if empty {
+		select {
+		case <-record.done:
+			return nil
+		default:
+		}
+	}
+	if err := signalProcess(record.cmd); err != nil {
+		if empty, emptyErr := record.cgroup.Empty(); emptyErr == nil && empty {
+			select {
+			case <-record.done:
+				return nil
+			default:
+			}
+		}
+		return r.killAndWaitCgroup(record, fmt.Errorf("request process-group stop: %w", err))
+	}
+	graceTimer := time.NewTimer(grace)
+	defer graceTimer.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		empty, err := record.cgroup.Empty()
+		if err != nil {
+			return r.killAndWaitCgroup(record, fmt.Errorf("inspect cgroup after stop request: %w", err))
+		}
+		select {
+		case <-record.done:
+			if empty {
+				return nil
+			}
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return r.killAndWaitCgroup(record, ctx.Err())
+		case <-graceTimer.C:
+			return r.killAndWaitCgroup(record, nil)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *Runtime) killAndWaitCgroup(record *processRecord, cause error) error {
+	killErr := record.cgroup.Kill()
+	if killErr != nil {
+		killErr = errors.Join(killErr, killProcess(record.cmd))
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	emptyErr := record.cgroup.WaitEmpty(waitCtx)
+	select {
+	case <-record.done:
+		if emptyErr == nil {
+			return nil
+		}
+	case <-waitCtx.Done():
+		return errors.Join(cause, killErr, emptyErr, fmt.Errorf("wait for main process exit: %w", waitCtx.Err()))
+	}
+	return errors.Join(cause, killErr, emptyErr)
+}
+
 // Cleanup removes a process record only after exit has been confirmed.
 func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 	if err := ctx.Err(); err != nil {
@@ -479,6 +608,17 @@ func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 	case <-record.done:
 	default:
 		return errors.New("cannot clean up a process whose exit is not confirmed")
+	}
+	if record.cgroup != nil {
+		if err := record.cgroup.Kill(); err != nil {
+			return err
+		}
+		if err := record.cgroup.WaitEmpty(ctx); err != nil {
+			return err
+		}
+		if err := record.cgroup.Remove(); err != nil {
+			return err
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -505,8 +645,13 @@ func (r *Runtime) Close() error {
 
 	var errs []error
 	for _, id := range ids {
-		if err := r.Stop(context.Background(), Handle{ID: id}, 2*time.Second); err != nil {
+		handle := Handle{ID: id}
+		if err := r.Stop(context.Background(), handle, 2*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stop %s: %w", id, err))
+			continue
+		}
+		if err := r.Cleanup(context.Background(), handle); err != nil {
+			errs = append(errs, fmt.Errorf("clean up %s: %w", id, err))
 		}
 	}
 	r.cancel()

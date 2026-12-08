@@ -100,6 +100,34 @@ func TestValidateRejectsRequiredUnavailableProvidersAndSignatureVerification(t *
 	}
 }
 
+func TestResourceLimitsRequireTruthfulRuntimeCapability(t *testing.T) {
+	spec := nativeSpec()
+	spec.Resources.Limits = &domain.ResourceLimits{CPUMilli: 2500, MemoryBytes: 1 << 30, PIDs: 128}
+	if _, err := Validate(spec, NativeCapabilities()); !IsCode(err, CodeUnsupportedCapability) {
+		t.Fatalf("limits without a cgroup capability error = %v", err)
+	}
+	caps := NativeCapabilities()
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.EnforcesCPU, runtimeCaps.EnforcesMemory, runtimeCaps.EnforcesPIDs = true, true, true
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+	if _, err := Validate(spec, caps); err != nil {
+		t.Fatalf("limits with an advertised cgroup capability: %v", err)
+	}
+	spec.Resources.Limits.CPUMilli = 1000
+	if _, err := Validate(spec, caps); !IsCode(err, CodeInvalidSpec) || !strings.Contains(err.Error(), "at least the CPU scheduling request") {
+		t.Fatalf("limit below placement request error = %v", err)
+	}
+}
+
+func TestValidateRejectsEmptyHardLimitsBlock(t *testing.T) {
+	spec := nativeSpec()
+	spec.Resources.Limits = &domain.ResourceLimits{}
+	_, err := Validate(spec, NativeCapabilities())
+	if !IsCode(err, CodeInvalidSpec) || !strings.Contains(err.Error(), "at least one hard resource limit") {
+		t.Fatalf("empty limits error = %v", err)
+	}
+}
+
 func TestValidateReportsOptionalProviderDegradation(t *testing.T) {
 	spec := nativeSpec()
 	spec.Security.MemoryProvider = "memguard"

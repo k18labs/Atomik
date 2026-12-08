@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package native
 
@@ -10,6 +10,8 @@ import (
 func configureCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
+
+func configureCgroupCommand(cmd *exec.Cmd, _ int) {}
 
 func signalProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
@@ -30,3 +32,5 @@ func killProcess(cmd *exec.Cmd) error {
 }
 
 func validatePlatformExecutable(string) error { return nil }
+
+func CgroupResourceLimitsAvailable(string) bool { return false }

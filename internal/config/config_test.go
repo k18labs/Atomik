@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/domain"
 )
 
@@ -43,6 +44,33 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	}
 	if len(result.Degraded) == 0 || !strings.Contains(strings.Join(result.Degraded, " "), "network") {
 		t.Fatalf("expected explicit network degradation, got %#v", result.Degraded)
+	}
+}
+
+func TestParseSeparatesPlacementRequestsFromEnforcedLimits(t *testing.T) {
+	manifest := validManifest + `
+[resources.limits]
+cpu_millicores = 3000
+memory_bytes = 1073741824
+pids = 128
+`
+	caps := admission.NativeCapabilities()
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.EnforcesCPU, runtimeCaps.EnforcesMemory, runtimeCaps.EnforcesPIDs = true, true, true
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+	result, err := parseWithCapabilities(strings.NewReader(manifest), caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Spec.Resources.CPUMilli != 2000 || result.Spec.Resources.MemoryBytes != 536870912 {
+		t.Fatalf("placement requests changed: %#v", result.Spec.Resources)
+	}
+	limits := result.Spec.Resources.Limits
+	if limits == nil || limits.CPUMilli != 3000 || limits.MemoryBytes != 1073741824 || limits.PIDs != 128 {
+		t.Fatalf("hard resource limits were not parsed separately: %#v", limits)
+	}
+	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cgroup v2") {
+		t.Fatalf("Parse() without configured native cgroups should reject limits, got %v", err)
 	}
 }
 

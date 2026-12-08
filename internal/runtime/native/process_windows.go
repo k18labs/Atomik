@@ -12,6 +12,10 @@ import (
 
 func configureCommand(*exec.Cmd) {}
 
+func configureCgroupCommand(*exec.Cmd, int) {}
+
+func CgroupResourceLimitsAvailable(string) bool { return false }
+
 func signalProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil

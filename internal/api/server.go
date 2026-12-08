@@ -180,16 +180,25 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
+		nativeCaps := admission.NativeCapabilities().Runtimes[domain.RuntimeNative]
+		hardResourceLimits := nativeCaps.EnforcesCPU && nativeCaps.EnforcesMemory && nativeCaps.EnforcesPIDs
 		writeJSON(w, http.StatusOK, map[string]any{
 			"api_version": "v1",
 			"state":       "sqlite",
 			"runtimes": map[string]any{
-				"native":  map[string]any{"available": true, "isolation": "trusted-host-process", "sandbox": false},
+				"native": map[string]any{
+					"available": true, "isolation": "trusted-host-process", "sandbox": false,
+					"enforces_cpu_limits": nativeCaps.EnforcesCPU, "enforces_memory_limits": nativeCaps.EnforcesMemory,
+					"enforces_pid_limits": nativeCaps.EnforcesPIDs,
+				},
 				"oci":     map[string]any{"available": false},
 				"wasm":    map[string]any{"available": false},
 				"microvm": map[string]any{"available": false},
 			},
-			"features": map[string]bool{"standalone": true, "distributed_agents": false, "network_policy": false, "signature_verification": false},
+			"features": map[string]bool{
+				"standalone": true, "distributed_agents": false, "network_policy": false,
+				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
+			},
 		})
 	case path == "/v1/nodes":
 		id := identityFrom(r)

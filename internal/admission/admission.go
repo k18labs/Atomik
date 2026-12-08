@@ -6,11 +6,13 @@ package admission
 import (
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
 )
 
 const (
@@ -19,6 +21,9 @@ const (
 	maxCPURequest       = int64(1_000_000_000)
 	maxMemoryRequest    = int64(1 << 50)
 	maxPIDRequest       = int64(1_000_000)
+	maxCPULimit         = int64(1_000_000_000)
+	maxMemoryLimit      = int64(1 << 50)
+	maxPIDLimit         = int64(1_000_000)
 	maxArtifactPathSize = 4096
 )
 
@@ -93,9 +98,10 @@ var (
 )
 
 // NativeCapabilities describes the current native adapter truthfully:
-// explicitly trusted host processes, with no sandbox, hard resource controls,
-// signature verifier, health probes, or network policy provider.
+// explicitly trusted host processes. Hard resource controls are available only
+// when the configured delegated cgroup v2 root passes its launch probe.
 func NativeCapabilities() Capabilities {
+	resourceLimits := native.CgroupResourceLimitsAvailable(os.Getenv("ATOMIK_CGROUP_ROOT"))
 	return Capabilities{
 		Runtimes: map[domain.RuntimeKind]RuntimeCapabilities{
 			domain.RuntimeNative: {
@@ -103,9 +109,9 @@ func NativeCapabilities() Capabilities {
 				IsolationClasses: map[domain.IsolationClass]bool{domain.IsolationTrusted: true},
 				VerifySignatures: false,
 				AllowPrivileged:  false,
-				EnforcesCPU:      false,
-				EnforcesMemory:   false,
-				EnforcesPIDs:     false,
+				EnforcesCPU:      resourceLimits,
+				EnforcesMemory:   resourceLimits,
+				EnforcesPIDs:     resourceLimits,
 				HealthChecks:     map[string]bool{},
 			},
 		},
@@ -154,6 +160,35 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	if spec.Resources.PIDs < 0 || spec.Resources.PIDs > maxPIDRequest {
 		return Result{}, invalid("resources.pids", "must be between 0 and %d", maxPIDRequest)
+	}
+	limits := domain.ResourceLimits{}
+	if spec.Resources.Limits != nil {
+		limits = *spec.Resources.Limits
+		if limits.CPUMilli == 0 && limits.MemoryBytes == 0 && limits.PIDs == 0 {
+			return Result{}, invalid("resources.limits", "must specify at least one hard resource limit")
+		}
+	}
+	if limits.CPUMilli < 0 || limits.CPUMilli > maxCPULimit {
+		return Result{}, invalid("resources.limits.cpu_millicores", "must be between 0 and %d", maxCPULimit)
+	}
+	if limits.MemoryBytes < 0 || limits.MemoryBytes > maxMemoryLimit {
+		return Result{}, invalid("resources.limits.memory_bytes", "must be between 0 and %d", maxMemoryLimit)
+	}
+	if limits.PIDs < 0 || limits.PIDs > maxPIDLimit {
+		return Result{}, invalid("resources.limits.pids", "must be between 0 and %d", maxPIDLimit)
+	}
+	if spec.Resources.CPUMilli > 0 && limits.CPUMilli > 0 && limits.CPUMilli < spec.Resources.CPUMilli {
+		return Result{}, invalid("resources.limits.cpu_millicores", "must be at least the CPU scheduling request")
+	}
+	if spec.Resources.MemoryBytes > 0 && limits.MemoryBytes > 0 && limits.MemoryBytes < spec.Resources.MemoryBytes {
+		return Result{}, invalid("resources.limits.memory_bytes", "must be at least the memory scheduling request")
+	}
+	if spec.Resources.PIDs > 0 && limits.PIDs > 0 && limits.PIDs < spec.Resources.PIDs {
+		return Result{}, invalid("resources.limits.pids", "must be at least the PID scheduling request")
+	}
+	if (limits.CPUMilli > 0 || limits.MemoryBytes > 0 || limits.PIDs > 0) &&
+		(!capabilities.Runtimes[spec.Runtime].EnforcesCPU || !capabilities.Runtimes[spec.Runtime].EnforcesMemory || !capabilities.Runtimes[spec.Runtime].EnforcesPIDs) {
+		return Result{}, unsupported("resources.limits", "hard resource limits require a delegated cgroup v2 root with CPU, memory, PID, and clone3 support")
 	}
 	seenArchitectures := make(map[string]struct{}, len(spec.Placement.Architectures))
 	for _, architecture := range spec.Placement.Architectures {
