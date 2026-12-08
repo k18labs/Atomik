@@ -1,0 +1,161 @@
+package state
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// BackupInfo describes the compatible schema and retained durable records in
+// a SQLite backup. Credentials are stored separately from this database.
+type BackupInfo struct {
+	SchemaVersion int
+	AtomCount     int64
+	RevisionCount int64
+}
+
+// Backup creates a consistent SQLite snapshot at destination without closing
+// the store. The destination must not exist. Snapshot bytes are first written
+// in a private temporary directory, then linked into place without replacing
+// a file created concurrently by another process.
+func (s *Store) Backup(ctx context.Context, destination string) error {
+	if strings.TrimSpace(destination) == "" {
+		return fmt.Errorf("backup destination is empty")
+	}
+	abs, err := filepath.Abs(destination)
+	if err != nil {
+		return fmt.Errorf("resolve backup destination: %w", err)
+	}
+	if _, err := os.Lstat(abs); err == nil {
+		return fmt.Errorf("backup destination already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect backup destination: %w", err)
+	}
+	parent := filepath.Dir(abs)
+	info, err := os.Stat(parent)
+	if err != nil {
+		return fmt.Errorf("inspect backup directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("backup destination parent is not a directory")
+	}
+	tmpDir, err := os.MkdirTemp(parent, ".atomik-backup-*")
+	if err != nil {
+		return fmt.Errorf("create private backup directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, "snapshot.sqlite")
+	quotedPath := strings.ReplaceAll(tmpPath, "'", "''")
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO '"+quotedPath+"'"); err != nil {
+		return fmt.Errorf("create SQLite snapshot: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		return fmt.Errorf("set backup permissions: %w", err)
+	}
+	f, err := os.OpenFile(tmpPath, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open completed backup: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync backup: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close backup: %w", err)
+	}
+	if err := os.Link(tmpPath, abs); err != nil {
+		return fmt.Errorf("publish backup without replacement: %w", err)
+	}
+	if err := syncDirectory(parent); err != nil {
+		_ = os.Remove(abs)
+		_ = syncDirectory(parent)
+		return fmt.Errorf("sync published backup directory: %w", err)
+	}
+	return nil
+}
+
+// ValidateBackup checks that path is a private regular SQLite file with an
+// intact database, a supported schema version and no foreign-key violations.
+// It opens the file read-only and does not migrate or otherwise modify it.
+func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
+	var result BackupInfo
+	if strings.TrimSpace(path) == "" {
+		return result, fmt.Errorf("backup path is empty")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return result, fmt.Errorf("resolve backup path: %w", err)
+	}
+	fileInfo, err := os.Lstat(abs)
+	if err != nil {
+		return result, fmt.Errorf("inspect backup: %w", err)
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return result, fmt.Errorf("backup must be a regular file, not a symlink")
+	}
+	if err := validateBackupPermissions(fileInfo); err != nil {
+		return result, err
+	}
+	uriPath := filepath.ToSlash(abs)
+	if runtime.GOOS == "windows" && len(uriPath) >= 2 && uriPath[1] == ':' {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
+	query := u.String() + "?mode=ro"
+	db, err := sql.Open("sqlite", query)
+	if err != nil {
+		return result, fmt.Errorf("open backup read-only: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var check string
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&check); err != nil {
+		return result, fmt.Errorf("check backup integrity: %w", err)
+	}
+	if check != "ok" {
+		return result, fmt.Errorf("backup integrity check failed: %s", check)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&result.SchemaVersion); err != nil {
+		return result, fmt.Errorf("read backup schema version: %w", err)
+	}
+	if result.SchemaVersion == 0 {
+		return result, fmt.Errorf("backup has no recorded schema version")
+	}
+	if result.SchemaVersion > schemaVersion {
+		return result, fmt.Errorf("backup schema version %d is newer than supported version %d", result.SchemaVersion, schemaVersion)
+	}
+	if result.SchemaVersion < 1 {
+		return result, fmt.Errorf("backup schema version %d is unsupported", result.SchemaVersion)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {
+		return result, fmt.Errorf("count backup atoms: %w", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisions`).Scan(&result.RevisionCount); err != nil {
+		return result, fmt.Errorf("count backup revisions: %w", err)
+	}
+	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return result, fmt.Errorf("check backup foreign keys: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var table string
+		var rowID any
+		var parent string
+		var constraint int
+		if err := rows.Scan(&table, &rowID, &parent, &constraint); err != nil {
+			return result, fmt.Errorf("read backup foreign-key check: %w", err)
+		}
+		return result, fmt.Errorf("backup has a foreign-key violation in table %q", table)
+	}
+	if err := rows.Err(); err != nil {
+		return result, fmt.Errorf("iterate backup foreign-key check: %w", err)
+	}
+	return result, nil
+}

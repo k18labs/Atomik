@@ -72,7 +72,17 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add Linux resource enforcement and native health checks with bounded periodic probes.
 - [x] Make per-stream in-memory log tail capacity configurable while preserving the 64 KiB hard ceiling.
 - [x] Add persistent stdout/stderr log rotation and an aggregate disk quota with active-process protection.
+- [x] Add validated offline state and credential backups with documented restore and administrator-token recovery.
 - [x] Add integration tests for restart, duplicate operations, stale generations, resource enforcement, and health checks.
 - [x] Add controller tests for bounded retries, pending placement, unknown runtime state, blocked readiness, and bounded logs; add API namespace and log bound checks.
 - [x] Push verified changes continuously and review repository state after each integration.
+
+## Remaining DESIGN.md milestones
+
+- [ ] Add bounded metrics, health endpoints, and append-only audit records for management changes and policy decisions.
+- [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
+- [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.
+- [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.
+- [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
+- [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
 

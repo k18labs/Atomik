@@ -30,3 +30,14 @@ func secureDatabaseFile(path string) (string, error) {
 	}
 	return path, nil
 }
+
+func validateBackupPermissions(info os.FileInfo) error {
+	// Windows access is governed by ACLs, which Go's portable FileInfo mode
+	// does not expose. Callers must keep the backup directory ACL restricted.
+	return nil
+}
+
+func syncDirectory(string) error {
+	// Windows directory handles do not support the portable File.Sync call.
+	return nil
+}

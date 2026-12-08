@@ -50,3 +50,19 @@ func secureDatabaseFile(path string) (string, error) {
 	}
 	return path, nil
 }
+
+func validateBackupPermissions(info os.FileInfo) error {
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("backup permissions are too broad; require mode 0600 or stricter")
+	}
+	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

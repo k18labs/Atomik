@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/backup"
 	"github.com/k18labs/atomik/internal/config"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/paths"
@@ -59,6 +60,10 @@ func run(args []string, out, errOut io.Writer) int {
 	switch args[0] {
 	case "init":
 		err = c.initCommand(args[1:])
+	case "auth":
+		err = c.authCommand(args[1:])
+	case "backup":
+		err = c.backupCommand(args[1:])
 	case "version":
 		_, err = fmt.Fprintf(out, "atomik %s\n", version)
 	case "validate":
@@ -100,6 +105,9 @@ func printUsage(w io.Writer) {
 
 Usage:
   atomik init [--data-dir <path>]
+  atomik auth rotate-admin [--data-dir <path>]
+  atomik backup create --output <file> [--data-dir <path>]
+  atomik backup restore --input <file> --data-dir <new-path>
   atomik version
   atomik validate <manifest.toml>
   atomik plan <manifest.toml>
@@ -114,8 +122,161 @@ Usage:
   atomik nodes list
   atomik doctor
 
-Management commands use ATOMIK_ENDPOINT (default http://127.0.0.1:7681)
-and ATOMIK_TOKEN. Validate and plan run locally and do not need a token.`)
+Remote management commands use ATOMIK_ENDPOINT (default http://127.0.0.1:7681)
+and ATOMIK_TOKEN. Validate, plan, backup, and credential recovery run locally;
+backup and recovery need direct access to the data directory.`)
+}
+
+func (c *cli) authCommand(args []string) error {
+	if len(args) == 0 || args[0] != "rotate-admin" {
+		return errors.New("usage: atomik auth rotate-admin [--data-dir <path>]")
+	}
+	fs := flag.NewFlagSet("auth rotate-admin", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDirFlag := fs.String("data-dir", "", "Atomik local state directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: atomik auth rotate-admin [--data-dir <path>]")
+	}
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		var err error
+		dataDir, err = defaultDataDir()
+		if err != nil {
+			return err
+		}
+	}
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("resolve data directory: %w", err)
+	}
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		return fmt.Errorf("inspect data directory: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("data directory is not a directory")
+	}
+	dbInfo, err := os.Lstat(filepath.Join(dataDir, "atomik.db"))
+	if err != nil {
+		return fmt.Errorf("inspect local state database: %w", err)
+	}
+	if !dbInfo.Mode().IsRegular() || dbInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("local state database must be a regular file")
+	}
+	lock, err := paths.AcquireDataDirLock(dataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	manager, err := auth.Open(filepath.Join(dataDir, "credentials.json"))
+	if err != nil {
+		return fmt.Errorf("open local credentials: %w", err)
+	}
+	previous := manager.List()
+	identity, token, err := manager.Create("local-admin-recovered", auth.RoleAdmin, "*")
+	if err != nil {
+		return fmt.Errorf("create recovery administrator: %w", err)
+	}
+	for _, old := range previous {
+		if err := manager.Revoke(old.ID); err != nil {
+			return fmt.Errorf("revoke previous credential %s: %w", old.ID, err)
+		}
+	}
+	if _, err := fmt.Fprintf(c.out, "Administrator credential rotated: %s (%s)\n", identity.Name, identity.ID); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(c.out, "Save this bearer token now. It is shown once and is never stored in plaintext:"); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(c.out, "ATOMIK_TOKEN=%s\n", token)
+	return err
+}
+
+func (c *cli) backupCommand(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: atomik backup create|restore [flags]")
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("backup create", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dataDirFlag := fs.String("data-dir", "", "Atomik local state directory")
+		output := fs.String("output", "", "backup bundle file to create")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *output == "" {
+			return errors.New("usage: atomik backup create --output <file> [--data-dir <path>]")
+		}
+		dataDir := *dataDirFlag
+		if dataDir == "" {
+			var err error
+			dataDir, err = defaultDataDir()
+			if err != nil {
+				return err
+			}
+		}
+		dataDir, err := filepath.Abs(dataDir)
+		if err != nil {
+			return fmt.Errorf("resolve data directory: %w", err)
+		}
+		lock, err := paths.AcquireDataDirLock(dataDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		databasePath := filepath.Join(dataDir, "atomik.db")
+		databaseInfo, err := os.Lstat(databasePath)
+		if err != nil {
+			return fmt.Errorf("inspect local state database: %w", err)
+		}
+		if !databaseInfo.Mode().IsRegular() || databaseInfo.Mode()&os.ModeSymlink != 0 {
+			return errors.New("local state database must be a regular file")
+		}
+		credentialsPath := filepath.Join(dataDir, "credentials.json")
+		credentialsInfo, err := os.Lstat(credentialsPath)
+		if err != nil {
+			return fmt.Errorf("inspect local credentials: %w", err)
+		}
+		if !credentialsInfo.Mode().IsRegular() || credentialsInfo.Mode()&os.ModeSymlink != 0 {
+			return errors.New("local credentials must be a regular file")
+		}
+		store, err := state.Open(databasePath)
+		if err != nil {
+			return fmt.Errorf("open local state: %w", err)
+		}
+		defer store.Close()
+		if err := backup.Create(context.Background(), store, credentialsPath, *output); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(c.out, "Atomik backup created: %s\n", *output)
+		return err
+	case "restore":
+		fs := flag.NewFlagSet("backup restore", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		input := fs.String("input", "", "backup bundle file to restore")
+		restoreDir := fs.String("data-dir", "", "new Atomik local state directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *input == "" || *restoreDir == "" {
+			return errors.New("usage: atomik backup restore --input <file> --data-dir <new-path>")
+		}
+		dataDir, err := filepath.Abs(*restoreDir)
+		if err != nil {
+			return fmt.Errorf("resolve restore directory: %w", err)
+		}
+		if err := backup.Restore(context.Background(), *input, dataDir); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(c.out, "Atomik backup restored to: %s\n", dataDir)
+		return err
+	default:
+		return errors.New("usage: atomik backup create|restore [flags]")
+	}
 }
 
 func (c *cli) initCommand(args []string) error {

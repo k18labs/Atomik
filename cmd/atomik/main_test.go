@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/state"
 )
 
 const cliManifest = `schema_version = 1
@@ -147,6 +149,116 @@ func TestInitCreatesTokenOnceAndRefusesSecondDefaultAdmin(t *testing.T) {
 	var secondOut, secondErr bytes.Buffer
 	if code := run([]string{"init", "--data-dir", dataDir}, &secondOut, &secondErr); code == 0 || !strings.Contains(secondErr.String(), "ATOMIK_TOKEN") {
 		t.Fatalf("second init should refuse another default admin: code=%d stderr=%s", code, secondErr.String())
+	}
+}
+
+func TestAuthRotateAdminRevokesPriorCredentialsOffline(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "state")
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init", "--data-dir", dataDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, initErr.String())
+	}
+	var oldToken string
+	for _, line := range strings.Split(initOut.String(), "\n") {
+		if strings.HasPrefix(line, "ATOMIK_TOKEN=") {
+			oldToken = strings.TrimPrefix(line, "ATOMIK_TOKEN=")
+		}
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"auth", "rotate-admin", "--data-dir", dataDir}, &out, &errOut); code != 0 {
+		t.Fatalf("rotate code=%d stderr=%s", code, errOut.String())
+	}
+	var newToken string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "ATOMIK_TOKEN=") {
+			newToken = strings.TrimPrefix(line, "ATOMIK_TOKEN=")
+		}
+	}
+	if oldToken == "" || newToken == "" || newToken == oldToken {
+		t.Fatalf("rotation output did not contain distinct one-time tokens: %q", out.String())
+	}
+	manager, err := auth.Open(filepath.Join(dataDir, "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(oldToken); err == nil {
+		t.Fatal("old token remained valid after offline recovery")
+	}
+	identity, err := manager.Authenticate(newToken)
+	if err != nil || identity.Role != auth.RoleAdmin {
+		t.Fatalf("new token identity=%#v err=%v, want admin", identity, err)
+	}
+}
+
+func TestAuthRotateAdminRequiresDaemonDataDirectoryLock(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "state")
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init", "--data-dir", dataDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, initErr.String())
+	}
+	lock, err := paths.AcquireDataDirLock(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	var out, errOut bytes.Buffer
+	if code := run([]string{"auth", "rotate-admin", "--data-dir", dataDir}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "already in use") {
+		t.Fatalf("rotation while locked code=%d stderr=%q, want lock error", code, errOut.String())
+	}
+}
+
+func TestBackupCommandsCreateAndRestoreCompleteDataDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "source")
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init", "--data-dir", dataDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, initErr.String())
+	}
+	var token string
+	for _, line := range strings.Split(initOut.String(), "\n") {
+		if strings.HasPrefix(line, "ATOMIK_TOKEN=") {
+			token = strings.TrimPrefix(line, "ATOMIK_TOKEN=")
+		}
+	}
+	bundle := filepath.Join(t.TempDir(), "atomik-backup.zip")
+	var createOut, createErr bytes.Buffer
+	if code := run([]string{"backup", "create", "--data-dir", dataDir, "--output", bundle}, &createOut, &createErr); code != 0 {
+		t.Fatalf("backup create code=%d stderr=%s", code, createErr.String())
+	}
+	restored := filepath.Join(t.TempDir(), "restored")
+	var restoreOut, restoreErr bytes.Buffer
+	if code := run([]string{"backup", "restore", "--input", bundle, "--data-dir", restored}, &restoreOut, &restoreErr); code != 0 {
+		t.Fatalf("backup restore code=%d stderr=%s", code, restoreErr.String())
+	}
+	manager, err := auth.Open(filepath.Join(restored, "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(token); err != nil {
+		t.Fatalf("restored credentials reject token: %v", err)
+	}
+	info, err := state.ValidateBackup(t.Context(), filepath.Join(restored, "atomik.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SchemaVersion != 2 {
+		t.Fatalf("restored schema version=%d, want 2", info.SchemaVersion)
+	}
+}
+
+func TestBackupCreateRequiresDaemonDataDirectoryLock(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "source")
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init", "--data-dir", dataDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init code=%d stderr=%s", code, initErr.String())
+	}
+	lock, err := paths.AcquireDataDirLock(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	var out, errOut bytes.Buffer
+	if code := run([]string{"backup", "create", "--data-dir", dataDir, "--output", filepath.Join(t.TempDir(), "backup.zip")}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "already in use") {
+		t.Fatalf("backup while locked code=%d stderr=%q, want lock error", code, errOut.String())
 	}
 }
 
