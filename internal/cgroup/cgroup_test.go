@@ -33,6 +33,10 @@ func (f *fakeFS) ReadFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+func (f *fakeFS) ReadControlAt(dir *os.File, name string) ([]byte, error) {
+	return f.ReadFile(filepath.Join(dir.Name(), name))
+}
+
 func (f *fakeFS) Mkdir(path string, mode os.FileMode) error {
 	if err := os.Mkdir(path, mode); err != nil {
 		return err
@@ -57,6 +61,10 @@ func (f *fakeFS) WriteControl(path, value string) error {
 		f.controls[filepath.Join(filepath.Dir(path), "cgroup.procs")] = ""
 	}
 	return nil
+}
+
+func (f *fakeFS) WriteControlAt(dir *os.File, name, value string) error {
+	return f.WriteControl(filepath.Join(dir.Name(), name), value)
 }
 
 func (f *fakeFS) OpenDir(path string) (*os.File, error) { return os.Open(path) }

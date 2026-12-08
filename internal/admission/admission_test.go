@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
 )
@@ -125,6 +126,45 @@ func TestValidateRejectsEmptyHardLimitsBlock(t *testing.T) {
 	_, err := Validate(spec, NativeCapabilities())
 	if !IsCode(err, CodeInvalidSpec) || !strings.Contains(err.Error(), "at least one hard resource limit") {
 		t.Fatalf("empty limits error = %v", err)
+	}
+}
+
+func TestValidateHealthChecksAndBounds(t *testing.T) {
+	caps := NativeCapabilities()
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.HealthChecks = map[string]bool{"process": true, "http": true, "exec": true}
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+
+	tests := []struct {
+		name  string
+		check domain.HealthCheck
+		valid bool
+		field string
+	}{
+		{"process", domain.HealthCheck{Kind: "process", Interval: time.Second, Timeout: time.Second}, true, ""},
+		{"http", domain.HealthCheck{Kind: "http", Target: "http://127.0.0.1:8080/health", Interval: time.Second, Timeout: 500 * time.Millisecond}, true, ""},
+		{"exec", domain.HealthCheck{Kind: "exec", Target: "/usr/bin/healthcheck", Interval: time.Second, Timeout: 500 * time.Millisecond}, true, ""},
+		{"relative exec", domain.HealthCheck{Kind: "exec", Target: "healthcheck", Interval: time.Second, Timeout: time.Second}, false, "health.target"},
+		{"unclean exec", domain.HealthCheck{Kind: "exec", Target: "/usr/bin/../bin/check", Interval: time.Second, Timeout: time.Second}, false, "health.target"},
+		{"process target", domain.HealthCheck{Kind: "process", Target: "unexpected", Interval: time.Second, Timeout: time.Second}, false, "health.target"},
+		{"invalid URL", domain.HealthCheck{Kind: "http", Target: "file:///etc/passwd", Interval: time.Second, Timeout: time.Second}, false, "health.target"},
+		{"URL credentials", domain.HealthCheck{Kind: "http", Target: "http://user:pass@127.0.0.1/", Interval: time.Second, Timeout: time.Second}, false, "health.target"},
+		{"timeout exceeds interval", domain.HealthCheck{Kind: "process", Interval: time.Second, Timeout: 2 * time.Second}, false, "health"},
+		{"interval too long", domain.HealthCheck{Kind: "process", Interval: 25 * time.Hour, Timeout: time.Second}, false, "health"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			spec.Health = tc.check
+			_, err := Validate(spec, caps)
+			if tc.valid && err != nil {
+				t.Fatalf("valid health check rejected: %v", err)
+			}
+			var admissionErr *Error
+			if !tc.valid && (!errors.As(err, &admissionErr) || admissionErr.Field != tc.field || admissionErr.Code != CodeInvalidSpec) {
+				t.Fatalf("health check error = %#v, want invalid %s", err, tc.field)
+			}
+		})
 	}
 }
 

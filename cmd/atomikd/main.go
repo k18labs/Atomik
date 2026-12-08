@@ -80,7 +80,10 @@ func run(args []string) error {
 	}
 	defer store.Close()
 
-	nativeRuntime := native.New(native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")))
+	nativeRuntime := native.New(
+		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
+		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
+	)
 	reconciler := controller.New(store, nativeRuntime)
 
 	listener, err := net.Listen("tcp", *listen)

@@ -30,6 +30,9 @@ func killProcess(cmd *exec.Cmd) error {
 	return cmd.Process.Kill()
 }
 
+func signalRecord(record *processRecord) error { return signalProcess(record.cmd) }
+func killRecord(record *processRecord) error   { return killProcess(record.cmd) }
+
 func validatePlatformExecutable(path string) error {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".bat", ".cmd", ".ps1":

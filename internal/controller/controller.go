@@ -1,7 +1,6 @@
 // Package controller reconciles standalone desired atoms with trusted native
-// processes. It does not provide adoption after a daemon crash: workloads whose
-// persisted status is active but whose runtime identity is unavailable are
-// marked RuntimeStateUnknown and are not restarted automatically.
+// processes. It adopts only process identities verified by the runtime; all
+// ambiguous identities remain blocked as RuntimeStateUnknown.
 package controller
 
 import (
@@ -49,6 +48,14 @@ type Runtime interface {
 	Logs(ctx context.Context, handle native.Handle) (native.LogOutput, error)
 	Stop(ctx context.Context, handle native.Handle, grace time.Duration) error
 	Cleanup(ctx context.Context, handle native.Handle) error
+}
+
+type ownedStarter interface {
+	StartOwned(context.Context, native.Prepared, native.WorkloadIdentity) (native.Handle, error)
+}
+
+type processRecoverer interface {
+	Recover(context.Context) ([]native.RecoveredProcess, error)
 }
 
 type Option func(*Controller)
@@ -147,6 +154,50 @@ func New(store Store, runtime Runtime, options ...Option) *Controller {
 	return c
 }
 
+func (c *Controller) attachRecovered(ctx context.Context, atoms []domain.Atom, recovered []native.RecoveredProcess) error {
+	byID := make(map[string]*domain.Atom, len(atoms))
+	for i := range atoms {
+		byID[atoms[i].Metadata.ID] = &atoms[i]
+	}
+	for _, process := range recovered {
+		atom := byID[process.Owner.AtomID]
+		if atom == nil {
+			if process.Unknown == "" {
+				slog.Warn("verified orphan process found during recovery; stopping it", "atom_id", process.Owner.AtomID, "generation", process.Owner.Generation, "replica", process.Owner.Replica, "handle", process.Handle.ID)
+				if err := c.runtime.Stop(ctx, process.Handle, c.stopGrace); err != nil {
+					return fmt.Errorf("stop verified orphan process %s: %w", process.Handle.ID, err)
+				}
+				if err := c.runtime.Cleanup(ctx, process.Handle); err != nil {
+					return fmt.Errorf("clean verified orphan process %s: %w", process.Handle.ID, err)
+				}
+			} else {
+				slog.Error("unverified orphan process identity requires operator review", "atom_id", process.Owner.AtomID, "generation", process.Owner.Generation, "replica", process.Owner.Replica, "handle", process.Handle.ID, "reason", process.Unknown)
+			}
+			continue
+		}
+		if process.Unknown != "" {
+			continue
+		}
+		c.mu.Lock()
+		w := c.workloads[process.Owner.AtomID]
+		if w == nil {
+			w = &workload{generation: process.Owner.Generation, resources: atom.Spec.Resources.SchedulingReservation(), instances: make(map[int]instance), retries: make(map[int]int), exhausted: make(map[int]bool), nextAttempt: make(map[int]time.Time)}
+			c.workloads[process.Owner.AtomID] = w
+		}
+		if w.generation != process.Owner.Generation {
+			c.mu.Unlock()
+			return fmt.Errorf("recovered processes for atom %s have conflicting generations", process.Owner.AtomID)
+		}
+		if _, duplicate := w.instances[process.Owner.Replica]; duplicate {
+			c.mu.Unlock()
+			return fmt.Errorf("multiple recovered processes claim atom %s replica %d", process.Owner.AtomID, process.Owner.Replica)
+		}
+		w.instances[process.Owner.Replica] = instance{handle: process.Handle, startedAt: process.Status.StartedAt}
+		c.mu.Unlock()
+	}
+	return nil
+}
+
 // Run reconciles immediately and then on a bounded interval. It stops owned
 // processes and resets their observed phase to Pending when ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) error {
@@ -190,10 +241,30 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list desired atoms: %w", err)
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	startup := !c.started
-	c.started = true
-	c.mu.Unlock()
+	c.mu.RUnlock()
+	var recovered []native.RecoveredProcess
+	if startup {
+		if runtime, ok := c.runtime.(processRecoverer); ok {
+			recovered, err = runtime.Recover(ctx)
+			if err != nil {
+				return fmt.Errorf("recover persisted native process identities: %w", err)
+			}
+		}
+		if err := c.attachRecovered(ctx, atoms, recovered); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.started = true
+		c.mu.Unlock()
+	}
+	unknownByAtom := make(map[string]string)
+	for _, process := range recovered {
+		if process.Unknown != "" && process.Owner.AtomID != "" {
+			unknownByAtom[process.Owner.AtomID] = process.Unknown
+		}
+	}
 	var failures []error
 	sort.Slice(atoms, func(i, j int) bool {
 		if atoms[i].Metadata.Namespace != atoms[j].Metadata.Namespace {
@@ -213,7 +284,7 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		skipPlanning := atoms[i].Spec.Suspended || atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status)
+		skipPlanning := atoms[i].Spec.Suspended || atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status) || unknownByAtom[atoms[i].Metadata.ID] != ""
 		if _, _, blocked := readinessBlock(atoms[i].Status); blocked {
 			skipPlanning = true
 		}
@@ -230,6 +301,13 @@ func (c *Controller) ReconcileOnce(ctx context.Context) error {
 			statusErr := c.updateStatus(ctx, &atoms[i], domain.PhaseFailed, "SchedulingFailed", planErr.Error(), atoms[i].Status.ReadyReplicas, 0)
 			if statusErr != nil {
 				failures = append(failures, statusErr)
+			}
+			continue
+		}
+		if unknown := unknownByAtom[atoms[i].Metadata.ID]; unknown != "" {
+			addUnknownRuntimeCondition(&atoms[i])
+			if err := c.updateStatus(ctx, &atoms[i], domain.PhaseFailed, "RuntimeStateUnknown", "persisted process identity could not be verified; automatic restart is blocked: "+unknown, 0, 0); err != nil {
+				failures = append(failures, err)
 			}
 			continue
 		}
@@ -416,7 +494,12 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 			w.exhausted[index] = true
 			return c.failAtom(ctx, atom, w, "PrepareFailed", err.Error())
 		}
-		handle, err := c.runtime.Start(ctx, prepared)
+		var handle native.Handle
+		if runtime, ok := c.runtime.(ownedStarter); ok {
+			handle, err = runtime.StartOwned(ctx, prepared, native.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: index})
+		} else {
+			handle, err = c.runtime.Start(ctx, prepared)
+		}
 		if err != nil {
 			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", err)
 		}

@@ -5,15 +5,19 @@ package native
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/k18labs/atomik/internal/cgroup"
 )
@@ -38,6 +42,107 @@ func signalProcess(cmd *exec.Cmd) error {
 		return nil
 	}
 	return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+}
+
+func signalRecord(record *processRecord) error {
+	if !record.recovered {
+		return signalProcess(record.cmd)
+	}
+	return signalRecoveredGroup(record, unix.SIGTERM)
+}
+
+func killRecord(record *processRecord) error {
+	if !record.recovered {
+		return killProcess(record.cmd)
+	}
+	return signalRecoveredGroup(record, unix.SIGKILL)
+}
+
+func openVerifiedPidfd(pid int, ticks uint64, token string) (int, error) {
+	alive, err := verifyProcessIdentity(pid, ticks, token)
+	if err != nil {
+		return -1, err
+	}
+	if !alive {
+		return -1, os.ErrProcessDone
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open pidfd (no unsafe signal fallback): %w", err)
+	}
+	alive, err = verifyProcessIdentity(pid, ticks, token)
+	if err != nil || !alive {
+		_ = unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		return -1, os.ErrProcessDone
+	}
+	return fd, nil
+}
+
+func closeProcessHandle(fd int) error {
+	if fd < 0 {
+		return nil
+	}
+	return unix.Close(fd)
+}
+
+func signalRecoveredGroup(record *processRecord, signal unix.Signal) error {
+	if record.pidfd < 0 {
+		return errors.New("recovered process has no pinned pidfd")
+	}
+	// The retained leader pidfd pins the original process-group ID against PID
+	// reuse. Open a pidfd for each current group member and recheck its start
+	// time and group after opening before signaling that process.
+	if alive, err := verifyProcessIdentity(record.pid, record.startTicks, record.token); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if alive {
+		leaderGroup, _, groupErr := processGroup(record.pid)
+		if groupErr != nil {
+			return groupErr
+		}
+		if leaderGroup != record.pid {
+			return errors.New("recovered process no longer leads its original process group")
+		}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return fmt.Errorf("scan recovered process group: %w", err)
+	}
+	var failures []error
+	for _, item := range entries {
+		pid, parseErr := strconv.Atoi(item.Name())
+		if parseErr != nil || pid <= 0 || !item.IsDir() {
+			continue
+		}
+		group, ticks, statErr := processGroup(pid)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, os.ErrPermission) {
+				failures = append(failures, fmt.Errorf("inspect process-group member %d: %w", pid, statErr))
+			}
+			continue
+		}
+		if group != record.pid {
+			continue
+		}
+		fd, openErr := unix.PidfdOpen(pid, 0)
+		if openErr != nil {
+			failures = append(failures, fmt.Errorf("open pidfd for process-group member %d: %w", pid, openErr))
+			continue
+		}
+		groupAgain, ticksAgain, statErr := processGroup(pid)
+		if statErr == nil && groupAgain == record.pid && ticksAgain == ticks {
+			signalErr := unix.PidfdSendSignal(fd, signal, nil, 0)
+			if signalErr != nil && !errors.Is(signalErr, unix.ESRCH) {
+				failures = append(failures, fmt.Errorf("signal verified process-group member %d: %w", pid, signalErr))
+			}
+		}
+		_ = unix.Close(fd)
+	}
+	return errors.Join(failures...)
 }
 
 func killProcess(cmd *exec.Cmd) error {

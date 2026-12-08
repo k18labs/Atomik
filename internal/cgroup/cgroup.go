@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -26,20 +27,34 @@ type Limits struct {
 
 type FS interface {
 	ReadFile(string) ([]byte, error)
+	ReadControlAt(*os.File, string) ([]byte, error)
 	Mkdir(string, os.FileMode) error
 	WriteControl(string, string) error
+	WriteControlAt(*os.File, string, string) error
 	OpenDir(string) (*os.File, error)
 	Remove(string) error
 }
 
 type osFS struct{}
 
-func (osFS) ReadFile(path string) ([]byte, error)      { return os.ReadFile(path) }
+func (osFS) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+func (osFS) ReadControlAt(dir *os.File, name string) ([]byte, error) {
+	return os.ReadFile(filepath.Join("/proc/self/fd", strconv.Itoa(int(dir.Fd())), name))
+}
 func (osFS) Mkdir(path string, mode os.FileMode) error { return os.Mkdir(path, mode) }
 func (osFS) OpenDir(path string) (*os.File, error)     { return os.Open(path) }
 func (osFS) Remove(path string) error                  { return os.Remove(path) }
 func (osFS) WriteControl(path, value string) error {
 	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.WriteString(value)
+	closeErr := file.Close()
+	return errors.Join(writeErr, closeErr)
+}
+func (osFS) WriteControlAt(dir *os.File, name, value string) error {
+	file, err := os.OpenFile(filepath.Join("/proc/self/fd", strconv.Itoa(int(dir.Fd())), name), os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -74,7 +89,7 @@ func (g *Group) Kill() error {
 	if g == nil {
 		return nil
 	}
-	if err := g.fs.WriteControl(filepath.Join(g.path, "cgroup.kill"), "1"); err != nil {
+	if err := g.fs.WriteControlAt(g.file, "cgroup.kill", "1"); err != nil {
 		return fmt.Errorf("kill cgroup members: %w", err)
 	}
 	return nil
@@ -84,7 +99,7 @@ func (g *Group) Empty() (bool, error) {
 	if g == nil {
 		return true, nil
 	}
-	data, err := g.fs.ReadFile(filepath.Join(g.path, "cgroup.procs"))
+	data, err := g.fs.ReadControlAt(g.file, "cgroup.procs")
 	if err != nil {
 		return false, fmt.Errorf("read cgroup members: %w", err)
 	}
@@ -114,9 +129,6 @@ func (g *Group) Remove() error {
 	if g == nil {
 		return nil
 	}
-	if err := g.CloseFD(); err != nil {
-		return fmt.Errorf("close cgroup directory: %w", err)
-	}
 	empty, err := g.Empty()
 	if err != nil {
 		return err
@@ -124,8 +136,18 @@ func (g *Group) Remove() error {
 	if !empty {
 		return fmt.Errorf("refusing to remove nonempty cgroup %q", g.path)
 	}
+	if runtime.GOOS == "windows" {
+		if err := g.CloseFD(); err != nil {
+			return fmt.Errorf("close cgroup directory: %w", err)
+		}
+	}
 	if err := g.fs.Remove(g.path); err != nil {
 		return fmt.Errorf("remove cgroup %q: %w", g.path, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := g.CloseFD(); err != nil {
+			return fmt.Errorf("close removed cgroup directory: %w", err)
+		}
 	}
 	return nil
 }
@@ -223,6 +245,58 @@ func Create(root, id string, limits Limits, fs FS) (*Group, error) {
 	}
 	g.file = file
 	return g, nil
+}
+
+// Adopt opens an existing Atomik cgroup after a daemon restart and verifies
+// that the recorded process is still inside it.
+func Adopt(root, id string, pid int, fs FS) (*Group, error) {
+	if fs == nil {
+		fs = osFS{}
+	}
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return nil, fmt.Errorf("%w: root must be a clean absolute path", ErrUnavailable)
+	}
+	if !isLowerHexID(id) || pid <= 0 {
+		return nil, errors.New("invalid cgroup recovery identity")
+	}
+	path := filepath.Join(root, "atomik-"+id)
+	data, err := fs.ReadFile(filepath.Join(path, "cgroup.procs"))
+	if err != nil {
+		return nil, fmt.Errorf("read recovered cgroup members: %w", err)
+	}
+	found := false
+	for _, value := range strings.Fields(string(data)) {
+		member, parseErr := strconv.Atoi(value)
+		if parseErr == nil && member == pid {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("recorded process %d is not in its expected cgroup", pid)
+	}
+	file, err := fs.OpenDir(path)
+	if err != nil {
+		return nil, fmt.Errorf("open recovered cgroup directory: %w", err)
+	}
+	opened, err := fs.ReadControlAt(file, "cgroup.procs")
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("verify opened recovered cgroup: %w", err)
+	}
+	openedPID := false
+	for _, value := range strings.Fields(string(opened)) {
+		member, parseErr := strconv.Atoi(value)
+		if parseErr == nil && member == pid {
+			openedPID = true
+			break
+		}
+	}
+	if !openedPID {
+		_ = file.Close()
+		return nil, fmt.Errorf("recorded process %d left its cgroup during recovery", pid)
+	}
+	return &Group{fs: fs, path: path, file: file}, nil
 }
 
 func isLowerHexID(id string) bool {

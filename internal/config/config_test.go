@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/domain"
@@ -144,6 +145,40 @@ func TestParseRejectsUnsupportedNativeHealthChecks(t *testing.T) {
 	manifest := validManifest + "\n[health]\nkind = \"process\"\ninterval = \"10s\"\ntimeout = \"2s\"\n"
 	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cannot enforce") {
 		t.Fatalf("expected native health check refusal, got %v", err)
+	}
+}
+
+func TestParseMapsHealthChecksWhenRuntimeAdvertisesSupport(t *testing.T) {
+	manifest := validManifest + `
+[health]
+kind = "http"
+target = "http://127.0.0.1:8080/ready"
+interval = "10s"
+timeout = "2s"
+`
+	caps := admission.NativeCapabilities()
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.HealthChecks = map[string]bool{"process": true, "http": true, "exec": true}
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+	result, err := parseWithCapabilities(strings.NewReader(manifest), caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Spec.Health.Kind != "http" || result.Spec.Health.Target != "http://127.0.0.1:8080/ready" || result.Spec.Health.Interval != 10*time.Second || result.Spec.Health.Timeout != 2*time.Second {
+		t.Fatalf("health config was not preserved: %#v", result.Spec.Health)
+	}
+}
+
+func TestParseRejectsInvalidHTTPHealthTarget(t *testing.T) {
+	manifest := validManifest + `
+[health]
+kind = "http"
+target = "file:///etc/passwd"
+interval = "10s"
+timeout = "2s"
+`
+	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "absolute http or https URL") {
+		t.Fatalf("invalid HTTP health target error = %v", err)
 	}
 }
 

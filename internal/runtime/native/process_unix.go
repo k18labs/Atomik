@@ -31,6 +31,9 @@ func killProcess(cmd *exec.Cmd) error {
 	return err
 }
 
+func signalRecord(record *processRecord) error { return signalProcess(record.cmd) }
+func killRecord(record *processRecord) error   { return killProcess(record.cmd) }
+
 func validatePlatformExecutable(string) error { return nil }
 
 func CgroupResourceLimitsAvailable(string) bool { return false }

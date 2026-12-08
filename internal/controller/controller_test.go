@@ -94,6 +94,15 @@ type fakeRuntime struct {
 	stops         int
 }
 
+type recoveringFakeRuntime struct {
+	*fakeRuntime
+	recovered []native.RecoveredProcess
+}
+
+func (r *recoveringFakeRuntime) Recover(context.Context) ([]native.RecoveredProcess, error) {
+	return r.recovered, nil
+}
+
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{processes: make(map[string]native.ProcessStatus), logs: make(map[string]native.LogOutput)}
 }
@@ -483,6 +492,27 @@ func TestSuspendedPersistedActiveStateIsNotFalselyReportedStopped(t *testing.T) 
 	starts, stops, _ := runtime.counts()
 	if starts != 0 || stops != 0 {
 		t.Fatalf("unknown process must not be started or falsely claimed stopped; starts=%d stops=%d", starts, stops)
+	}
+}
+
+func TestUnverifiedRecoveredIdentityBlocksAutomaticRestart(t *testing.T) {
+	atom := testAtom()
+	store := newMemoryStore(atom)
+	runtime := &recoveringFakeRuntime{fakeRuntime: newFakeRuntime(), recovered: []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: 0},
+		Handle: native.Handle{ID: "orphan-handle"}, Unknown: "PID start time did not match",
+	}}}
+	controller := newTestController(store, runtime)
+	if err := controller.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, _, _ := runtime.counts()
+	if starts != 0 {
+		t.Fatalf("started %d processes while a persisted identity was unverified", starts)
+	}
+	got := store.atom().Status
+	if got.Phase != domain.PhaseFailed || got.Reason != "RuntimeStateUnknown" || !runtimeIdentityUnknown(got) {
+		t.Fatalf("unverified process status = %#v", got)
 	}
 }
 

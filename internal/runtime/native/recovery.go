@@ -1,0 +1,257 @@
+package native
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/k18labs/atomik/internal/cgroup"
+)
+
+var ErrRecoveryUnsupported = errors.New("verified process adoption is unsupported on this platform")
+
+// Recover verifies durable process identities and adopts only exact matches.
+// An unknown record is returned to the controller and is never treated as an
+// exited workload that can safely be restarted.
+func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.recoveryFile == "" {
+		r.mu.Unlock()
+		return nil, errors.New("process recovery file is not configured")
+	}
+	if err := r.loadRecoveryLocked(); err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
+	entries := make([]recoveryEntry, 0, len(r.recovery))
+	for _, entry := range r.recovery {
+		entries = append(entries, entry)
+	}
+	r.mu.Unlock()
+	sort.Slice(entries, func(i, j int) bool { return entries[i].HandleID < entries[j].HandleID })
+
+	recovered := make([]RecoveredProcess, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return recovered, err
+		}
+		pid, ticks, err := findVerifiedProcess(entry)
+		if err != nil {
+			recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: err.Error()})
+			continue
+		}
+		pidfd, err := openVerifiedPidfd(pid, ticks, entry.Token)
+		if err != nil {
+			recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: "pin verified process identity: " + err.Error()})
+			continue
+		}
+		var group = (*cgroup.Group)(nil)
+		if entry.Cgroup {
+			if r.cgroupRoot == "" {
+				_ = closeProcessHandle(pidfd)
+				recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: "process used cgroup limits but no cgroup root is configured"})
+				continue
+			}
+			group, err = cgroup.Adopt(r.cgroupRoot, strings.ReplaceAll(entry.HandleID, "-", ""), pid, nil)
+			if err != nil {
+				_ = closeProcessHandle(pidfd)
+				recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: "verify process cgroup: " + err.Error()})
+				continue
+			}
+		}
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			_ = closeProcessHandle(pidfd)
+			recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: "open verified process: " + err.Error()})
+			continue
+		}
+		cmd := &exec.Cmd{Process: proc}
+		record := &processRecord{
+			cmd: cmd, stdout: newRingBuffer(r.logLimit), stderr: newRingBuffer(r.logLimit),
+			startedAt: entry.StartedAt, done: make(chan struct{}), cgroup: group,
+			pid: pid, startTicks: ticks, token: entry.Token, owner: entry.Owner, recovered: true, pidfd: pidfd,
+		}
+		r.mu.Lock()
+		if existing := r.processes[entry.HandleID]; existing != nil {
+			r.mu.Unlock()
+			_ = closeProcessHandle(pidfd)
+			if group != nil {
+				_ = group.CloseFD()
+			}
+			continue
+		}
+		r.processes[entry.HandleID] = record
+		r.mu.Unlock()
+		go r.waitAdopted(entry.HandleID, record)
+		status := ProcessStatus{ID: entry.HandleID, PID: pid, State: ProcessRunning, StartedAt: entry.StartedAt}
+		recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Status: status})
+	}
+	return recovered, nil
+}
+
+func (r *Runtime) waitAdopted(id string, record *processRecord) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		alive, err := verifyProcessIdentity(record.pid, record.startTicks, record.token)
+		r.mu.Lock()
+		if err != nil {
+			record.identityError = err.Error()
+			r.mu.Unlock()
+			continue
+		}
+		record.identityError = ""
+		if alive {
+			r.mu.Unlock()
+			continue
+		}
+		remaining := false
+		if record.cgroup != nil {
+			empty, groupErr := record.cgroup.Empty()
+			if groupErr != nil {
+				record.identityError = "inspect recovered cgroup: " + groupErr.Error()
+				r.mu.Unlock()
+				continue
+			}
+			remaining = !empty
+		} else {
+			remaining, err = processGroupHasMembers(record.pid)
+			if err != nil {
+				record.identityError = "inspect original process group: " + err.Error()
+				r.mu.Unlock()
+				continue
+			}
+		}
+		if remaining {
+			record.identityError = "main process exited but original process group still has live members"
+			r.mu.Unlock()
+			continue
+		}
+		if r.processes[id] == record {
+			record.finishedAt = time.Now().UTC()
+			code := -1
+			record.exitCode = &code
+			close(record.done)
+		}
+		r.mu.Unlock()
+		return
+	}
+}
+
+func (r *Runtime) loadRecoveryLocked() error {
+	if r.recoveryLoaded {
+		return nil
+	}
+	file, err := os.Open(r.recoveryFile)
+	if errors.Is(err, os.ErrNotExist) {
+		r.recoveryLoaded = true
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open process recovery registry: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat process recovery registry: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("process recovery registry is not a regular file")
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return errors.New("process recovery registry permissions are too broad; require mode 0600")
+	}
+	dec := json.NewDecoder(io.LimitReader(file, 4<<20))
+	dec.DisallowUnknownFields()
+	var snapshot recoveryFile
+	if err := dec.Decode(&snapshot); err != nil {
+		return fmt.Errorf("decode process recovery registry: %w", err)
+	}
+	if snapshot.Version != 1 || len(snapshot.Entries) > 4096 {
+		return errors.New("unsupported or oversized process recovery registry")
+	}
+	for _, entry := range snapshot.Entries {
+		if entry.HandleID == "" || entry.Token == "" || entry.Executable == "" || entry.StartedAt.IsZero() {
+			return errors.New("invalid process recovery record")
+		}
+		if entry.Owner.AtomID == "" || entry.Owner.Generation <= 0 || entry.Owner.Replica < 0 {
+			return errors.New("process recovery record has invalid workload identity")
+		}
+		if _, exists := r.recovery[entry.HandleID]; exists {
+			return errors.New("duplicate handle in process recovery registry")
+		}
+		if len(entry.Token) != 64 || entry.Device == 0 || entry.Inode == 0 {
+			return errors.New("process recovery record has incomplete verification data")
+		}
+		r.recovery[entry.HandleID] = entry
+	}
+	r.recoveryLoaded = true
+	return nil
+}
+
+func (r *Runtime) persistRecoveryLocked() error {
+	if r.recoveryFile == "" {
+		return errors.New("process recovery file is not configured")
+	}
+	if err := os.MkdirAll(filepath.Dir(r.recoveryFile), 0700); err != nil {
+		return fmt.Errorf("create recovery directory: %w", err)
+	}
+	entries := make([]recoveryEntry, 0, len(r.recovery))
+	for _, entry := range r.recovery {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].HandleID < entries[j].HandleID })
+	b, err := json.Marshal(recoveryFile{Version: 1, Entries: entries})
+	if err != nil {
+		return fmt.Errorf("encode process recovery registry: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(r.recoveryFile), ".atomik-recovery-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create recovery temp file: %w", err)
+	}
+	name := tmp.Name()
+	ok := false
+	defer func() {
+		_ = tmp.Close()
+		if !ok {
+			_ = os.Remove(name)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		return fmt.Errorf("protect recovery registry: %w", err)
+	}
+	if _, err := tmp.Write(b); err != nil {
+		return fmt.Errorf("write recovery registry: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync recovery registry: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close recovery registry: %w", err)
+	}
+	if err := os.Rename(name, r.recoveryFile); err != nil {
+		return fmt.Errorf("replace recovery registry: %w", err)
+	}
+	directory, err := os.Open(filepath.Dir(r.recoveryFile))
+	if err != nil {
+		return fmt.Errorf("open recovery directory for sync: %w", err)
+	}
+	syncErr := directory.Sync()
+	closeErr := directory.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return fmt.Errorf("sync recovery directory: %w", err)
+	}
+	ok = true
+	return nil
+}

@@ -6,7 +6,9 @@ package admission
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -291,6 +293,24 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 		}
 		if (spec.Health.Kind == "http" || spec.Health.Kind == "exec") && strings.TrimSpace(spec.Health.Target) == "" {
 			return Result{}, invalid("health.target", "is required for http and exec checks")
+		}
+		if len(spec.Health.Target) > maxArtifactPathSize || strings.ContainsRune(spec.Health.Target, '\x00') {
+			return Result{}, invalid("health.target", "must be at most %d bytes and contain no NUL characters", maxArtifactPathSize)
+		}
+		if spec.Health.Kind == "process" && spec.Health.Target != "" {
+			return Result{}, invalid("health.target", "must be empty for process checks")
+		}
+		if spec.Health.Kind == "http" {
+			target, err := url.ParseRequestURI(spec.Health.Target)
+			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || target.Fragment != "" {
+				return Result{}, invalid("health.target", "must be an absolute http or https URL without credentials or a fragment")
+			}
+		}
+		if spec.Health.Kind == "exec" && (!path.IsAbs(spec.Health.Target) || path.Clean(spec.Health.Target) != spec.Health.Target) {
+			return Result{}, invalid("health.target", "must be a clean absolute executable path")
+		}
+		if spec.Health.Interval > 24*time.Hour || spec.Health.Timeout > 5*time.Minute {
+			return Result{}, invalid("health", "interval cannot exceed 24h and timeout cannot exceed 5m")
 		}
 		if !runtimeCaps.HealthChecks[spec.Health.Kind] {
 			return Result{}, unsupported("health.kind", "runtime %q cannot enforce %q health checks", spec.Runtime, spec.Health.Kind)
