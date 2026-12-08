@@ -1,0 +1,109 @@
+package native
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+)
+
+func TestPrepareRejectsUnsupportedSecurityRequirements(t *testing.T) {
+	r := New()
+	t.Cleanup(func() { _ = r.Close() })
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.AtomSpec{Runtime: domain.RuntimeNative, Artifact: bin, Security: domain.SecurityContract{Isolation: domain.IsolationRestricted}}
+	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), ErrUnsupportedPolicy.Error()) {
+		t.Fatalf("Prepare() error = %v, want unsupported-policy error", err)
+	}
+	spec.Security.Isolation = domain.IsolationTrusted
+	spec.Security.VerifySignature = true
+	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), ErrUnsupportedPolicy.Error()) {
+		t.Fatalf("Prepare() with required signature verification error = %v, want unsupported-policy error", err)
+	}
+}
+
+func TestCapabilitiesDoNotClaimSandboxOrResourceEnforcement(t *testing.T) {
+	r := New()
+	defer r.Close()
+	got, err := r.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sandbox || got.EnforcesCPU || got.EnforcesMemory || got.EnforcesNetworkBonds {
+		t.Fatalf("native capabilities overstate enforcement: %+v", got)
+	}
+	if got.TrustModel != "trusted-host-process" {
+		t.Fatalf("TrustModel = %q", got.TrustModel)
+	}
+}
+
+func TestRingBufferRetainsOnlyTail(t *testing.T) {
+	b := newRingBuffer(5)
+	if _, err := b.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Write([]byte("defgh")); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.String(); got != "defgh" {
+		t.Fatalf("String() = %q, want %q", got, "defgh")
+	}
+}
+
+func TestStartCapturesOutputWithExplicitEnvironment(t *testing.T) {
+	if os.Getenv("ATOMIK_NATIVE_HELPER") == "1" {
+		_, _ = os.Stdout.Write([]byte("native-stdout\n"))
+		_, _ = os.Stderr.Write([]byte("native-stderr\n"))
+		return
+	}
+	r := New(WithLogLimit(64))
+	t.Cleanup(func() { _ = r.Close() })
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.AtomSpec{
+		Runtime: domain.RuntimeNative, Artifact: bin,
+		Args:        []string{"-test.run=^TestStartCapturesOutputWithExplicitEnvironment$"},
+		Environment: map[string]string{"ATOMIK_NATIVE_HELPER": "1"},
+		Security:    domain.SecurityContract{Isolation: domain.IsolationTrusted},
+	}
+	prepared, err := r.Prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := r.Start(context.Background(), prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, err := r.Inspect(context.Background(), handle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.State == ProcessExited {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("helper process did not exit")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	logs, err := r.Logs(context.Background(), handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.Stdout, "native-stdout") || !strings.Contains(logs.Stderr, "native-stderr") {
+		t.Fatalf("unexpected captured logs: %+v", logs)
+	}
+	if logs.Limit != 64 {
+		t.Fatalf("log limit = %d, want 64", logs.Limit)
+	}
+}

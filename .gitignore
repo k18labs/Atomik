@@ -1,0 +1,10 @@
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+/atomik.db
+/atomik.db-shm
+/atomik.db-wal
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,168 @@
+// Package domain contains the implementation-neutral Atomik object model.
+package domain
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+const CurrentSchemaVersion = 1
+
+type RuntimeKind string
+
+const (
+	RuntimeNative  RuntimeKind = "native"
+	RuntimeOCI     RuntimeKind = "oci"
+	RuntimeWASM    RuntimeKind = "wasm"
+	RuntimeMicroVM RuntimeKind = "microvm"
+)
+
+type IsolationClass string
+
+const (
+	IsolationTrusted    IsolationClass = "trusted"
+	IsolationRestricted IsolationClass = "restricted"
+	IsolationStrong     IsolationClass = "strong"
+)
+
+// AtomSpec is immutable desired workload configuration. Runtime is explicit so
+// an unsupported provider can be rejected instead of guessed or downgraded.
+type AtomSpec struct {
+	SchemaVersion int                `json:"schema_version"`
+	Name          string             `json:"name"`
+	Namespace     string             `json:"namespace,omitempty"`
+	Runtime       RuntimeKind        `json:"runtime"`
+	Artifact      string             `json:"artifact"`
+	Replicas      int                `json:"replicas"`
+	Resources     ResourceRequest    `json:"resources"`
+	Security      SecurityContract   `json:"security"`
+	Health        HealthCheck        `json:"health,omitempty"`
+	Restart       RestartPolicy      `json:"restart,omitempty"`
+	Network       NetworkRequirement `json:"network,omitempty"`
+	Deployment    DeploymentPolicy   `json:"deployment,omitempty"`
+	Environment   map[string]string  `json:"environment,omitempty"`
+	Args          []string           `json:"args,omitempty"`
+	WorkingDir    string             `json:"working_dir,omitempty"`
+	Digest        string             `json:"digest,omitempty"`
+}
+
+type ResourceRequest struct {
+	CPUMilli    int64 `json:"cpu_millicores"`
+	MemoryBytes int64 `json:"memory_bytes"`
+	PIDs        int64 `json:"pids,omitempty"`
+}
+
+type SecurityContract struct {
+	Isolation        IsolationClass `json:"isolation"`
+	VerifySignature  bool           `json:"verify_signature"`
+	Privileged       bool           `json:"privileged"`
+	MemoryProvider   string         `json:"memory_provider,omitempty"`
+	MemoryProfile    string         `json:"memory_profile,omitempty"`
+	MemoryRequired   bool           `json:"memory_required,omitempty"`
+	NetworkProvider  string         `json:"network_provider,omitempty"`
+	NetworkRequired  bool           `json:"network_required,omitempty"`
+	AllowedProviders []string       `json:"allowed_providers,omitempty"`
+}
+
+type HealthCheck struct {
+	Kind     string        `json:"kind,omitempty"` // "process", "http", or "exec"
+	Target   string        `json:"target,omitempty"`
+	Interval time.Duration `json:"interval,omitempty"`
+	Timeout  time.Duration `json:"timeout,omitempty"`
+}
+
+type RestartPolicy struct {
+	Mode          string `json:"mode,omitempty"` // "never", "on-failure", "always"
+	MaxRetries    int    `json:"max_retries,omitempty"`
+	BackoffMillis int64  `json:"backoff_millis,omitempty"`
+}
+
+type NetworkRequirement struct {
+	Provider string `json:"provider,omitempty"`
+	Network  string `json:"network,omitempty"`
+	Required bool   `json:"required,omitempty"`
+	Public   bool   `json:"public,omitempty"`
+	Bonds    []Bond `json:"bonds,omitempty"`
+}
+
+type Bond struct {
+	Source      string   `json:"source"`
+	Destination string   `json:"destination"`
+	Protocol    string   `json:"protocol"`
+	Ports       []uint16 `json:"ports"`
+}
+
+type DeploymentPolicy struct {
+	Strategy          string `json:"strategy,omitempty"`
+	MaxUnavailable    int    `json:"max_unavailable,omitempty"`
+	RollbackOnFailure bool   `json:"rollback_on_failure,omitempty"`
+}
+
+type ObjectMeta struct {
+	ID              string    `json:"id"`
+	Namespace       string    `json:"namespace"`
+	Name            string    `json:"name"`
+	Generation      int64     `json:"generation"`
+	ResourceVersion int64     `json:"resource_version"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type Phase string
+
+const (
+	PhasePending   Phase = "Pending"
+	PhaseAssigned  Phase = "Assigned"
+	PhasePreparing Phase = "Preparing"
+	PhaseRunning   Phase = "Running"
+	PhaseReady     Phase = "Ready"
+	PhaseDraining  Phase = "Draining"
+	PhaseFailed    Phase = "Failed"
+	PhaseStopped   Phase = "Stopped"
+)
+
+type Condition struct {
+	Type               string    `json:"type"`
+	Status             string    `json:"status"`
+	Reason             string    `json:"reason,omitempty"`
+	Message            string    `json:"message,omitempty"`
+	LastTransitionTime time.Time `json:"last_transition_time"`
+}
+
+type AtomStatus struct {
+	ObservedGeneration int64       `json:"observed_generation"`
+	Phase              Phase       `json:"phase"`
+	Conditions         []Condition `json:"conditions,omitempty"`
+	ReadyReplicas      int         `json:"ready_replicas"`
+	DesiredReplicas    int         `json:"desired_replicas"`
+	Reason             string      `json:"reason,omitempty"`
+	LastTransitionTime time.Time   `json:"last_transition_time"`
+}
+
+type Atom struct {
+	Metadata ObjectMeta `json:"metadata"`
+	Spec     AtomSpec   `json:"spec"`
+	Status   AtomStatus `json:"status"`
+}
+
+type Revision struct {
+	ID        string          `json:"id"`
+	AtomID    string          `json:"atom_id"`
+	Number    int64           `json:"number"`
+	Digest    string          `json:"digest"`
+	Spec      json.RawMessage `json:"spec"`
+	CreatedAt time.Time       `json:"created_at"`
+	CreatedBy string          `json:"created_by,omitempty"`
+}
+
+func DigestSpec(spec AtomSpec) (string, error) {
+	b, err := json.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("encode spec: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}

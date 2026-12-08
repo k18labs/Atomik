@@ -1,0 +1,598 @@
+// Package state persists Atomik desired state and immutable revisions in SQLite.
+package state
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound      = errors.New("atom not found")
+	ErrConflict      = errors.New("resource version or generation conflict")
+	ErrAlreadyExists = errors.New("atom already exists")
+	ErrInvalid       = errors.New("invalid state operation")
+)
+
+const schemaVersion = 1
+const MaxPageLimit = 500
+
+// Store is a durable, single-writer SQLite store. One open connection ensures
+// that SQLite pragmas and transaction ordering are consistent for this process.
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("%w: database path is empty", ErrInvalid)
+	}
+	if strings.HasPrefix(path, "file:") {
+		return nil, fmt.Errorf("%w: SQLite URI paths are not supported; provide a filesystem path or :memory:", ErrInvalid)
+	}
+	if path != ":memory:" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve database path: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+		path, err = secureDatabaseFile(abs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	s := &Store{db: db}
+	if err := s.configure(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) configure(ctx context.Context) error {
+	for _, q := range []string{"PRAGMA busy_timeout = 5000", "PRAGMA foreign_keys = ON", "PRAGMA journal_mode = WAL", "PRAGMA synchronous = FULL"} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("configure sqlite (%s): %w", q, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin schema migration: %w", err)
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS atoms (
+			id TEXT PRIMARY KEY,
+			namespace TEXT NOT NULL,
+			name TEXT NOT NULL,
+			generation INTEGER NOT NULL CHECK (generation > 0),
+			resource_version INTEGER NOT NULL CHECK (resource_version > 0),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			spec_json BLOB NOT NULL,
+			status_json BLOB NOT NULL,
+			UNIQUE(namespace, name)
+		)`,
+		`CREATE INDEX IF NOT EXISTS atoms_namespace_name ON atoms(namespace, name)`,
+		`CREATE TABLE IF NOT EXISTS revisions (
+			id TEXT PRIMARY KEY,
+			atom_id TEXT NOT NULL REFERENCES atoms(id) ON DELETE RESTRICT,
+			number INTEGER NOT NULL CHECK (number > 0),
+			digest TEXT NOT NULL,
+			spec_json BLOB NOT NULL,
+			created_at TEXT NOT NULL,
+			created_by TEXT NOT NULL DEFAULT '',
+			UNIQUE(atom_id, number)
+		)`,
+		`CREATE INDEX IF NOT EXISTS revisions_atom_number ON revisions(atom_id, number DESC)`,
+		`CREATE TRIGGER IF NOT EXISTS revisions_no_update
+			BEFORE UPDATE ON revisions
+			BEGIN SELECT RAISE(ABORT, 'revision history is immutable'); END`,
+		`CREATE TRIGGER IF NOT EXISTS revisions_no_delete
+			BEFORE DELETE ON revisions
+			BEGIN SELECT RAISE(ABORT, 'revision history is immutable'); END`,
+	}
+	for _, q := range statements {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
+	}
+	var current int
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current)
+	if err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if current > schemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", current, schemaVersion)
+	}
+	if current < schemaVersion {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, schemaVersion, timestamp(time.Now())); err != nil {
+			return fmt.Errorf("record schema version: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema migration: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) CreateAtom(ctx context.Context, atom domain.Atom) (domain.Atom, error) {
+	if atom.Spec.Name == "" {
+		atom.Spec.Name = atom.Metadata.Name
+	}
+	if atom.Spec.Namespace == "" {
+		atom.Spec.Namespace = atom.Metadata.Namespace
+	}
+	if atom.Spec.Name == "" {
+		return domain.Atom{}, fmt.Errorf("%w: atom name is required", ErrInvalid)
+	}
+	if atom.Metadata.Namespace == "" {
+		atom.Metadata.Namespace = atom.Spec.Namespace
+	}
+	if atom.Metadata.Namespace == "" {
+		atom.Metadata.Namespace = "default"
+	}
+	if atom.Spec.Namespace == "" {
+		atom.Spec.Namespace = atom.Metadata.Namespace
+	}
+	if atom.Metadata.Name == "" {
+		atom.Metadata.Name = atom.Spec.Name
+	}
+	if atom.Metadata.Name != atom.Spec.Name || atom.Metadata.Namespace != atom.Spec.Namespace {
+		return domain.Atom{}, fmt.Errorf("%w: metadata and spec identity differ", ErrInvalid)
+	}
+	if atom.Metadata.ID == "" {
+		id, err := newID()
+		if err != nil {
+			return domain.Atom{}, err
+		}
+		atom.Metadata.ID = id
+	}
+	now := time.Now().UTC()
+	if atom.Metadata.Generation == 0 {
+		atom.Metadata.Generation = 1
+	}
+	if atom.Metadata.ResourceVersion == 0 {
+		atom.Metadata.ResourceVersion = 1
+	}
+	if atom.Metadata.CreatedAt.IsZero() {
+		atom.Metadata.CreatedAt = now
+	}
+	atom.Metadata.UpdatedAt = now
+	if atom.Status.Phase == "" {
+		atom.Status.Phase = domain.PhasePending
+	}
+	if atom.Status.DesiredReplicas == 0 {
+		atom.Status.DesiredReplicas = atom.Spec.Replicas
+	}
+	if atom.Status.LastTransitionTime.IsZero() {
+		atom.Status.LastTransitionTime = now
+	}
+	atom.Status.ObservedGeneration = 0
+	specJSON, err := json.Marshal(atom.Spec)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("encode atom spec: %w", err)
+	}
+	statusJSON, err := json.Marshal(atom.Status)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("encode atom status: %w", err)
+	}
+	digest, err := domain.DigestSpec(atom.Spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	revisionID, err := newID()
+	if err != nil {
+		return domain.Atom{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("begin atom creation: %w", err)
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO atoms(id,namespace,name,generation,resource_version,created_at,updated_at,spec_json,status_json) VALUES(?,?,?,?,?,?,?,?,?)`, atom.Metadata.ID, atom.Metadata.Namespace, atom.Metadata.Name, atom.Metadata.Generation, atom.Metadata.ResourceVersion, timestamp(atom.Metadata.CreatedAt), timestamp(atom.Metadata.UpdatedAt), specJSON, statusJSON)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.Atom{}, fmt.Errorf("%w: %s/%s", ErrAlreadyExists, atom.Metadata.Namespace, atom.Metadata.Name)
+		}
+		return domain.Atom{}, fmt.Errorf("insert atom: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by) VALUES(?,?,?,?,?,?,?)`, revisionID, atom.Metadata.ID, 1, digest, specJSON, timestamp(now), "")
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("insert initial revision: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Atom{}, fmt.Errorf("commit atom creation: %w", err)
+	}
+	return atom, nil
+}
+
+func (s *Store) GetAtom(ctx context.Context, id string) (domain.Atom, error) {
+	row := s.db.QueryRowContext(ctx, atomSelect+` WHERE id = ?`, id)
+	return scanAtom(row)
+}
+
+func (s *Store) GetAtomByName(ctx context.Context, namespace, name string) (domain.Atom, error) {
+	row := s.db.QueryRowContext(ctx, atomSelect+` WHERE namespace = ? AND name = ?`, namespace, name)
+	return scanAtom(row)
+}
+
+func (s *Store) ListAtoms(ctx context.Context, namespace string) ([]domain.Atom, error) {
+	q := atomSelect
+	args := []any{}
+	if namespace != "" {
+		q += ` WHERE namespace = ?`
+		args = append(args, namespace)
+	}
+	q += ` ORDER BY namespace, name`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list atoms: %w", err)
+	}
+	defer rows.Close()
+	var atoms []domain.Atom
+	for rows.Next() {
+		a, err := scanAtom(rows)
+		if err != nil {
+			return nil, err
+		}
+		atoms = append(atoms, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read atoms: %w", err)
+	}
+	if atoms == nil {
+		atoms = []domain.Atom{}
+	}
+	return atoms, nil
+}
+
+// ListAtomsPage counts the matching objects and reads only the requested page
+// inside one SQLite read transaction so the page and total share a snapshot.
+func (s *Store) ListAtomsPage(ctx context.Context, namespace string, limit, offset int) ([]domain.Atom, int64, error) {
+	if limit < 1 || limit > MaxPageLimit || offset < 0 {
+		return nil, 0, fmt.Errorf("%w: page limit must be 1..%d and offset nonnegative", ErrInvalid, MaxPageLimit)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin atom page: %w", err)
+	}
+	defer tx.Rollback()
+	var total int64
+	countQuery := `SELECT COUNT(*) FROM atoms`
+	args := []any{}
+	if namespace != "" {
+		countQuery += ` WHERE namespace=?`
+		args = append(args, namespace)
+	}
+	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count atoms: %w", err)
+	}
+	query := atomSelect
+	if namespace != "" {
+		query += ` WHERE namespace=?`
+	}
+	query += ` ORDER BY namespace,name LIMIT ? OFFSET ?`
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := tx.QueryContext(ctx, query, pageArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query atom page: %w", err)
+	}
+	items := make([]domain.Atom, 0, limit)
+	for rows.Next() {
+		atom, err := scanAtom(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, 0, err
+		}
+		items = append(items, atom)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, fmt.Errorf("read atom page: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("close atom page: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, fmt.Errorf("finish atom page: %w", err)
+	}
+	return items, total, nil
+}
+
+func (s *Store) UpdateSpec(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec) (domain.Atom, error) {
+	if expectedGeneration <= 0 || expectedResourceVersion <= 0 {
+		return domain.Atom{}, fmt.Errorf("%w: expected versions must be positive", ErrInvalid)
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		return domain.Atom{}, fmt.Errorf("%w: atom name is required", ErrInvalid)
+	}
+	namespace := namespaceForSpec(spec)
+	spec.Namespace = namespace
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("encode atom spec: %w", err)
+	}
+	digest, err := domain.DigestSpec(spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	revisionID, err := newID()
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	now := time.Now().UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("begin spec update: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE atoms SET namespace=?, name=?, spec_json=?, generation=generation+1, resource_version=resource_version+1, updated_at=? WHERE id=? AND generation=? AND resource_version=?`, namespace, spec.Name, specJSON, timestamp(now), id, expectedGeneration, expectedResourceVersion)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("update atom spec: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	if changed == 0 {
+		return domain.Atom{}, s.conflictOrMissing(ctx, tx, id)
+	}
+	var next int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0)+1 FROM revisions WHERE atom_id=?`, id).Scan(&next); err != nil {
+		return domain.Atom{}, fmt.Errorf("read revision number: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO revisions(id,atom_id,number,digest,spec_json,created_at,created_by) VALUES(?,?,?,?,?,?,?)`, revisionID, id, next, digest, specJSON, timestamp(now), "")
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("append immutable revision: %w", err)
+	}
+	a, err := scanAtom(tx.QueryRowContext(ctx, atomSelect+` WHERE id=?`, id))
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	a.Status.DesiredReplicas = spec.Replicas
+	statusJSON, err := json.Marshal(a.Status)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("encode updated atom status: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE atoms SET status_json=? WHERE id=?`, statusJSON, id); err != nil {
+		return domain.Atom{}, fmt.Errorf("update desired replica status: %w", err)
+	}
+	a.Status.DesiredReplicas = spec.Replicas
+	if err := tx.Commit(); err != nil {
+		return domain.Atom{}, fmt.Errorf("commit spec update: %w", err)
+	}
+	return a, nil
+}
+
+func (s *Store) UpdateStatus(ctx context.Context, id string, expectedResourceVersion int64, status domain.AtomStatus) (domain.Atom, error) {
+	if expectedResourceVersion <= 0 {
+		return domain.Atom{}, fmt.Errorf("%w: expected resource version must be positive", ErrInvalid)
+	}
+	now := time.Now().UTC()
+	if status.LastTransitionTime.IsZero() {
+		status.LastTransitionTime = now
+	}
+	b, err := json.Marshal(status)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("encode atom status: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("begin status update: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE atoms SET status_json=?, resource_version=resource_version+1, updated_at=? WHERE id=? AND resource_version=?`, b, timestamp(now), id, expectedResourceVersion)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("update atom status: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	if changed == 0 {
+		return domain.Atom{}, s.conflictOrMissing(ctx, tx, id)
+	}
+	a, err := scanAtom(tx.QueryRowContext(ctx, atomSelect+` WHERE id=?`, id))
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Atom{}, fmt.Errorf("commit status update: %w", err)
+	}
+	return a, nil
+}
+
+func (s *Store) GetRevision(ctx context.Context, atomID string, number int64) (domain.Revision, error) {
+	return scanRevision(s.db.QueryRowContext(ctx, revisionSelect+` WHERE atom_id=? AND number=?`, atomID, number))
+}
+
+func (s *Store) ListRevisions(ctx context.Context, atomID string) ([]domain.Revision, error) {
+	rows, err := s.db.QueryContext(ctx, revisionSelect+` WHERE atom_id=? ORDER BY number`, atomID)
+	if err != nil {
+		return nil, fmt.Errorf("list revisions: %w", err)
+	}
+	defer rows.Close()
+	var revisions []domain.Revision
+	for rows.Next() {
+		r, err := scanRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		revisions = append(revisions, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read revisions: %w", err)
+	}
+	if revisions == nil {
+		revisions = []domain.Revision{}
+	}
+	return revisions, nil
+}
+
+// ListRevisionsPage returns a bounded revision slice without materializing the
+// atom's full revision history in application memory.
+func (s *Store) ListRevisionsPage(ctx context.Context, atomID string, limit, offset int) ([]domain.Revision, int64, error) {
+	if limit < 1 || limit > MaxPageLimit || offset < 0 {
+		return nil, 0, fmt.Errorf("%w: page limit must be 1..%d and offset nonnegative", ErrInvalid, MaxPageLimit)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin revision page: %w", err)
+	}
+	defer tx.Rollback()
+	var total int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisions WHERE atom_id=?`, atomID).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count revisions: %w", err)
+	}
+	if total == 0 {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM atoms WHERE id=?`, atomID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, fmt.Errorf("%w: %s", ErrNotFound, atomID)
+		} else if err != nil {
+			return nil, 0, fmt.Errorf("check atom for revisions: %w", err)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, revisionSelect+` WHERE atom_id=? ORDER BY number LIMIT ? OFFSET ?`, atomID, limit, offset)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query revision page: %w", err)
+	}
+	items := make([]domain.Revision, 0, limit)
+	for rows.Next() {
+		revision, err := scanRevision(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, 0, err
+		}
+		items = append(items, revision)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, fmt.Errorf("read revision page: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("close revision page: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, fmt.Errorf("finish revision page: %w", err)
+	}
+	return items, total, nil
+}
+
+func (s *Store) conflictOrMissing(ctx context.Context, tx *sql.Tx, id string) error {
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM atoms WHERE id=?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	} else if err != nil {
+		return err
+	}
+	return ErrConflict
+}
+
+const atomSelect = `SELECT id,namespace,name,generation,resource_version,created_at,updated_at,spec_json,status_json FROM atoms`
+const revisionSelect = `SELECT id,atom_id,number,digest,spec_json,created_at,created_by FROM revisions`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanAtom(row scanner) (domain.Atom, error) {
+	var a domain.Atom
+	var created, updated string
+	var specJSON, statusJSON []byte
+	err := row.Scan(&a.Metadata.ID, &a.Metadata.Namespace, &a.Metadata.Name, &a.Metadata.Generation, &a.Metadata.ResourceVersion, &created, &updated, &specJSON, &statusJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Atom{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("scan atom: %w", err)
+	}
+	a.Metadata.CreatedAt, err = parseTime(created)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("parse atom creation time: %w", err)
+	}
+	a.Metadata.UpdatedAt, err = parseTime(updated)
+	if err != nil {
+		return domain.Atom{}, fmt.Errorf("parse atom update time: %w", err)
+	}
+	if err := json.Unmarshal(specJSON, &a.Spec); err != nil {
+		return domain.Atom{}, fmt.Errorf("decode atom spec: %w", err)
+	}
+	if err := json.Unmarshal(statusJSON, &a.Status); err != nil {
+		return domain.Atom{}, fmt.Errorf("decode atom status: %w", err)
+	}
+	return a, nil
+}
+
+func scanRevision(row scanner) (domain.Revision, error) {
+	var r domain.Revision
+	var created string
+	err := row.Scan(&r.ID, &r.AtomID, &r.Number, &r.Digest, &r.Spec, &created, &r.CreatedBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Revision{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Revision{}, fmt.Errorf("scan revision: %w", err)
+	}
+	r.CreatedAt, err = parseTime(created)
+	if err != nil {
+		return domain.Revision{}, fmt.Errorf("parse revision time: %w", err)
+	}
+	return r, nil
+}
+
+func timestamp(t time.Time) string          { return t.UTC().Format(time.RFC3339Nano) }
+func parseTime(v string) (time.Time, error) { return time.Parse(time.RFC3339Nano, v) }
+
+func newID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate object ID: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:], nil
+}
+
+func isUniqueViolation(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint failed") || strings.Contains(strings.ToLower(err.Error()), "constraint failed: atoms")
+}
+
+// namespaceForSpec uses the default namespace when a manifest omits it.
+func namespaceForSpec(spec domain.AtomSpec) string {
+	if spec.Namespace == "" {
+		return "default"
+	}
+	return spec.Namespace
+}

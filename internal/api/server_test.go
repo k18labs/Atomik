@@ -1,0 +1,326 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+type fakeStore struct {
+	atoms     map[string]domain.Atom
+	revisions map[string][]domain.Revision
+	nextID    int
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{atoms: map[string]domain.Atom{}, revisions: map[string][]domain.Revision{}}
+}
+
+func (f *fakeStore) CreateAtom(_ context.Context, atom domain.Atom) (domain.Atom, error) {
+	for _, existing := range f.atoms {
+		if existing.Metadata.Namespace == atom.Metadata.Namespace && existing.Metadata.Name == atom.Metadata.Name {
+			return domain.Atom{}, state.ErrAlreadyExists
+		}
+	}
+	f.nextID++
+	atom.Metadata.ID = fmt.Sprintf("atom-%d", f.nextID)
+	atom.Metadata.Generation, atom.Metadata.ResourceVersion = 1, 1
+	atom.Metadata.CreatedAt, atom.Metadata.UpdatedAt = time.Now().UTC(), time.Now().UTC()
+	f.atoms[atom.Metadata.ID] = atom
+	b, _ := json.Marshal(atom.Spec)
+	f.revisions[atom.Metadata.ID] = []domain.Revision{{ID: "revision-1", AtomID: atom.Metadata.ID, Number: 1, Digest: "sha256:abc", Spec: b, CreatedAt: atom.Metadata.CreatedAt}}
+	return atom, nil
+}
+
+func (f *fakeStore) GetAtom(_ context.Context, id string) (domain.Atom, error) {
+	a, ok := f.atoms[id]
+	if !ok {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	return a, nil
+}
+
+func (f *fakeStore) GetAtomByName(_ context.Context, namespace, name string) (domain.Atom, error) {
+	for _, a := range f.atoms {
+		if a.Metadata.Namespace == namespace && a.Metadata.Name == name {
+			return a, nil
+		}
+	}
+	return domain.Atom{}, state.ErrNotFound
+}
+
+func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
+	out := []domain.Atom{}
+	for _, a := range f.atoms {
+		if namespace == "" || a.Metadata.Namespace == namespace {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) ListAtomsPage(ctx context.Context, namespace string, limit, offset int) ([]domain.Atom, int64, error) {
+	all, err := f.ListAtoms(ctx, namespace)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	if offset >= len(all) {
+		return []domain.Atom{}, total, nil
+	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[offset:end], total, nil
+}
+
+func (f *fakeStore) ListRevisions(_ context.Context, id string) ([]domain.Revision, error) {
+	if _, ok := f.atoms[id]; !ok {
+		return nil, state.ErrNotFound
+	}
+	return f.revisions[id], nil
+}
+
+func (f *fakeStore) ListRevisionsPage(ctx context.Context, id string, limit, offset int) ([]domain.Revision, int64, error) {
+	all, err := f.ListRevisions(ctx, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	total := int64(len(all))
+	if offset >= len(all) {
+		return []domain.Revision{}, total, nil
+	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[offset:end], total, nil
+}
+
+func newTestServer(t *testing.T, role auth.Role, namespace string) (*Server, string, *fakeStore) {
+	t.Helper()
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := manager.Create("test", role, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeStore()
+	return New(store, manager), token, store
+}
+
+func request(server *Server, method, target, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	server.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func validSpec() domain.AtomSpec {
+	return domain.AtomSpec{
+		SchemaVersion: 1, Name: "api", Runtime: domain.RuntimeNative, Artifact: "/bin/echo", Replicas: 1,
+		Resources:   domain.ResourceRequest{CPUMilli: 100, MemoryBytes: 64 << 20},
+		Security:    domain.SecurityContract{Isolation: domain.IsolationTrusted},
+		Environment: map[string]string{"API_KEY": "do-not-return"},
+	}
+}
+
+func TestAuthenticationRequiredForV1AndLivezRemainsAvailable(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	for _, bad := range []string{"", "invalid", token + "x"} {
+		w := request(s, http.MethodGet, "/v1/atoms", bad, "")
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("token %q: status=%d body=%s", bad, w.Code, w.Body.String())
+		}
+		var envelope errorEnvelope
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || envelope.Error.Code != "unauthorized" {
+			t.Fatalf("invalid error envelope: %s", w.Body.String())
+		}
+	}
+	if w := request(s, http.MethodGet, "/livez", "", ""); w.Code != http.StatusOK {
+		t.Fatalf("livez status=%d", w.Code)
+	}
+}
+
+func TestNamespaceScopedIdentityCannotReadOrWriteOtherNamespace(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleViewer, "apps")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "secrets", Name: "vault"}, Spec: domain.AtomSpec{Name: "vault", Namespace: "secrets"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := request(s, http.MethodGet, "/v1/atoms?namespace=secrets", token, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-namespace list status=%d", w.Code)
+	}
+	if w := request(s, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID, token, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-namespace get status=%d", w.Code)
+	}
+	if w := request(s, http.MethodPost, "/v1/deployments", token, `{"spec":{}}`); w.Code != http.StatusForbidden {
+		t.Fatalf("read-only identity should be rejected before payload handling, status=%d", w.Code)
+	}
+}
+
+func TestCreateListGetAndRevisionResponsesRedactEnvironment(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	body, err := json.Marshal(createDeploymentRequest{Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(s, http.MethodPost, "/v1/deployments", token, string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "do-not-return") || !strings.Contains(w.Body.String(), "[REDACTED]") {
+		t.Fatalf("create response leaked environment value: %s", w.Body.String())
+	}
+	var atom domain.Atom
+	if err := json.Unmarshal(w.Body.Bytes(), &atom); err != nil {
+		t.Fatal(err)
+	}
+	if atom.Metadata.ID == "" {
+		t.Fatal("created atom has no ID")
+	}
+
+	list := request(s, http.MethodGet, "/v1/atoms", token, "")
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "do-not-return") || !strings.Contains(list.Body.String(), "[REDACTED]") {
+		t.Fatalf("list response status=%d body=%s", list.Code, list.Body.String())
+	}
+	get := request(s, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID, token, "")
+	if get.Code != http.StatusOK || strings.Contains(get.Body.String(), "do-not-return") {
+		t.Fatalf("get response status=%d body=%s", get.Code, get.Body.String())
+	}
+	revs := request(s, http.MethodGet, "/v1/deployments/"+atom.Metadata.ID+"/revisions", token, "")
+	if revs.Code != http.StatusOK || strings.Contains(revs.Body.String(), "do-not-return") || !strings.Contains(revs.Body.String(), "[REDACTED]") {
+		t.Fatalf("revision response status=%d body=%s", revs.Code, revs.Body.String())
+	}
+}
+
+func TestCreateRejectsUnknownMalformedAndOversizedJSON(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	unknown := `{"spec":{"schema_version":1,"name":"api","runtime":"native","artifact":"/bin/echo","replicas":1,"resources":{"cpu_millicores":100,"memory_bytes":100},"security":{"isolation":"trusted"},"extra":true}}`
+	if w := request(s, http.MethodPost, "/v1/deployments", token, unknown); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown JSON field status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := request(s, http.MethodPost, "/v1/deployments", token, "{"); w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON status=%d", w.Code)
+	}
+	large := strings.Repeat(" ", MaxRequestBytes+1)
+	if w := request(s, http.MethodPost, "/v1/deployments", token, large); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize status=%d", w.Code)
+	}
+}
+
+func TestUnknownRouteAndMethodUseStructuredErrors(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	if w := request(s, http.MethodGet, "/v1/unknown", token, ""); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"code":"not_found"`) {
+		t.Fatalf("unknown route: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(s, http.MethodDelete, "/v1/atoms", token, ""); w.Code != http.StatusMethodNotAllowed || !strings.Contains(w.Body.String(), `"code":"method_not_allowed"`) {
+		t.Fatalf("wrong method: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStoreErrorsAreMappedWithoutDetails(t *testing.T) {
+	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	w := request(s, http.MethodGet, "/v1/deployments/missing", token, "")
+	if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "atom not found") {
+		t.Fatalf("not-found mapping leaked store detail: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAtomPaginationMetadataAndBounds(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleAdmin, "")
+	for _, name := range []string{"api-one", "api-two", "api-three"} {
+		spec := validSpec()
+		spec.Name = name
+		if _, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: name}, Spec: spec}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := request(s, http.MethodGet, "/v1/atoms", token, "")
+	var defaultPage pageResponse[domain.Atom]
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &defaultPage) != nil {
+		t.Fatalf("default page: %d %s", w.Code, w.Body.String())
+	}
+	if defaultPage.Count != 3 || defaultPage.Total != 3 || defaultPage.Limit != DefaultPageSize || defaultPage.Offset != 0 || defaultPage.NextOffset != nil {
+		t.Fatalf("wrong default-page metadata: %#v", defaultPage)
+	}
+	w = request(s, http.MethodGet, "/v1/atoms?limit=2&offset=0", token, "")
+	var first pageResponse[domain.Atom]
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &first) != nil {
+		t.Fatalf("page one: %d %s", w.Code, w.Body.String())
+	}
+	if first.Count != 2 || first.Total != 3 || first.Limit != 2 || first.Offset != 0 || first.NextOffset == nil || *first.NextOffset != 2 {
+		t.Fatalf("wrong first-page metadata: %#v", first)
+	}
+	w = request(s, http.MethodGet, "/v1/atoms?limit=2&offset=2", token, "")
+	var last pageResponse[domain.Atom]
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &last) != nil {
+		t.Fatalf("last page: %d %s", w.Code, w.Body.String())
+	}
+	if last.Count != 1 || last.Total != 3 || last.Offset != 2 || last.NextOffset != nil {
+		t.Fatalf("wrong last-page metadata: %#v", last)
+	}
+	if !strings.Contains(w.Body.String(), `"next_offset":null`) {
+		t.Fatalf("complete page must encode null next_offset: %s", w.Body.String())
+	}
+	for _, query := range []string{"limit=0", "limit=501", "limit=-1", "limit=nope", "limit=1&limit=2", "offset=-1", "offset=999999999999999999999999"} {
+		w = request(s, http.MethodGet, "/v1/atoms?"+query, token, "")
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_pagination"`) {
+			t.Fatalf("query %q: %d %s", query, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestRevisionPaginationMetadataAndValidation(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleAdmin, "")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 2; i <= 3; i++ {
+		spec := validSpec()
+		spec.Replicas = i
+		b, _ := json.Marshal(spec)
+		store.revisions[atom.Metadata.ID] = append(store.revisions[atom.Metadata.ID], domain.Revision{ID: fmt.Sprintf("revision-%d", i), AtomID: atom.Metadata.ID, Number: int64(i), Spec: b})
+	}
+	url := "/v1/deployments/" + atom.Metadata.ID + "/revisions"
+	w := request(s, http.MethodGet, url+"?limit=2&offset=0", token, "")
+	var first pageResponse[domain.Revision]
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &first) != nil {
+		t.Fatalf("revision page one: %d %s", w.Code, w.Body.String())
+	}
+	if first.Count != 2 || first.Total != 3 || first.NextOffset == nil || *first.NextOffset != 2 {
+		t.Fatalf("wrong revisions page metadata: %#v", first)
+	}
+	w = request(s, http.MethodGet, url+"?limit=2&offset=2", token, "")
+	var last pageResponse[domain.Revision]
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &last) != nil {
+		t.Fatalf("revision page last: %d %s", w.Code, w.Body.String())
+	}
+	if last.Count != 1 || last.Total != 3 || last.NextOffset != nil {
+		t.Fatalf("wrong last revisions metadata: %#v", last)
+	}
+	w = request(s, http.MethodGet, url+"?limit=1000", token, "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid revision limit status=%d body=%s", w.Code, w.Body.String())
+	}
+}

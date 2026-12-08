@@ -1,0 +1,69 @@
+# Atomik Platform Implementation Plan
+
+> **For agentic workers:** Work in small increments and keep each package boundary explicit. Design source: `DESIGN.md`.
+
+**Goal:** Implement Atomik as a security-first workload orchestrator that is useful on one Linux node and grows into a distributed runtime platform along the design roadmap.
+
+**Architecture:** A Go monorepo with a shared domain model, strict TOML admission, transactional SQLite state for standalone mode, authenticated versioned HTTP management, a controller/reconciler, scheduler, and runtime adapters. Standalone combines server and agent locally; distributed transport and HA state are added after the single-node lifecycle is sound.
+
+**Tech Stack:** Go, HTTP/JSON, SQLite, strict TOML, slog, OCI adapter, wazero WASI adapter, Linux resource controls where enforceable.
+
+**Spec:** `DESIGN.md`
+
+## Global Constraints
+
+- Standalone operation requires zero external services.
+- Workloads are never described as sandboxed merely because a native process is supervised.
+- Unsupported mandatory security requirements reject admission; no silent downgrade.
+- Desired and observed state stay distinct; mutations are transactional and generation-aware.
+- Memory overcommit starts disabled; unknown runtime state is never treated as stopped.
+- OCI, WASM, microVM, HA, and K18 integrations use existing providers; do not implement custom engines, consensus, cryptography, or filesystems.
+- Persistent volume data is never deleted automatically during rollback.
+- Linux AMD64 and ARM64 are supported targets; verify portability on both.
+- Keep implementation packages internal unless a stable SDK type is explicitly required.
+
+## Review Focus
+
+- Unknown TOML fields and unsupported mandatory capabilities must fail with actionable errors.
+- Concurrent reservations and stale generations must not double-allocate or execute obsolete work.
+- API mutations without valid local identity and authorization must be denied.
+- Shutdown/restart and ambiguous process state must not orphan or duplicate workloads.
+- Rollback must preserve persistent data and must not claim to undo external side effects.
+
+## Phases
+
+1. Repository foundations: module, package contracts, CI/build/release metadata, CLI and daemon entry points.
+2. Standalone MVP: strict manifests, local authorization, durable state/revision history, native runtime, resource limits, bounded logs, health and restart policy, inspection and clean shutdown/recovery.
+3. Deployments: reconciliation, planning, scaling, immutable revisions, staged rollout and rollback.
+4. Security and networking: SecurityContract admission/enforcement evidence, Bonds, capability negotiation, optional K18 adapters.
+5. Distributed operation: authenticated node enrollment, agents, assignment generations/leases, scheduling reservations and partition behavior.
+6. Runtime expansion: OCI and WASI adapters, then supported microVM integration.
+7. Operations and release: backup/restore, metrics/audit, benchmarks, fuzz/integration/security tests, SBOM and signed release artifacts.
+
+Each phase is delivered in small commits to the public `k18labs/Atomik` repository after local verification. Roadmap features remain explicitly marked unsupported until their enforcement and recovery behavior is implemented.
+
+## Package Map
+
+- `cmd/atomik`: user CLI and local HTTP client.
+- `cmd/atomikd`: daemon modes and process lifecycle.
+- `internal/domain`: shared spec/status/revision and lifecycle types.
+- `internal/config`: strict TOML load, defaults and semantic validation.
+- `internal/state`: durable transactions and schema migrations.
+- `internal/auth`: local credential, identity, role and namespace checks.
+- `internal/api`: HTTP routes, middleware, bounded JSON and error envelopes.
+- `internal/runtime/*`: provider-specific lifecycle adapters.
+- `internal/admission`, `scheduler`, `controller`, `agent`: core control/data plane.
+- `pkg/api/v1`: versioned public wire types only.
+
+## Initial Work Items
+
+- [x] Establish repository metadata, module, CI, docs and executable entry points.
+- [x] Define shared domain interfaces and strict manifest validation.
+- [x] Implement transactional SQLite desired state and revision store.
+- [x] Implement local API authentication/authorization and management endpoints.
+- [x] Implement native runtime lifecycle and safe shutdown/recovery contracts.
+- [ ] Wire standalone mode, local deploy/validate/plan/inspect/logs/status/stop.
+- [ ] Add Linux resource enforcement, health checks, bounded log retention and restart budgets.
+- [ ] Add integration tests for restart, duplicate operations, stale generations, failed start, resource exhaustion and unauthorized access.
+- [ ] Push verified changes continuously and review repository state after each integration.
+

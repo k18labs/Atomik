@@ -1,0 +1,576 @@
+// Command atomik is the Atomik management client.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/k18labs/atomik/internal/auth"
+	"github.com/k18labs/atomik/internal/config"
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+var version = "dev"
+
+const defaultEndpoint = "http://127.0.0.1:7681"
+const defaultAtomPageLimit = 100
+const maxAtomPageLimit = 500
+
+type cli struct {
+	endpoint string
+	token    string
+	http     *http.Client
+	out      io.Writer
+	errOut   io.Writer
+}
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func run(args []string, out, errOut io.Writer) int {
+	c := &cli{out: out, errOut: errOut}
+	endpoint := strings.TrimRight(os.Getenv("ATOMIK_ENDPOINT"), "/")
+	if endpoint == "" {
+		endpoint = defaultEndpoint
+	}
+	c.endpoint = endpoint
+	c.token = os.Getenv("ATOMIK_TOKEN")
+	c.http = &http.Client{Timeout: 10 * time.Second, CheckRedirect: checkRedirect}
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		printUsage(out)
+		return 0
+	}
+
+	var err error
+	switch args[0] {
+	case "init":
+		err = c.initCommand(args[1:])
+	case "version":
+		_, err = fmt.Fprintf(out, "atomik %s\n", version)
+	case "validate":
+		err = c.validateCommand(args[1:], false)
+	case "plan":
+		err = c.validateCommand(args[1:], true)
+	case "deploy":
+		err = c.deployCommand(args[1:])
+	case "atoms":
+		err = c.atomsCommand(args[1:])
+	case "inspect":
+		err = c.inspectCommand(args[1:])
+	case "status":
+		err = c.statusCommand(args[1:])
+	case "nodes":
+		err = c.nodesCommand(args[1:])
+	case "doctor":
+		err = c.doctorCommand(args[1:])
+	default:
+		err = fmt.Errorf("unknown command %q; run `atomik help` for usage", args[0])
+	}
+	if err != nil {
+		fmt.Fprintf(errOut, "atomik: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `atomik - secure workload orchestration
+
+Usage:
+  atomik init [--data-dir <path>]
+  atomik version
+  atomik validate <manifest.toml>
+  atomik plan <manifest.toml>
+  atomik deploy <manifest.toml>
+  atomik atoms list
+  atomik inspect <id|namespace/name>
+  atomik status
+  atomik nodes list
+  atomik doctor
+
+Management commands use ATOMIK_ENDPOINT (default http://127.0.0.1:7681)
+and ATOMIK_TOKEN. Validate and plan run locally and do not need a token.`)
+}
+
+func (c *cli) initCommand(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDirFlag := fs.String("data-dir", "", "Atomik local state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: atomik init [--data-dir <path>]")
+	}
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		defaultDir, err := paths.DefaultDataDir()
+		if err != nil {
+			return err
+		}
+		dataDir = defaultDir
+	}
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("resolve data directory: %w", err)
+	}
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dataDir, 0700); err != nil {
+			return fmt.Errorf("set data directory permissions: %w", err)
+		}
+		info, err := os.Stat(dataDir)
+		if err != nil {
+			return fmt.Errorf("inspect data directory: %w", err)
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			return errors.New("data directory is not private; require mode 0700")
+		}
+	}
+	credentialsPath := filepath.Join(dataDir, "credentials.json")
+	manager, err := auth.Open(credentialsPath)
+	if err != nil {
+		return fmt.Errorf("open local credentials: %w", err)
+	}
+	if identities := manager.List(); len(identities) > 0 {
+		return fmt.Errorf("local credentials already exist in %s; set ATOMIK_TOKEN to an existing token", dataDir)
+	}
+	store, err := state.Open(filepath.Join(dataDir, "atomik.db"))
+	if err != nil {
+		return fmt.Errorf("initialize local state: %w", err)
+	}
+	if err := store.Close(); err != nil {
+		return fmt.Errorf("close initialized state: %w", err)
+	}
+	identity, token, err := manager.Create("local-admin", auth.RoleAdmin, "*")
+	if err != nil {
+		return fmt.Errorf("create initial admin credential: %w", err)
+	}
+	if _, err := fmt.Fprintf(c.out, "Atomik local state initialized: %s\n", dataDir); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(c.out, "Initial administrator identity: %s (%s)\n", identity.Name, identity.ID); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(c.out, "Save this bearer token now. It is shown once and is never stored in plaintext:"); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(c.out, "ATOMIK_TOKEN=%s\n", token)
+	return err
+}
+
+func (c *cli) validateCommand(args []string, plan bool) error {
+	command := "validate"
+	if plan {
+		command = "plan"
+	}
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: atomik %s <manifest.toml>", command)
+	}
+	result, err := config.LoadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	spec := result.Spec
+	if _, err := fmt.Fprintf(c.out, "Manifest valid\nName: %s/%s\nRuntime: %s\nArtifact: %s\nReplicas: %d\nCPU request: %dm\nMemory request: %d bytes\nIsolation: %s\n",
+		spec.Namespace, spec.Name, spec.Runtime, spec.Artifact, spec.Replicas, spec.Resources.CPUMilli, spec.Resources.MemoryBytes, spec.Security.Isolation); err != nil {
+		return err
+	}
+	for _, warning := range result.Degraded {
+		if _, err := fmt.Fprintf(c.out, "Degraded: %s\n", warning); err != nil {
+			return err
+		}
+	}
+	if plan {
+		fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
+		fmt.Fprintln(c.out, "CPU/memory values are scheduling requests; native runtime does not enforce hard limits.")
+		fmt.Fprintln(c.out, "Network policy and Bonds are not enforced without a configured provider.")
+		fmt.Fprintln(c.out, "No workload has been started.")
+	}
+	return nil
+}
+
+func (c *cli) deployCommand(args []string) error {
+	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: atomik deploy <manifest.toml>")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	result, err := config.LoadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(struct {
+		Spec domain.AtomSpec `json:"spec"`
+	}{Spec: result.Spec})
+	if err != nil {
+		return fmt.Errorf("encode deployment: %w", err)
+	}
+	data, err := c.request(context.Background(), http.MethodPost, "/v1/deployments", body, true)
+	if err != nil {
+		return err
+	}
+	return printJSON(c.out, data)
+}
+
+func (c *cli) atomsCommand(args []string) error {
+	if len(args) == 0 || args[0] != "list" {
+		return errors.New("usage: atomik atoms list")
+	}
+	fs := flag.NewFlagSet("atoms list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	limit := fs.Int("limit", defaultAtomPageLimit, "number of atoms to return (1-500)")
+	offset := fs.Int("offset", 0, "zero-based result offset")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: atomik atoms list [--limit 100] [--offset 0]")
+	}
+	if *limit < 1 || *limit > maxAtomPageLimit {
+		return fmt.Errorf("--limit must be between 1 and %d", maxAtomPageLimit)
+	}
+	if *offset < 0 {
+		return errors.New("--offset must be zero or greater")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	page, err := c.fetchAtomPage(context.Background(), *limit, *offset)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "ID\tNAMESPACE/NAME\tRUNTIME\tPHASE\tREADY/DESIRED")
+	for _, atom := range page.Items {
+		fmt.Fprintf(c.out, "%s\t%s/%s\t%s\t%s\t%d/%d\n", atom.Metadata.ID, atom.Metadata.Namespace, atom.Metadata.Name, atom.Spec.Runtime, atom.Status.Phase, atom.Status.ReadyReplicas, atom.Status.DesiredReplicas)
+	}
+	if page.Count == 0 {
+		fmt.Fprintln(c.out, "No atoms on this page.")
+	}
+	fmt.Fprintf(c.out, "Page: offset %d, %d returned of %d total (limit %d).\n", page.Offset, page.Count, page.Total, page.Limit)
+	if page.NextOffset != nil {
+		fmt.Fprintf(c.out, "Next offset: %d\nContinue with: atomik atoms list --limit %d --offset %d\n", *page.NextOffset, page.Limit, *page.NextOffset)
+	} else {
+		fmt.Fprintln(c.out, "End of results.")
+	}
+	return nil
+}
+
+func (c *cli) inspectCommand(args []string) error {
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: atomik inspect <id|namespace/name>")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	identifier := args[0]
+	if strings.Contains(identifier, "/") {
+		atom, err := c.findAtomByName(context.Background(), identifier)
+		if err != nil {
+			return err
+		}
+		if atom == nil {
+			return fmt.Errorf("atom %q was not found", args[0])
+		}
+		identifier = atom.Metadata.ID
+	}
+	data, err := c.request(context.Background(), http.MethodGet, "/v1/deployments/"+url.PathEscape(identifier), nil, true)
+	if err != nil {
+		return err
+	}
+	return printJSON(c.out, data)
+}
+
+func (c *cli) statusCommand(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: atomik status")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	atoms, _, err := c.listAllAtoms(context.Background())
+	if err != nil {
+		return err
+	}
+	ready, failed := 0, 0
+	for _, atom := range atoms {
+		ready += atom.Status.ReadyReplicas
+		if atom.Status.Phase == domain.PhaseFailed {
+			failed++
+		}
+	}
+	fmt.Fprintf(c.out, "Atoms: %d\nReady replicas: %d\nFailed atoms: %d\n", len(atoms), ready, failed)
+	return nil
+}
+
+func (c *cli) nodesCommand(args []string) error {
+	if len(args) != 1 || args[0] != "list" {
+		return errors.New("usage: atomik nodes list")
+	}
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	data, err := c.request(context.Background(), http.MethodGet, "/v1/nodes", nil, true)
+	if err != nil {
+		return err
+	}
+	return printJSON(c.out, data)
+}
+
+func (c *cli) doctorCommand(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: atomik doctor")
+	}
+	data, err := c.request(context.Background(), http.MethodGet, "/livez", nil, false)
+	if err != nil {
+		return fmt.Errorf("daemon liveness check failed: %w", err)
+	}
+	fmt.Fprintln(c.out, "Daemon liveness: OK")
+	if c.token == "" {
+		fmt.Fprintln(c.out, "Management auth: not checked (ATOMIK_TOKEN is unset)")
+		return nil
+	}
+	data, err = c.request(context.Background(), http.MethodGet, "/v1/capabilities", nil, true)
+	if err != nil {
+		return fmt.Errorf("authenticated API check failed: %w", err)
+	}
+	fmt.Fprintln(c.out, "Management API: OK")
+	return printJSON(c.out, data)
+}
+
+func (c *cli) requireToken() error {
+	if c.token == "" {
+		return errors.New("ATOMIK_TOKEN is unset; initialize local credentials and set the token in this shell")
+	}
+	u, err := url.Parse(c.endpoint)
+	if err := validateEndpoint(u, err); err != nil {
+		return err
+	}
+	return validateBearerTransport(u)
+}
+
+func (c *cli) request(ctx context.Context, method, path string, body []byte, authenticated bool) ([]byte, error) {
+	if authenticated {
+		if err := c.requireToken(); err != nil {
+			return nil, err
+		}
+	}
+	u, err := url.Parse(c.endpoint)
+	if err := validateEndpoint(u, err); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.endpoint, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create API request: %w", err)
+	}
+	if authenticated {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("connect to Atomik API at %s: %w", c.endpoint, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err != nil {
+		return nil, fmt.Errorf("read API response: %w", err)
+	}
+	if len(data) > 1<<20 {
+		return nil, errors.New("API response exceeded 1 MiB limit")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("API returned %s: %s", resp.Status, apiErrorMessage(data))
+	}
+	return data, nil
+}
+
+func validateEndpoint(u *url.URL, parseErr error) error {
+	if parseErr != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("ATOMIK_ENDPOINT must be an HTTP(S) URL without embedded credentials, query, or fragment")
+	}
+	return nil
+}
+
+func validateBearerTransport(u *url.URL) error {
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme != "http" {
+		return errors.New("management endpoints must use HTTPS unless they are loopback HTTP")
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return errors.New("refusing to send ATOMIK_TOKEN over remote HTTP; use HTTPS (plain HTTP is allowed only for a loopback IP such as 127.0.0.1 or ::1)")
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 API redirects")
+	}
+	if req.Header.Get("Authorization") != "" {
+		u := req.URL
+		if err := validateBearerTransport(u); err != nil {
+			return fmt.Errorf("refusing unsafe API redirect: %w", err)
+		}
+	}
+	return nil
+}
+
+func defaultDataDir() (string, error) { return paths.DefaultDataDir() }
+
+func apiErrorMessage(data []byte) string {
+	var value struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(data, &value) == nil {
+		if value.Message != "" {
+			return value.Message
+		}
+		if len(value.Error) > 0 {
+			var message string
+			if json.Unmarshal(value.Error, &message) == nil && message != "" {
+				return message
+			}
+			var detail struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			}
+			if json.Unmarshal(value.Error, &detail) == nil {
+				if detail.Message != "" {
+					return detail.Message
+				}
+				if detail.Code != "" {
+					return detail.Code
+				}
+			}
+		}
+	}
+	if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+		return trimmed
+	}
+	return "no error details returned"
+}
+
+type atomPage struct {
+	Items      []domain.Atom `json:"items"`
+	Count      int           `json:"count"`
+	Total      int64         `json:"total"`
+	Limit      int           `json:"limit"`
+	Offset     int           `json:"offset"`
+	NextOffset *int          `json:"next_offset"`
+}
+
+func (c *cli) fetchAtomPage(ctx context.Context, limit, offset int) (atomPage, error) {
+	query := url.Values{}
+	query.Set("limit", fmt.Sprint(limit))
+	query.Set("offset", fmt.Sprint(offset))
+	data, err := c.request(ctx, http.MethodGet, "/v1/atoms?"+query.Encode(), nil, true)
+	if err != nil {
+		return atomPage{}, err
+	}
+	var page atomPage
+	if err := json.Unmarshal(data, &page); err != nil {
+		return atomPage{}, fmt.Errorf("decode atom page: %w", err)
+	}
+	if page.Items == nil {
+		page.Items = []domain.Atom{}
+	}
+	if page.Count != len(page.Items) || page.Total < 0 || page.Limit != limit || page.Offset != offset {
+		return atomPage{}, errors.New("API returned inconsistent atom pagination metadata")
+	}
+	if page.NextOffset != nil {
+		wantNext := offset + len(page.Items)
+		if *page.NextOffset != wantNext || *page.NextOffset <= offset || int64(*page.NextOffset) >= page.Total {
+			return atomPage{}, errors.New("API returned an invalid next_offset for atom page")
+		}
+	}
+	return page, nil
+}
+
+func (c *cli) findAtomByName(ctx context.Context, name string) (*domain.Atom, error) {
+	offset := 0
+	for {
+		page, err := c.fetchAtomPage(ctx, defaultAtomPageLimit, offset)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if name == page.Items[i].Metadata.Namespace+"/"+page.Items[i].Metadata.Name {
+				return &page.Items[i], nil
+			}
+		}
+		if page.NextOffset == nil {
+			return nil, nil
+		}
+		offset = *page.NextOffset
+	}
+}
+
+func (c *cli) listAllAtoms(ctx context.Context) ([]domain.Atom, int64, error) {
+	var atoms []domain.Atom
+	offset := 0
+	var total int64
+	first := true
+	for {
+		page, err := c.fetchAtomPage(ctx, defaultAtomPageLimit, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+		if first {
+			total = page.Total
+			first = false
+		} else if page.Total != total {
+			return nil, 0, errors.New("atom collection changed while pages were being read; retry status")
+		}
+		atoms = append(atoms, page.Items...)
+		if page.NextOffset == nil {
+			if int64(len(atoms)) < total {
+				return nil, 0, errors.New("API ended atom pagination before the reported total; retry status")
+			}
+			return atoms, total, nil
+		}
+		offset = *page.NextOffset
+	}
+}
+
+func printJSON(w io.Writer, data []byte) error {
+	var value any
+	if err := json.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("decode API response: %w", err)
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(value)
+}
