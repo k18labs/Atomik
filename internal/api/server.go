@@ -25,6 +25,7 @@ const DefaultPageSize = 100
 const MaxPageSize = state.MaxPageLimit
 
 type Store interface {
+	Ping(context.Context) error
 	CreateAtomAudited(context.Context, string, domain.Atom) (domain.Atom, error)
 	GetAtom(context.Context, string) (domain.Atom, error)
 	GetAtomByName(context.Context, string, string) (domain.Atom, error)
@@ -190,6 +191,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
+	if r.URL.Path == "/readyz" {
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		if s.store == nil || s.credentials == nil || len(s.credentials.List()) == 0 || s.store.Ping(r.Context()) != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+		return
+	}
 	if r.URL.Path == "/metrics" {
 		if s.credentials == nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token required")
@@ -266,7 +278,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"features": map[string]bool{
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
-				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
+				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true, "readiness": true,
 			},
 		})
 	case path == "/v1/audit":

@@ -22,6 +22,22 @@ func openTestStore(t *testing.T) (*Store, string) {
 	return s, path
 }
 
+func TestPingChecksStateStoreAvailability(t *testing.T) {
+	s, err := Open(t.TempDir() + "/atomik.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping() on open store: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ping(context.Background()); err == nil {
+		t.Fatal("Ping() succeeded after store close")
+	}
+}
+
 func testAtom(name string) domain.Atom {
 	return domain.Atom{Spec: domain.AtomSpec{
 		SchemaVersion: domain.CurrentSchemaVersion,

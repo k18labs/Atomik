@@ -208,6 +208,15 @@ func (s *Store) migrate(ctx context.Context) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Ping verifies that the durable state connection is available for readiness
+// checks without exposing database errors through the health response.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("state store is unavailable")
+	}
+	return s.db.PingContext(ctx)
+}
+
 func (s *Store) CreateAtom(ctx context.Context, atom domain.Atom) (domain.Atom, error) {
 	return s.createAtom(ctx, "", atom)
 }

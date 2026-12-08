@@ -30,6 +30,8 @@ If the administrator token is lost, stop the daemon and run `atomik auth rotate-
 
 Authenticated `GET /metrics` exposes Prometheus request counts and latency histograms with bounded route, method, and status labels. Authenticated administrators can review the append-only management log with `GET /v1/audit`; it records deploy, stop, scale, and rollback actor IDs, resulting versions, and revision numbers without storing request bodies or workload environment values.
 
+`GET /livez` reports process liveness. `GET /readyz` reports readiness only when the state store responds and at least one active management credential is configured; both endpoints return generic health status without exposing internal errors.
+
 Create a validated SQLite and credential backup with `atomik backup create --output <file> --data-dir <path>` while the daemon is stopped. Restore it with `atomik backup restore --input <file> --data-dir <new-path>`; restore only publishes to a new data directory and never overwrites an existing one. Restore publication is supported on Linux and Windows. Backups do not contain workload processes or logs. Stop workloads on the source host before bringing restored desired state online elsewhere, or both hosts could run the same workloads.
 
 Hard native limits require an operator-provisioned, writable cgroup v2 subtree with `cpu`, `memory`, and `pids` delegated and enabled. Set `ATOMIK_CGROUP_ROOT` to that subtree in both shells before starting the daemon or validating manifests. Atomik checks `clone3(CLONE_INTO_CGROUP)` support and rejects limits if the probe fails; it never starts a workload without the requested limits as a fallback. It does not enable controllers in a parent cgroup.

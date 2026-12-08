@@ -24,11 +24,14 @@ type fakeStore struct {
 	revisions map[string][]domain.Revision
 	audit     []state.AuditEvent
 	nextID    int
+	pingErr   error
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{atoms: map[string]domain.Atom{}, revisions: map[string][]domain.Revision{}}
 }
+
+func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
 
 func (f *fakeStore) CreateAtom(_ context.Context, atom domain.Atom) (domain.Atom, error) {
 	for _, existing := range f.atoms {
@@ -678,6 +681,34 @@ func TestAuthenticationRequiredForV1AndLivezRemainsAvailable(t *testing.T) {
 	}
 }
 
+func TestReadinessEndpointChecksStoreAndCredentialConfiguration(t *testing.T) {
+	server, _, _ := newTestServer(t, auth.RoleAdmin, "")
+	ready := request(server, http.MethodGet, "/readyz", "", "")
+	if ready.Code != http.StatusOK || !strings.Contains(ready.Body.String(), `"status":"ready"`) {
+		t.Fatalf("ready response status=%d body=%q", ready.Code, ready.Body.String())
+	}
+	if wrongMethod := request(server, http.MethodPost, "/readyz", "", ""); wrongMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("ready wrong-method status=%d, want %d", wrongMethod.Code, http.StatusMethodNotAllowed)
+	}
+	unreadyStore := newFakeStore()
+	unreadyStore.pingErr = fmt.Errorf("private database path")
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.Create("operator", auth.RoleAdmin, "*"); err != nil {
+		t.Fatal(err)
+	}
+	unready := request(New(unreadyStore, manager), http.MethodGet, "/readyz", "", "")
+	if unready.Code != http.StatusServiceUnavailable || strings.Contains(unready.Body.String(), "private database path") {
+		t.Fatalf("unready response leaked details: status=%d body=%q", unready.Code, unready.Body.String())
+	}
+	missing := request(New(nil, nil), http.MethodGet, "/readyz", "", "")
+	if missing.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing dependencies readiness status=%d, want %d", missing.Code, http.StatusServiceUnavailable)
+	}
+}
+
 func TestNamespaceScopedIdentityCannotReadOrWriteOtherNamespace(t *testing.T) {
 	s, token, store := newTestServer(t, auth.RoleViewer, "apps")
 	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "secrets", Name: "vault"}, Spec: domain.AtomSpec{Name: "vault", Namespace: "secrets"}})
@@ -885,7 +916,7 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	if !result.Features["health_checks"] {
 		t.Fatalf("health_checks must be advertised when native checks are enforced: %s", w.Body.String())
 	}
-	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] {
+	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] || !result.Features["readiness"] {
 		t.Fatalf("implemented observability features are missing from capabilities: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {

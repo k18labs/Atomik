@@ -134,7 +134,7 @@ func escapeLabel(value string) string {
 func NormalizeRoute(path string) string {
 	path = strings.TrimSuffix(path, "/")
 	switch path {
-	case "/livez", "/metrics", "/v1/capabilities", "/v1/nodes", "/v1/atoms", "/v1/deployments", "/v1/audit":
+	case "/livez", "/readyz", "/metrics", "/v1/capabilities", "/v1/nodes", "/v1/atoms", "/v1/deployments", "/v1/audit":
 		return path
 	}
 	parts := strings.Split(path, "/")
