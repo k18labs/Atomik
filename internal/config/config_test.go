@@ -141,10 +141,14 @@ func TestParseRejectsUnsupportedArchitectureAndInvalidNodeSelector(t *testing.T)
 	}
 }
 
-func TestParseRejectsUnsupportedNativeHealthChecks(t *testing.T) {
+func TestParseAcceptsSupportedNativeHealthChecks(t *testing.T) {
 	manifest := validManifest + "\n[health]\nkind = \"process\"\ninterval = \"10s\"\ntimeout = \"2s\"\n"
-	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cannot enforce") {
-		t.Fatalf("expected native health check refusal, got %v", err)
+	result, err := Parse(strings.NewReader(manifest))
+	if err != nil {
+		t.Fatalf("supported process health check rejected: %v", err)
+	}
+	if result.Spec.Health.FailureThreshold != 3 {
+		t.Fatalf("default health failure threshold = %d, want 3", result.Spec.Health.FailureThreshold)
 	}
 }
 
@@ -164,7 +168,7 @@ timeout = "2s"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Spec.Health.Kind != "http" || result.Spec.Health.Target != "http://127.0.0.1:8080/ready" || result.Spec.Health.Interval != 10*time.Second || result.Spec.Health.Timeout != 2*time.Second {
+	if result.Spec.Health.Kind != "http" || result.Spec.Health.Target != "http://127.0.0.1:8080/ready" || result.Spec.Health.Interval != 10*time.Second || result.Spec.Health.Timeout != 2*time.Second || result.Spec.Health.FailureThreshold != 3 {
 		t.Fatalf("health config was not preserved: %#v", result.Spec.Health)
 	}
 }

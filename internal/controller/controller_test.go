@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -390,20 +393,121 @@ func TestExitedProcessUsesBoundedRestartPolicy(t *testing.T) {
 	}
 }
 
-func TestConfiguredHealthProbeBlocksReadinessAndExecution(t *testing.T) {
+func TestHealthProbeControlsReadinessAndRestartsUnhealthyReplica(t *testing.T) {
+	var response atomic.Int64
+	response.Store(http.StatusNoContent)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(int(response.Load())) }))
+	defer server.Close()
 	atom := testAtom()
-	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: "http://127.0.0.1/health", Interval: time.Second, Timeout: time.Second}
+	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: server.URL, Interval: 100 * time.Millisecond, Timeout: 100 * time.Millisecond, FailureThreshold: 1}
+	atom.Spec.Restart.BackoffMillis = 10000
 	store, runtime := newMemoryStore(atom), newFakeRuntime()
 	c := newTestController(store, runtime)
 	if err := c.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := store.atom().Status; got.Phase != domain.PhaseFailed || got.Reason != "UnsupportedHealthCheck" {
-		t.Fatalf("status = %#v", got)
+	if got := store.atom().Status; got.Phase != domain.PhaseRunning || got.ReadyReplicas != 0 {
+		t.Fatalf("fresh process must wait for its first probe: %#v", got)
 	}
-	starts, _, _ := runtime.counts()
-	if starts != 0 {
-		t.Fatalf("started %d processes despite unsupported health probe", starts)
+	time.Sleep(2 * time.Millisecond)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhaseReady || got.ReadyReplicas != 1 {
+		t.Fatalf("healthy replica did not become ready: %#v", got)
+	}
+	healthCondition := false
+	for _, condition := range store.atom().Status.Conditions {
+		if condition.Type == "HealthCheckReady" && condition.Status == "True" && condition.Reason == "HealthChecksPassed" {
+			healthCondition = true
+		}
+	}
+	if !healthCondition {
+		t.Fatal("Ready status omitted successful HealthCheckReady condition")
+	}
+	response.Store(http.StatusServiceUnavailable)
+	time.Sleep(110 * time.Millisecond)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.ReadyReplicas != 0 || got.Reason != "HealthCheckFailed" {
+		t.Fatalf("unhealthy replica was still reported ready: %#v", got)
+	}
+	starts, stops, cleanups := runtime.counts()
+	if starts != 1 || stops != 1 || cleanups != 1 {
+		t.Fatalf("health failure lifecycle starts=%d stops=%d cleanups=%d", starts, stops, cleanups)
+	}
+	if len(c.workloads[atom.Metadata.ID].instances) != 0 || c.workloads[atom.Metadata.ID].nextAttempt[0].IsZero() {
+		t.Fatal("unhealthy process was not removed and placed in restart backoff")
+	}
+	response.Store(http.StatusNoContent)
+	c.workloads[atom.Metadata.ID].nextAttempt[0] = time.Time{}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status; got.Phase != domain.PhaseReady || got.ReadyReplicas != 1 {
+		t.Fatalf("recovered healthy replica did not become ready: %#v", got)
+	}
+}
+
+func TestHealthProbeTimeoutRestartsAndCancellationStopsPromptly(t *testing.T) {
+	started := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	atom := testAtom()
+	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: server.URL, Interval: 50 * time.Millisecond, Timeout: 50 * time.Millisecond, FailureThreshold: 1}
+	atom.Spec.Restart.BackoffMillis = 10000
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	start := time.Now()
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bounded health timeout took too long: %s", elapsed)
+	}
+	if got := store.atom().Status; got.ReadyReplicas != 0 || got.Reason != "HealthCheckFailed" {
+		t.Fatalf("timed-out probe status = %#v", got)
+	}
+	<-started
+
+	// Remove the backoff to start a fresh process, then prove daemon cancellation
+	// interrupts an in-flight HTTP probe rather than waiting for its full limit.
+	c.workloads[atom.Metadata.ID].nextAttempt[0] = time.Time{}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.ReconcileOnce(cancelCtx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("health request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled reconcile error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("controller did not cancel in-flight health probe promptly")
 	}
 }
 

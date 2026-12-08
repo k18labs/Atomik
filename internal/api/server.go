@@ -188,6 +188,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"runtimes": map[string]any{
 				"native": map[string]any{
 					"available": true, "isolation": "trusted-host-process", "sandbox": false,
+					"health_checks":       nativeCaps.HealthChecks,
 					"enforces_cpu_limits": nativeCaps.EnforcesCPU, "enforces_memory_limits": nativeCaps.EnforcesMemory,
 					"enforces_pid_limits": nativeCaps.EnforcesPIDs,
 				},
@@ -198,6 +199,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"features": map[string]bool{
 				"standalone": true, "distributed_agents": false, "network_policy": false,
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
+				"health_checks": len(nativeCaps.HealthChecks) > 0,
 			},
 		})
 	case path == "/v1/nodes":

@@ -95,10 +95,11 @@ type bondManifest struct {
 }
 
 type healthManifest struct {
-	Kind     string `toml:"kind"`
-	Target   string `toml:"target"`
-	Interval string `toml:"interval"`
-	Timeout  string `toml:"timeout"`
+	Kind             string `toml:"kind"`
+	Target           string `toml:"target"`
+	Interval         string `toml:"interval"`
+	Timeout          string `toml:"timeout"`
+	FailureThreshold int    `toml:"failure_threshold"`
 }
 
 type restartManifest struct {
@@ -221,7 +222,7 @@ func validate(m manifest, capabilities admission.Capabilities) (Result, error) {
 		if err != nil {
 			return Result{}, fmt.Errorf("health.timeout: %w", err)
 		}
-		spec.Health = domain.HealthCheck{Kind: kind, Target: m.Health.Target, Interval: interval, Timeout: timeout}
+		spec.Health = domain.HealthCheck{Kind: kind, Target: m.Health.Target, Interval: interval, Timeout: timeout, FailureThreshold: m.Health.FailureThreshold}
 	}
 	if m.Restart != nil {
 		spec.Restart = domain.RestartPolicy{

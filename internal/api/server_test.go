@@ -640,6 +640,12 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	if result.Features["hard_resource_limits"] {
 		t.Fatalf("hard_resource_limits must be false without delegated cgroup v2: %s", w.Body.String())
 	}
+	if !result.Features["health_checks"] {
+		t.Fatalf("health_checks must be advertised when native checks are enforced: %s", w.Body.String())
+	}
+	if _, ok := nativeCaps["health_checks"]; !ok {
+		t.Fatalf("native health check kinds are missing from capabilities: %s", w.Body.String())
+	}
 }
 
 func TestAtomPaginationMetadataAndBounds(t *testing.T) {

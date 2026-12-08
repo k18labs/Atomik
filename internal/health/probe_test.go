@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +65,42 @@ func TestCheckExecUsesExplicitEnvironmentAndEnforcesTimeout(t *testing.T) {
 	err := Check(context.Background(), check, true, nil, runner)
 	if !called || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("exec probe result called=%v err=%v", called, err)
+	}
+}
+
+func TestLinuxExecProbeRunsWithoutShellArgumentsAndStopsProcessGroupOnTimeout(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux process-group execution is required")
+	}
+	dir := t.TempDir()
+	okPath := filepath.Join(dir, "ok")
+	if err := os.WriteFile(okPath, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(okPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := domain.HealthCheck{Kind: "exec", Target: okPath, Interval: time.Second, Timeout: time.Second}
+	if err := Check(context.Background(), check, true, nil, nil); err != nil {
+		t.Fatalf("successful exec probe failed: %v", err)
+	}
+
+	slowPath := filepath.Join(dir, "slow")
+	if err := os.WriteFile(slowPath, []byte("#!/bin/sh\nsleep 5 &\nwait\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(slowPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check.Target = slowPath
+	check.Timeout = 50 * time.Millisecond
+	start := time.Now()
+	err := Check(context.Background(), check, true, nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed exec probe error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("exec process group did not stop promptly: %s", elapsed)
 	}
 }
 

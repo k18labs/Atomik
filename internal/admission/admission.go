@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -104,6 +105,10 @@ var (
 // when the configured delegated cgroup v2 root passes its launch probe.
 func NativeCapabilities() Capabilities {
 	resourceLimits := native.CgroupResourceLimitsAvailable(os.Getenv("ATOMIK_CGROUP_ROOT"))
+	healthChecks := map[string]bool{"process": true, "http": true}
+	if runtime.GOOS == "linux" {
+		healthChecks["exec"] = true
+	}
 	return Capabilities{
 		Runtimes: map[domain.RuntimeKind]RuntimeCapabilities{
 			domain.RuntimeNative: {
@@ -114,7 +119,7 @@ func NativeCapabilities() Capabilities {
 				EnforcesCPU:      resourceLimits,
 				EnforcesMemory:   resourceLimits,
 				EnforcesPIDs:     resourceLimits,
-				HealthChecks:     map[string]bool{},
+				HealthChecks:     healthChecks,
 			},
 		},
 		ArtifactSignatureVerifier: false,
@@ -309,8 +314,14 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 		if spec.Health.Kind == "exec" && (!path.IsAbs(spec.Health.Target) || path.Clean(spec.Health.Target) != spec.Health.Target) {
 			return Result{}, invalid("health.target", "must be a clean absolute executable path")
 		}
-		if spec.Health.Interval > 24*time.Hour || spec.Health.Timeout > 5*time.Minute {
-			return Result{}, invalid("health", "interval cannot exceed 24h and timeout cannot exceed 5m")
+		if spec.Health.Interval > 24*time.Hour || spec.Health.Timeout > 2*time.Second {
+			return Result{}, invalid("health", "interval cannot exceed 24h and timeout cannot exceed 2s")
+		}
+		if spec.Health.FailureThreshold < 0 || spec.Health.FailureThreshold > 100 {
+			return Result{}, invalid("health.failure_threshold", "must be omitted or between 1 and 100")
+		}
+		if spec.Health.FailureThreshold == 0 {
+			spec.Health.FailureThreshold = 3
 		}
 		if !runtimeCaps.HealthChecks[spec.Health.Kind] {
 			return Result{}, unsupported("health.kind", "runtime %q cannot enforce %q health checks", spec.Runtime, spec.Health.Kind)

@@ -107,10 +107,11 @@ type SecurityContract struct {
 }
 
 type HealthCheck struct {
-	Kind     string        `json:"kind,omitempty"` // "process", "http", or "exec"
-	Target   string        `json:"target,omitempty"`
-	Interval time.Duration `json:"interval,omitempty"`
-	Timeout  time.Duration `json:"timeout,omitempty"`
+	Kind             string        `json:"kind,omitempty"` // "process", "http", or "exec"
+	Target           string        `json:"target,omitempty"`
+	Interval         time.Duration `json:"interval,omitempty"`
+	Timeout          time.Duration `json:"timeout,omitempty"`
+	FailureThreshold int           `json:"failure_threshold,omitempty"`
 }
 
 type RestartPolicy struct {

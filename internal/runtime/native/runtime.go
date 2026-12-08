@@ -223,7 +223,7 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 		EnforcesMemory:       r.cgroupAvailable,
 		EnforcesPIDs:         r.cgroupAvailable,
 		EnforcesNetworkBonds: false,
-		SupportsHealth:       false,
+		SupportsHealth:       true,
 		SupportsLogCapture:   true,
 		LogLimitBytes:        r.logLimit,
 	}, nil

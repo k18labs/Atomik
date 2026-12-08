@@ -17,18 +17,20 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/health"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
 )
 
 const (
-	DefaultPollInterval = time.Second
-	DefaultStopGrace    = 2 * time.Second
-	DefaultMaxReplicas  = 128
-	DefaultMaxProcesses = 512
-	DefaultLogTailBytes = 16 * 1024
-	MaxLogTailBytes     = 64 * 1024
+	DefaultPollInterval       = time.Second
+	DefaultStopGrace          = 2 * time.Second
+	DefaultMaxReplicas        = 128
+	DefaultMaxProcesses       = 512
+	DefaultLogTailBytes       = 16 * 1024
+	MaxLogTailBytes           = 64 * 1024
+	maxConcurrentHealthProbes = 64
 )
 
 var ErrReplicaNotFound = errors.New("replica process not found")
@@ -120,8 +122,11 @@ type workload struct {
 }
 
 type instance struct {
-	handle    native.Handle
-	startedAt time.Time
+	handle         native.Handle
+	startedAt      time.Time
+	lastHealthRun  time.Time
+	healthFailures int
+	healthy        bool
 }
 
 // ProcessSnapshot is a redacted operational view suitable for later logs and
@@ -395,14 +400,16 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	if atom.Spec.Replicas < 1 || atom.Spec.Replicas > c.maxReplicas {
 		return c.failAtom(ctx, atom, w, "ReplicaLimitExceeded", fmt.Sprintf("replicas must be between 1 and %d", c.maxReplicas))
 	}
-	if atom.Spec.Health.Kind != "" {
-		return c.failAtom(ctx, atom, w, "UnsupportedHealthCheck", fmt.Sprintf("health check kind %q is configured but the native runtime does not enforce health probes; refusing to report Ready", atom.Spec.Health.Kind))
-	}
 	if atom.Spec.Restart.Mode == "" {
 		atom.Spec.Restart = domain.RestartPolicy{Mode: "on-failure", MaxRetries: 3, BackoffMillis: 1000}
 	}
 	if err := c.inspectInstances(ctx, atom, w); err != nil {
 		return err
+	}
+	if atom.Spec.Health.Kind != "" {
+		if err := c.probeInstances(ctx, atom, w); err != nil {
+			return err
+		}
 	}
 	return c.startMissing(ctx, atom, w, planned, pending)
 }
@@ -446,7 +453,7 @@ func (c *Controller) inspectInstances(ctx context.Context, atom *domain.Atom, w 
 			if len(w.instances) > 0 {
 				phase = domain.PhaseRunning
 			}
-			if err := c.updateStatus(ctx, atom, phase, "RestartBackoff", message, len(w.instances), atom.Metadata.Generation); err != nil {
+			if err := c.updateStatus(ctx, atom, phase, "RestartBackoff", message, readyReplicas(atom, w), atom.Metadata.Generation); err != nil {
 				return err
 			}
 			continue
@@ -461,12 +468,173 @@ func (c *Controller) inspectInstances(ctx context.Context, atom *domain.Atom, w 
 		}
 		w.failureReason = reason
 		w.lastError = message
-		ready := len(w.instances)
+		ready := readyReplicas(atom, w)
 		if err := c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, ready, atom.Metadata.Generation); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *Controller) probeInstances(ctx context.Context, atom *domain.Atom, w *workload) error {
+	indices := make([]int, 0, len(w.instances))
+	for index := range w.instances {
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	type probeJob struct {
+		index        int
+		current      instance
+		processAlive bool
+		startedAt    time.Time
+	}
+	type probeResult struct {
+		index   int
+		err     error
+		checked time.Time
+	}
+	jobs := make([]probeJob, 0, len(indices))
+	for _, index := range indices {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current := w.instances[index]
+		now := time.Now()
+		if !current.lastHealthRun.IsZero() && now.Sub(current.lastHealthRun) < atom.Spec.Health.Interval {
+			continue
+		}
+		status, err := c.runtime.Inspect(ctx, current.handle)
+		if err != nil {
+			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "cannot inspect process before health check: "+err.Error())
+		}
+		jobs = append(jobs, probeJob{index: index, current: current, processAlive: status.State == native.ProcessRunning, startedAt: now})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	results := make(chan probeResult, len(jobs))
+	semaphore := make(chan struct{}, maxConcurrentHealthProbes)
+	var wg sync.WaitGroup
+	environment := workloadEnvironment(atom.Spec.Environment)
+	for _, job := range jobs {
+		job := job
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				results <- probeResult{index: job.index, err: ctx.Err(), checked: job.startedAt}
+				return
+			}
+			err := health.Check(ctx, atom.Spec.Health, job.processAlive, environment, nil)
+			results <- probeResult{index: job.index, err: err, checked: job.startedAt}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	outcomes := make(map[int]probeResult, len(jobs))
+	for result := range results {
+		outcomes[result.index] = result
+	}
+	for _, job := range jobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current := job.current
+		result := outcomes[job.index]
+		current.lastHealthRun = result.checked
+		if result.err == nil {
+			current.healthFailures = 0
+			current.healthy = true
+			w.instances[job.index] = current
+			continue
+		}
+		current.healthy = false
+		current.healthFailures++
+		w.instances[job.index] = current
+		w.lastError = result.err.Error()
+		threshold := atom.Spec.Health.FailureThreshold
+		if threshold < 1 {
+			threshold = 3
+		}
+		if current.healthFailures < threshold {
+			continue
+		}
+		if err := c.restartUnhealthy(ctx, atom, w, job.index, result.err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) restartUnhealthy(ctx context.Context, atom *domain.Atom, w *workload, index int, probeErr error) error {
+	current, exists := w.instances[index]
+	if !exists {
+		return nil
+	}
+	if err := c.runtime.Stop(ctx, current.handle, c.stopGrace); err != nil {
+		return c.failAtom(ctx, atom, w, "HealthCheckStopFailed", fmt.Sprintf("replica %d failed health checks and could not be stopped: %v", index, err))
+	}
+	status, err := c.runtime.Inspect(ctx, current.handle)
+	if err != nil || status.State != native.ProcessExited {
+		if err == nil {
+			err = errors.New("runtime did not confirm process exit")
+		}
+		return c.failAtom(ctx, atom, w, "HealthCheckStopUnconfirmed", fmt.Sprintf("replica %d failed health checks but its exit is unconfirmed: %v", index, err))
+	}
+	if err := c.runtime.Cleanup(ctx, current.handle); err != nil {
+		return c.failAtom(ctx, atom, w, "HealthCheckCleanupFailed", fmt.Sprintf("replica %d exited after health failure but cleanup failed: %v", index, err))
+	}
+	delete(w.instances, index)
+	message := fmt.Sprintf("replica %d failed %d consecutive health checks: %v", index, current.healthFailures, probeErr)
+	shouldRetry := atom.Spec.Restart.Mode == "always" || atom.Spec.Restart.Mode == "on-failure"
+	if shouldRetry && c.allowRetry(atom, w, index) {
+		w.retries[index]++
+		if err := c.persistRetryState(ctx, atom, index, w.retries[index], false); err != nil {
+			return err
+		}
+		w.nextAttempt[index] = time.Now().Add(retryDelay(atom.Spec.Restart, w.retries[index]))
+		w.lastError = message
+		return c.updateStatus(ctx, atom, domain.PhaseRunning, "HealthCheckFailed", message, readyReplicas(atom, w), atom.Metadata.Generation)
+	}
+	w.exhausted[index] = true
+	if err := c.persistRetryState(ctx, atom, index, w.retries[index], true); err != nil {
+		return err
+	}
+	w.failureReason = "HealthCheckFailed"
+	w.lastError = message
+	return c.updateStatus(ctx, atom, domain.PhaseFailed, "HealthCheckFailed", message, readyReplicas(atom, w), atom.Metadata.Generation)
+}
+
+func readyReplicas(atom *domain.Atom, w *workload) int {
+	if atom.Spec.Health.Kind == "" {
+		return len(w.instances)
+	}
+	ready := 0
+	for _, current := range w.instances {
+		if current.healthy {
+			ready++
+		}
+	}
+	return ready
+}
+
+func workloadEnvironment(values map[string]string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	environment := make([]string, 0, len(keys))
+	for _, key := range keys {
+		environment = append(environment, key+"="+values[key])
+	}
+	return environment
 }
 
 func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *workload, planned map[int]bool, pending map[int]string) error {
@@ -486,7 +654,7 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 		if c.totalInstances() >= c.maxProcesses {
 			return c.failAtom(ctx, atom, w, "ProcessLimitExceeded", fmt.Sprintf("controller process limit %d is reached", c.maxProcesses))
 		}
-		if err := c.updateStatus(ctx, atom, domain.PhasePreparing, "", "preparing trusted native workload", len(w.instances), 0); err != nil {
+		if err := c.updateStatus(ctx, atom, domain.PhasePreparing, "", "preparing trusted native workload", readyReplicas(atom, w), 0); err != nil {
 			return err
 		}
 		prepared, err := c.runtime.Prepare(ctx, atom.Spec)
@@ -514,26 +682,40 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 		}
 		w.instances[index] = instance{handle: handle, startedAt: status.StartedAt}
 		delete(w.nextAttempt, index)
-		if err := c.updateStatus(ctx, atom, domain.PhaseRunning, "", "native process is running", len(w.instances), atom.Metadata.Generation); err != nil {
+		if err := c.updateStatus(ctx, atom, domain.PhaseRunning, "", "native process is running", readyReplicas(atom, w), atom.Metadata.Generation); err != nil {
 			_ = c.runtime.Stop(context.Background(), handle, c.stopGrace)
 			_ = c.runtime.Cleanup(context.Background(), handle)
 			delete(w.instances, index)
 			return err
 		}
 	}
-	if len(w.instances) == atom.Spec.Replicas {
-		return c.updateStatus(ctx, atom, domain.PhaseReady, "", "all requested native processes are running; no health probe is configured", len(w.instances), atom.Metadata.Generation)
+	ready := readyReplicas(atom, w)
+	if len(w.instances) == atom.Spec.Replicas && ready == atom.Spec.Replicas {
+		message := "all requested native processes are running; no health probe is configured"
+		if atom.Spec.Health.Kind != "" {
+			message = "all requested native processes passed their health checks"
+			w.lastError = ""
+			w.failureReason = ""
+		}
+		return c.updateStatus(ctx, atom, domain.PhaseReady, "", message, ready, atom.Metadata.Generation)
+	}
+	if atom.Spec.Health.Kind != "" && len(w.instances) == atom.Spec.Replicas {
+		reason, message := "HealthCheckPending", "waiting for all replicas to pass their health checks"
+		if w.lastError != "" {
+			reason, message = "HealthCheckFailed", w.lastError
+		}
+		return c.updateStatus(ctx, atom, domain.PhaseRunning, reason, message, ready, atom.Metadata.Generation)
 	}
 	if w.failureReason != "" {
-		return c.updateStatus(ctx, atom, domain.PhaseFailed, w.failureReason, w.lastError, len(w.instances), atom.Metadata.Generation)
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, w.failureReason, w.lastError, ready, atom.Metadata.Generation)
 	}
 	if len(w.instances) > 0 {
 		for index := 0; index < atom.Spec.Replicas; index++ {
 			if _, running := w.instances[index]; !running && pending[index] != "" {
-				return c.updateStatus(ctx, atom, domain.PhaseRunning, "SchedulingPending", pending[index], len(w.instances), 0)
+				return c.updateStatus(ctx, atom, domain.PhaseRunning, "SchedulingPending", pending[index], ready, 0)
 			}
 		}
-		return c.updateStatus(ctx, atom, domain.PhaseRunning, "RestartBackoff", w.lastError, len(w.instances), atom.Metadata.Generation)
+		return c.updateStatus(ctx, atom, domain.PhaseRunning, "RestartBackoff", w.lastError, ready, atom.Metadata.Generation)
 	}
 	for index := 0; index < atom.Spec.Replicas; index++ {
 		if pending[index] != "" {
@@ -555,7 +737,7 @@ func (c *Controller) recordStartFailure(ctx context.Context, atom *domain.Atom, 
 		}
 		w.nextAttempt[index] = time.Now().Add(retryDelay(atom.Spec.Restart, w.retries[index]))
 		w.lastError = startErr.Error()
-		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RestartBackoff", startErr.Error(), len(w.instances), atom.Metadata.Generation)
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RestartBackoff", startErr.Error(), readyReplicas(atom, w), atom.Metadata.Generation)
 	}
 	w.exhausted[index] = true
 	if err := c.persistRetryState(ctx, atom, index, w.retries[index], true); err != nil {
@@ -600,7 +782,7 @@ func (c *Controller) failAtom(ctx context.Context, atom *domain.Atom, w *workloa
 			return nil
 		}
 	}
-	return c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, len(w.instances), 0)
+	return c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, readyReplicas(atom, w), 0)
 }
 
 func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase domain.Phase, reason, message string, ready int, observed int64) error {
@@ -611,10 +793,27 @@ func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase 
 	readyStatus, readyReason := "False", reason
 	if phase == domain.PhaseReady {
 		readyStatus, readyReason = "True", "ProcessesRunning"
+		if atom.Spec.Health.Kind != "" {
+			readyReason = "HealthChecksPassed"
+		}
 	}
+	healthConditionMatches := atom.Spec.Health.Kind == ""
 	for _, condition := range status.Conditions {
 		if condition.Type == "Ready" && status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
-			return nil
+			if atom.Spec.Health.Kind == "" {
+				return nil
+			}
+		}
+		if condition.Type == "HealthCheckReady" {
+			conditionStatus, conditionReason := healthConditionFor(atom, phase, reason)
+			healthConditionMatches = condition.Status == conditionStatus && condition.Reason == conditionReason && condition.Message == healthConditionMessage(atom, phase, reason, message)
+		}
+	}
+	if status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && healthConditionMatches {
+		for _, condition := range status.Conditions {
+			if condition.Type == "Ready" && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
+				return nil
+			}
 		}
 	}
 	if status.Phase != phase {
@@ -626,7 +825,7 @@ func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase 
 	status.Reason = reason
 	conditions := make([]domain.Condition, 0, len(status.Conditions)+1)
 	for _, condition := range status.Conditions {
-		if condition.Type != "Ready" && condition.Type != "ResourceLimitsEnforced" {
+		if condition.Type != "Ready" && condition.Type != "ResourceLimitsEnforced" && condition.Type != "HealthCheckReady" {
 			conditions = append(conditions, condition)
 		}
 	}
@@ -644,12 +843,16 @@ func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase 
 		}
 	}
 	conditions = append(conditions, resourceLimits)
+	if atom.Spec.Health.Kind != "" {
+		healthStatus, healthReason := healthConditionFor(atom, phase, reason)
+		conditions = append(conditions, domain.Condition{Type: "HealthCheckReady", Status: healthStatus, Reason: healthReason, Message: healthConditionMessage(atom, phase, reason, message), LastTransitionTime: time.Now().UTC()})
+	}
 	conditions = append(conditions, domain.Condition{Type: "Ready", Status: "False", Reason: reason, Message: message, LastTransitionTime: time.Now().UTC()})
 	status.Conditions = conditions
 	if phase == domain.PhaseReady {
 		readyCondition := &status.Conditions[len(status.Conditions)-1]
 		readyCondition.Status = "True"
-		readyCondition.Reason = "ProcessesRunning"
+		readyCondition.Reason = readyReason
 	}
 	updated, err := c.store.UpdateStatus(ctx, atom.Metadata.ID, atom.Metadata.ResourceVersion, status)
 	if errors.Is(err, state.ErrConflict) {
@@ -662,6 +865,32 @@ func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase 
 	return nil
 }
 
+func healthConditionFor(atom *domain.Atom, phase domain.Phase, reason string) (string, string) {
+	if atom.Spec.Health.Kind == "" {
+		return "False", "NotConfigured"
+	}
+	if phase == domain.PhaseReady {
+		return "True", "HealthChecksPassed"
+	}
+	if strings.HasPrefix(reason, "HealthCheck") {
+		return "False", reason
+	}
+	return "False", "ProbePending"
+}
+
+func healthConditionMessage(atom *domain.Atom, phase domain.Phase, reason, message string) string {
+	if atom.Spec.Health.Kind == "" {
+		return "no health check is configured"
+	}
+	if phase == domain.PhaseReady {
+		return "all desired replicas passed their configured health checks"
+	}
+	if strings.HasPrefix(reason, "HealthCheck") && message != "" {
+		return message
+	}
+	return "waiting for all desired replicas to pass their configured health checks"
+}
+
 func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *workload, message string, finalPhase domain.Phase) error {
 	if len(w.instances) == 0 {
 		if finalPhase == domain.PhasePending {
@@ -672,7 +901,7 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 		}
 		return nil
 	}
-	if err := c.updateStatus(ctx, atom, domain.PhaseDraining, "Stopping", message, len(w.instances), 0); err != nil {
+	if err := c.updateStatus(ctx, atom, domain.PhaseDraining, "Stopping", message, readyReplicas(atom, w), 0); err != nil {
 		return err
 	}
 	indices := make([]int, 0, len(w.instances))
@@ -702,7 +931,7 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 		delete(w.instances, index)
 	}
 	if err := errors.Join(failures...); err != nil {
-		return c.updateStatus(ctx, atom, domain.PhaseFailed, "StopUnconfirmed", err.Error(), len(w.instances), 0)
+		return c.updateStatus(ctx, atom, domain.PhaseFailed, "StopUnconfirmed", err.Error(), readyReplicas(atom, w), 0)
 	}
 	observed := int64(0)
 	if finalPhase == domain.PhaseStopped {

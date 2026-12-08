@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
@@ -21,7 +20,7 @@ type ExecRunner func(context.Context, string, []string) error
 
 const (
 	maxProbeInterval = 24 * time.Hour
-	maxProbeTimeout  = 5 * time.Minute
+	maxProbeTimeout  = 2 * time.Second
 )
 
 // Check evaluates one health check. processRunning must reflect a fresh runtime
@@ -32,7 +31,7 @@ func Check(ctx context.Context, check domain.HealthCheck, processRunning bool, e
 		return nil
 	}
 	if check.Timeout <= 0 || check.Interval <= 0 || check.Timeout > check.Interval || check.Timeout > maxProbeTimeout || check.Interval > maxProbeInterval {
-		return errors.New("health check requires positive timeout and interval, timeout no greater than interval, timeout at most 5m, and interval at most 24h")
+		return errors.New("health check requires positive timeout and interval, timeout no greater than interval, timeout at most 2s, and interval at most 24h")
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, check.Timeout)
 	defer cancel()
@@ -91,13 +90,6 @@ func checkHTTP(ctx context.Context, target string) error {
 	// drain keeps the probe's memory and connection cost predictable.
 	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	return nil
-}
-
-func runExecutable(ctx context.Context, executable string, environment []string) error {
-	cmd := exec.CommandContext(ctx, executable)
-	cmd.Env = append([]string{}, environment...)
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	return cmd.Run()
 }
 
 // IntervalUntilNext returns the requested interval from the end of a probe.
