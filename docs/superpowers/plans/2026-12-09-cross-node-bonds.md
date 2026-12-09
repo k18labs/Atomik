@@ -120,8 +120,12 @@
 
 **Interfaces:**
 - `NewLinuxProvider(Config, StateStore, KernelOps) (*Provider, error)` validates host configuration and supports injectable kernel operations.
-- `(*Provider).Prepare(ctx, InstallRequest) (PreparedNetwork, error)` reserves deterministic, non-reused assignment addresses and records intent before changes.
-- `(*Provider).Install(ctx, PreparedNetwork) (Evidence, error)` installs WireGuard peers, per-assignment namespace/veth, routes, DNS authorization, and Atomik-owned nftables policy, then reads kernel state back before returning evidence.
+- `Provider.ReserveEndpoint(ctx, AssignmentIdentity)` deterministically reserves a collision-safe address from the node overlay allocation; Task 6 places this exact address in `InstallRequest.LocalEndpoint`, and `Prepare` refuses to silently substitute a different address.
+- `InstallRequest` carries validated `NodePeer` records (node ID, underlay address/port, overlay prefix, public WireGuard key) from the authenticated network view; peers are sorted into the canonical policy digest.
+- `(*Provider).Prepare(ctx, InstallRequest) (PreparedNetwork, error)` verifies the exact durable address reservation and records intent before kernel changes.
+- `(*Provider).Install(ctx, PreparedNetwork) (Evidence, error)` installs WireGuard peers/routes, per-assignment namespace/veth, DNS authorization, and Atomik-owned nftables policy, then reads kernel state back before returning evidence.
+- `Provider.Reconcile(ctx, InstallRequest, prior Evidence)` updates a live exact-epoch assignment for a newer view; shared node WireGuard peers/routes are reference-counted across assignment journals, while firewall/DNS policy remains per workload.
+- Each workload namespace uses an assignment-specific DNS listener bound to its host-side veth gateway and an immutable resolver configuration file; only that workload's veth may query that listener. Resolver configuration must not modify the host resolver.
 - `(*Provider).Remove(ctx, AssignmentIdentity, Evidence) error` deletes only kernel objects whose ownership metadata and fencing epoch match the evidence.
 
 - [ ] Test input-to-kernel conversion with fake `KernelOps`: deterministic interface names, no shell or raw manifest strings, TCP/UDP/port ranges, exact source/destination sets, default drop, same-node and cross-node routes.
@@ -142,7 +146,7 @@
 
 **Interfaces:**
 - Add `StartOwnedInNetwork(ctx, prepared, owner, launch NetworkLaunch) (Handle, error)` while keeping existing non-network starts unchanged.
-- `NetworkLaunch` carries only a provider-prepared namespace handle/path and verified privilege-drop settings; it cannot accept arbitrary user commands.
+- `NetworkLaunch` carries only provider-owned namespace and resolver-configuration file handles plus verified privilege-drop settings; it cannot accept arbitrary user commands. `OpenNamespace` and `OpenResolverConfig` return provider-prepared descriptors for the Task 5 launcher to pin and bind into the child.
 - Linux `SysProcAttr` construction merges `Setpgid`, `CLONE_NEWNET`, existing cgroup-v2 `UseCgroupFD`, and process identity settings instead of replacing them.
 
 - [ ] Add failing tests for namespace creation before executable entry, signed FD pinning, cgroup + netns combinations, child capability removal, launcher handshake cancellation, and recovery metadata matching.
