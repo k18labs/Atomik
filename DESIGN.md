@@ -246,7 +246,7 @@ Structured logs include workload ID, revision, node, operation ID and reason cod
 | relay | Connectivity integration, subject to its actual supported interfaces |
 | k18 / k18-arm | Future experimental host support |
 
-Integrations use versioned adapters and explicit capability negotiation. None is required for standalone operation. memguard is not a substitute for workload isolation and cannot be assumed compatible with arbitrary binaries. Integration APIs are not yet verified.
+Integrations use versioned adapters and explicit capability negotiation. None is required for standalone operation. memguard is not a substitute for workload isolation and cannot be assumed compatible with arbitrary binaries. The current vNET API has no Atomik workload-attachment or authenticated agent-control interface, and Seal's explicit-key signature format has no Atomik verifier adapter. These integrations remain unsupported until their enforcement and recovery contracts are implemented; see [ADR 0002](docs/adr/0002-artifact-trust-and-bond-enforcement.md).
 
 ## 18. Repository layout
 

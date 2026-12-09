@@ -95,6 +95,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
 - [ ] Add a supported OCI adapter and evaluate microVM and optional K18 integrations without overstating their guarantees.
 - [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.
+- [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
 - [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
 
