@@ -26,12 +26,13 @@ type AtomRevisionBackend interface {
 	UpdateSpecRollbackAudited(context.Context, string, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
 	ListAuditEvents(context.Context, string, int, int) ([]AuditEvent, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
+	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
 }
 
-// EtcdAtomBackend is an unwired seed for the optional etcd management
-// implementation. It does not implement ManagementBackend and must not be
-// used to enable HA mode.
+// EtcdAtomBackend implements the management operation contract. The daemon
+// still keeps it unavailable for HA mode until offline migration and
+// backend-aware snapshot/restore recovery gates are complete.
 type EtcdAtomBackend struct{ store *EtcdStore }
 
 var (
@@ -39,6 +40,7 @@ var (
 	ErrEtcdReadUnstable                           = errors.New("etcd key changed repeatedly during a bounded snapshot lookup")
 	_                         AtomRevisionBackend = (*Store)(nil)
 	_                         AtomRevisionBackend = (*EtcdAtomBackend)(nil)
+	_                         ManagementBackend   = (*EtcdAtomBackend)(nil)
 )
 
 func NewEtcdAtomBackend(store *EtcdStore) (*EtcdAtomBackend, error) {

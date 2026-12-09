@@ -41,9 +41,9 @@ type EtcdOptions struct {
 	MaxTxnBytes int
 }
 
-// EtcdStore provides the linearizable reads and bounded atomic transactions
-// used by a future HA implementation. It deliberately does not yet implement
-// ManagementBackend, so callers cannot accidentally enable partial HA state.
+// EtcdStore provides linearizable reads and bounded atomic transactions. The
+// higher-level EtcdAtomBackend implements ManagementBackend; daemon wiring stays
+// gated until offline migration and backend-aware restore recovery are ready.
 type EtcdStore struct {
 	client      *clientv3.Client
 	maxTxnOps   int

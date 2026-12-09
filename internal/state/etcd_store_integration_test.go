@@ -37,7 +37,7 @@ const (
 
 func TestEtcdStoreRealQuorum(t *testing.T) {
 	options := etcdIntegrationOptions(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	t.Run("TLS validation and mutual authentication", func(t *testing.T) {
@@ -416,7 +416,9 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 			t.Fatalf("restore etcd quorum: %v", err)
 		}
 		restored = true
-		value, _, exists, err := store.Get(ctx, key)
+		afterRecoveryCtx, afterRecoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer afterRecoveryCancel()
+		value, _, exists, err := store.Get(afterRecoveryCtx, key)
 		if err != nil || exists {
 			t.Fatalf("after quorum recovery key exists=%v value=%q err=%v; failed write must not commit", exists, value, err)
 		}

@@ -111,6 +111,13 @@ func runAtomRevisionAuditConformance(t *testing.T, backend AtomRevisionBackend, 
 	if err != nil || revision.CreatedBy != "contract-creator" {
 		t.Fatalf("revision 1=%#v err=%v", revision, err)
 	}
+	atomPage, atomTotal, err := backend.ListAtomsPage(ctx, created.Metadata.Namespace, 1, 0)
+	if err != nil || len(atomPage) > 1 || atomTotal < 1 {
+		t.Fatalf("atom page=%#v total=%d err=%v", atomPage, atomTotal, err)
+	}
+	if pastEnd, total, err := backend.ListAtomsPage(ctx, created.Metadata.Namespace, 1, int(atomTotal)); err != nil || len(pastEnd) != 0 || total != atomTotal {
+		t.Fatalf("atom page past end=%#v total=%d err=%v, expected total %d", pastEnd, total, err, atomTotal)
+	}
 	events, err := backend.ListAuditEvents(ctx, created.Metadata.ID, 10, 0)
 	if err != nil || len(events) != 1 || events[0].ActorID != "contract-creator" || events[0].Revision != 1 || events[0].Generation != 1 {
 		t.Fatalf("creation audit events=%#v err=%v", events, err)

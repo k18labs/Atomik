@@ -11,9 +11,9 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-// AssignmentLifecycleBackend exposes the admin and node-confirmed transitions
-// implemented by this Etcd slice. It does not include scheduling, ACK/start,
-// or lease renewal and is not a ManagementBackend implementation.
+// AssignmentLifecycleBackend exposes administrative and node-confirmed
+// transitions as a focused conformance surface. The Etcd backend also
+// implements agent ACK/start transitions and lease renewal separately.
 type AssignmentLifecycleBackend interface {
 	CancelProposedAssignment(context.Context, string, string, int64) (AssignmentRecord, error)
 	RequestAssignmentStop(context.Context, string, string, int64) (AssignmentRecord, error)
