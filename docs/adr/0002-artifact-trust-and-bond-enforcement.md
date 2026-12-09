@@ -1,6 +1,6 @@
 # ADR 0002: Artifact trust and Bond enforcement
 
-**Status:** Accepted for integration design; runtime adapters remain pending  
+**Status:** Seal v1 verifier implemented for Linux native and WASI files; Bond provider remains pending
 **Date:** 2026-12-09
 
 ## Context
@@ -30,8 +30,9 @@ workload-attachment API or node-authenticated control channel.
   invent online key discovery or implicit trust-on-first-use.
 - Reject required signature verification unless both the verifier and an
   applicable trusted key are configured. A valid signature from an unknown key
-  is rejected. Preserve the current fail-closed behavior until this path is
-  implemented and tested.
+  is rejected. The Seal v1 detached Ed25519 verifier is implemented for Linux
+  native and WASI file artifacts; unsupported runtimes, including OCI, remain
+  fail-closed. See [artifact signature verification](../artifact-signatures.md).
 - Record only a bounded outcome and reason code. Do not persist signature
   contents, public-key bytes, or artifact data in audit records.
 

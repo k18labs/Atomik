@@ -97,7 +97,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests. General distributed capability remains disabled pending the shared-state and broader partition/recovery release gates below.
 - [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
 - [x] Add the OCI adapter with digest-pinned image lifecycle and truthful capability reporting; unsupported mandatory OCI features fail closed.
-- [ ] Evaluate microVM and optional K18 integrations without overstating their guarantees.
+- [x] Evaluate microVM and optional K18 integrations without overstating their guarantees; see ADR 0004. No new runtime or provider is enabled by this evaluation.
 - [x] Verify Seal v1 detached Ed25519 signatures for Linux native and WASI file artifacts against operator-managed public keys; recheck the admitted digest at execution and keep unsupported runtimes fail-closed.
 - [ ] Implement enforceable Bonds using an authenticated provider that confirms assignment-scoped install, recovery, and cleanup.
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
