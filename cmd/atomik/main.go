@@ -25,6 +25,7 @@ import (
 	"github.com/k18labs/atomik/internal/config"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -68,6 +69,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.backupCommand(args[1:])
 	case "artifact":
 		err = c.artifactCommand(args[1:])
+	case "secret":
+		err = c.secretCommand(args[1:])
 	case "version":
 		_, err = fmt.Fprintf(out, "atomik %s\n", version)
 	case "validate":
@@ -113,6 +116,7 @@ Usage:
   atomik backup create --output <file> [--data-dir <path>]
   atomik backup restore --input <file> --data-dir <new-path>
   atomik artifact import [--data-dir <path>] <file>
+  atomik secret set [--data-dir <path>] --from-file <file> <name>
   atomik version
   atomik validate <manifest.toml>
   atomik plan <manifest.toml>
@@ -128,7 +132,7 @@ Usage:
   atomik doctor
 
 Remote management commands use ATOMIK_ENDPOINT (default http://127.0.0.1:7681)
-and ATOMIK_TOKEN. Validate, plan, backup, and credential recovery run locally;
+and ATOMIK_TOKEN. Validate, plan, secret management, backup, and credential recovery run locally;
 backup and recovery need direct access to the data directory.`)
 }
 
@@ -336,6 +340,40 @@ func (c *cli) artifactCommand(args []string) error {
 		return err
 	}
 	return nil
+}
+
+func (c *cli) secretCommand(args []string) error {
+	if len(args) == 0 || args[0] != "set" {
+		return errors.New("usage: atomik secret set [--data-dir <path>] --from-file <file> <name>")
+	}
+	fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDirFlag := fs.String("data-dir", "", "Atomik local state directory")
+	source := fs.String("from-file", "", "file containing the secret value")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || *source == "" {
+		return errors.New("usage: atomik secret set [--data-dir <path>] --from-file <file> <name>")
+	}
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		var err error
+		dataDir, err = paths.DefaultDataDir()
+		if err != nil {
+			return err
+		}
+	}
+	store, err := secrets.Open(filepath.Join(dataDir, "secrets"))
+	if err != nil {
+		return err
+	}
+	reference, err := store.SetFromFile(fs.Arg(0), *source)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(c.out, "Secret reference created: %s\nUse a new name to rotate this value. The secret contents were not displayed.\n", reference)
+	return err
 }
 
 func (c *cli) initCommand(args []string) error {

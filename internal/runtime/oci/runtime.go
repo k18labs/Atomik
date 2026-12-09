@@ -229,6 +229,9 @@ func (r *Runtime) Close() error {
 // Prepare rejects requirements that this CLI adapter cannot prove or enforce.
 // Every accepted image reference is pinned to the same SHA-256 in spec.Digest.
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	if len(spec.SecretRefs) != 0 {
+		return Prepared{}, errors.New("protected secret references must be resolved before OCI preparation")
+	}
 	if ctx == nil {
 		return Prepared{}, errors.New("OCI prepare context is required")
 	}

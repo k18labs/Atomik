@@ -165,6 +165,34 @@ func TestAssignmentWorkerPreparesThenAcknowledgesThenStartsOwnedProcess(t *testi
 	}
 }
 
+func TestAssignmentWorkerResolvesAgentLocalSecretReferenceBeforePrepare(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	spec := *control.items[0].Spec
+	spec.SecretRefs = map[string]string{"API_TOKEN": "secret://agent-api-v1"}
+	control.items[0].Spec = &spec
+	worker.secretResolver = testSecretResolver(func(_ context.Context, reference string) (string, error) {
+		if reference != "secret://agent-api-v1" {
+			t.Fatalf("unexpected secret reference: %q", reference)
+		}
+		return "agent-local-secret-value", nil
+	})
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.prepareSpec.Environment["API_TOKEN"] != "agent-local-secret-value" || len(runtime.prepareSpec.SecretRefs) != 0 || !reflect.DeepEqual(runtime.prepareSpec.SecretEnvKeys, []string{"API_TOKEN"}) {
+		t.Fatalf("agent did not pass a resolved launch-only spec to its runtime: %#v", runtime.prepareSpec)
+	}
+	if control.items[0].Spec.SecretRefs["API_TOKEN"] != "secret://agent-api-v1" || control.items[0].Spec.Environment["API_TOKEN"] != "" {
+		t.Fatalf("agent mutated the received durable spec: %#v", control.items[0].Spec)
+	}
+}
+
+type testSecretResolver func(context.Context, string) (string, error)
+
+func (f testSecretResolver) Resolve(ctx context.Context, reference string) (string, error) {
+	return f(ctx, reference)
+}
+
 func TestAssignmentWorkerDoesNotLaunchUnsafeOrStaleEnvelopes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

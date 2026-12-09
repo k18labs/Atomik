@@ -19,6 +19,7 @@ import (
 	"github.com/k18labs/atomik/internal/artifact"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -59,10 +60,14 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+	secretStore, err := secrets.Open(filepath.Join(agentDir, "secrets"))
+	if err != nil {
+		return err
+	}
 	nativeRuntime := native.New(native.WithRecoveryFile(filepath.Join(agentDir, "processes.json")))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	worker, err := agentruntime.NewAssignmentWorker(ctx, *nodeID, client, nativeRuntime, artifacts)
+	worker, err := agentruntime.NewAssignmentWorker(ctx, *nodeID, client, nativeRuntime, artifacts, secretStore)
 	if err != nil {
 		_ = nativeRuntime.Close()
 		return err
@@ -169,7 +174,7 @@ func buildLocalAgentHeartbeat(osName, architecture string, cpuCount int, memInfo
 		OS: osName, Architecture: architecture,
 		Capacity: state.NodeCapacity{CPUMilli: int64(cpuCount) * 1000, MemoryBytes: memory, PIDs: 4096},
 		Runtimes: []string{"native"}, FailureDomain: failureDomain,
-		Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}},
+		Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}, SecretReferences: true},
 	}, nil
 }
 

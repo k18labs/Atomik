@@ -323,7 +323,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"signature_verification": s.capabilities.ArtifactSignatureVerifier, "hard_resource_limits": hardResourceLimits || ociCaps.Available && ociCaps.EnforcesCPU && ociCaps.EnforcesMemory && ociCaps.EnforcesPIDs,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
-				"agent_enrollment": true, "durable_assignments": true,
+				"agent_enrollment": true, "durable_assignments": true, "secret_references": s.capabilities.SecretReferences,
 			},
 		})
 	case path == "/v1/audit":
@@ -484,7 +484,7 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 		planNode.MemoryProviders = append(planNode.MemoryProviders, node.Capabilities.MemoryProviders...)
 		planNode.NetworkProviders = append(planNode.NetworkProviders, node.Capabilities.NetworkProviders...)
 		planNode.StorageProviders = append(planNode.StorageProviders, node.Capabilities.StorageProviders...)
-		planNode.Capabilities = map[string]bool{}
+		planNode.Capabilities = map[string]bool{"secret_references": node.Capabilities.SecretReferences}
 		planNodes = append(planNodes, planNode)
 		for offset := 0; ; offset += MaxPageSize {
 			items, listErr := s.store.ListAssignmentsForNode(r.Context(), node.ID, MaxPageSize, offset)

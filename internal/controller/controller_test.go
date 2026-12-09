@@ -99,6 +99,8 @@ type fakeRuntime struct {
 	logs          map[string]adapter.LogOutput
 	cleanups      int
 	stops         int
+	preparedSpec  domain.AtomSpec
+	startOutput   adapter.LogOutput
 }
 
 type recoveringFakeRuntime struct {
@@ -155,6 +157,7 @@ func TestFailedReconciliationMetricUsesFixedResultLabel(t *testing.T) {
 }
 
 func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (adapter.Prepared, error) {
+	r.preparedSpec = spec
 	if r.prepareErr != nil {
 		return adapter.Prepared{}, r.prepareErr
 	}
@@ -162,6 +165,84 @@ func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (adapter.
 		return adapter.Prepared{}, native.ErrUnsupportedPolicy
 	}
 	return adapter.Prepared{}, nil
+}
+
+type testSecretResolver func(context.Context, string) (string, error)
+
+func (f testSecretResolver) Resolve(ctx context.Context, reference string) (string, error) {
+	return f(ctx, reference)
+}
+
+func TestControllerResolvesSecretReferencesOnlyForRuntimeLaunch(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.SecretRefs = map[string]string{"API_TOKEN": "secret://backend-api-v1"}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	runtime.startOutput = adapter.LogOutput{Stdout: "got private-runtime-token", Stderr: "private-runtime-token", Limit: 64}
+	resolver := testSecretResolver(func(_ context.Context, reference string) (string, error) {
+		if reference != "secret://backend-api-v1" {
+			t.Fatalf("unexpected reference resolved: %q", reference)
+		}
+		return "private-runtime-token", nil
+	})
+	c := newTestController(store, runtime, WithSecretResolver(resolver))
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{
+			ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes:         []domain.RuntimeKind{domain.RuntimeNative},
+			Capacity:         domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted},
+			Capabilities:     map[string]bool{"secret_references": true},
+			Labels:           map[string]string{"mode": "standalone"},
+		}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.preparedSpec.Environment["API_TOKEN"] != "private-runtime-token" || len(runtime.preparedSpec.SecretRefs) != 0 || len(runtime.preparedSpec.SecretEnvKeys) != 1 || runtime.preparedSpec.SecretEnvKeys[0] != "API_TOKEN" {
+		t.Fatalf("runtime did not receive a resolved launch-only spec: %#v", runtime.preparedSpec)
+	}
+	persisted, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := persisted.Spec.Environment["API_TOKEN"]; leaked || persisted.Spec.SecretRefs["API_TOKEN"] != "secret://backend-api-v1" {
+		t.Fatalf("resolved secret was written into durable desired state: %#v", persisted.Spec)
+	}
+	snapshot, err := c.SnapshotReplica(context.Background(), atom.Metadata.ID, 0, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(snapshot.Logs.Stdout+snapshot.Logs.Stderr, "private-runtime-token") || !strings.Contains(snapshot.Logs.Stdout, "[REDACTED]") {
+		t.Fatalf("workload logs exposed a referenced secret: %#v", snapshot.Logs)
+	}
+}
+
+func TestControllerKeepsWorkloadPendingWhenSecretIsUnavailable(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.SecretRefs = map[string]string{"API_TOKEN": "secret://missing-v1"}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	resolver := testSecretResolver(func(context.Context, string) (string, error) {
+		return "", errors.New("private-value-must-not-appear")
+	})
+	c := newTestController(store, runtime, WithSecretResolver(resolver))
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}, Capabilities: map[string]bool{"secret_references": true}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status.Phase != domain.PhasePending || persisted.Status.Reason != "SecretUnavailable" || strings.Contains(persisted.Status.Conditions[len(persisted.Status.Conditions)-1].Message, "private-value") {
+		t.Fatalf("missing secret produced an unsafe status: %#v", persisted.Status)
+	}
+	if starts, _, _ := runtime.counts(); starts != 0 {
+		t.Fatalf("runtime started without a resolved secret: %d starts", starts)
+	}
 }
 
 func (r *fakeRuntime) Start(_ context.Context, _ adapter.Prepared) (adapter.Handle, error) {
@@ -173,7 +254,11 @@ func (r *fakeRuntime) Start(_ context.Context, _ adapter.Prepared) (adapter.Hand
 	}
 	id := fmt.Sprintf("process-%d", r.starts)
 	r.processes[id] = adapter.ProcessStatus{ID: id, PID: r.starts, State: adapter.ProcessRunning, StartedAt: time.Now().UTC()}
-	r.logs[id] = adapter.LogOutput{Stdout: "out", Stderr: "err", Limit: 32}
+	if r.startOutput.Limit > 0 {
+		r.logs[id] = r.startOutput
+	} else {
+		r.logs[id] = adapter.LogOutput{Stdout: "out", Stderr: "err", Limit: 32}
+	}
 	return adapter.Handle{Runtime: domain.RuntimeNative, ID: id}, nil
 }
 

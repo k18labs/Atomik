@@ -46,6 +46,8 @@ type AtomSpec struct {
 	Network       NetworkRequirement   `json:"network,omitempty"`
 	Deployment    DeploymentPolicy     `json:"deployment,omitempty"`
 	Environment   map[string]string    `json:"environment,omitempty"`
+	SecretRefs    map[string]string    `json:"secret_refs,omitempty"`
+	SecretEnvKeys []string             `json:"-"`
 	Args          []string             `json:"args,omitempty"`
 	WorkingDir    string               `json:"working_dir,omitempty"`
 	Digest        string               `json:"digest,omitempty"`

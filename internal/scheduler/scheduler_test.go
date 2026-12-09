@@ -50,6 +50,28 @@ func TestBuildPlanEmptyNodesReturnsActionablePendingReplicas(t *testing.T) {
 	}
 }
 
+func TestSecretReferencesOnlyScheduleToNodesWithProtectedStore(t *testing.T) {
+	spec := workload()
+	spec.SecretRefs = map[string]string{"API_TOKEN": "secret://backend-api-v1"}
+	plain := node("plain", "amd64", "zone-a")
+	plan, err := BuildPlan(spec, []Node{plain}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 0 || len(plan.Pending) != 1 || plan.Pending[0].Reason.Code != "secret_store_unavailable" {
+		t.Fatalf("node without protected secret store was scheduled: %#v", plan)
+	}
+	capable := node("secret-capable", "amd64", "zone-a")
+	capable.Capabilities["secret_references"] = true
+	plan, err = BuildPlan(spec, []Node{plain, capable}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 1 || plan.Placements[0].NodeID != "secret-capable" {
+		t.Fatalf("secret reference did not select a capable node: %#v", plan)
+	}
+}
+
 func TestHardLimitsReserveCapacityAbovePlacementRequests(t *testing.T) {
 	spec := workload()
 	spec.Replicas = 2

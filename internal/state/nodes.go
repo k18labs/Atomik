@@ -32,6 +32,7 @@ type NodeCapacity struct {
 
 // NodeCapabilities describes the isolation, network, and memory modes a node supports.
 type NodeCapabilities struct {
+	SecretReferences bool     `json:"secret_references,omitempty"`
 	Isolation        []string `json:"isolation,omitempty"`
 	NetworkModes     []string `json:"network_modes,omitempty"`
 	MemoryModes      []string `json:"memory_modes,omitempty"`

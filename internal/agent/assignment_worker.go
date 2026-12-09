@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -51,11 +53,12 @@ type managedAssignment struct {
 // AssignmentWorker reconciles fenced assignments with trusted native host
 // processes. Native execution is process supervision, not sandboxing.
 type AssignmentWorker struct {
-	ctx       context.Context
-	nodeID    string
-	control   AssignmentControl
-	runtime   AssignmentRuntime
-	artifacts AssignmentArtifacts
+	ctx            context.Context
+	nodeID         string
+	control        AssignmentControl
+	runtime        AssignmentRuntime
+	artifacts      AssignmentArtifacts
+	secretResolver secrets.Resolver
 
 	mu        sync.Mutex
 	recovered bool
@@ -64,13 +67,18 @@ type AssignmentWorker struct {
 	blocked   map[string]struct{}
 }
 
-func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts) (*AssignmentWorker, error) {
+func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
 	if ctx == nil || !validToken(nodeID, 128, false) || control == nil || runtime == nil || artifacts == nil {
 		return nil, errors.New("assignment worker requires a context, valid node ID, control client, native runtime, and artifact store")
 	}
+	var secretResolver secrets.Resolver
+	if len(resolvers) > 0 {
+		secretResolver = resolvers[0]
+	}
 	return &AssignmentWorker{
 		ctx: ctx, nodeID: nodeID, control: control, runtime: runtime, artifacts: artifacts,
-		processes: make(map[string]*managedAssignment), blocked: make(map[string]struct{}),
+		secretResolver: secretResolver,
+		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}),
 	}, nil
 }
 
@@ -225,14 +233,40 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 }
 
 func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
+	needsSecretRedaction := len(spec.SecretRefs) > 0
 	file, err := w.artifacts.OpenDigest(spec.Digest)
 	if err != nil {
 		return fmt.Errorf("open verified artifact: %w", err)
 	}
 	defer file.Close()
 	spec.Artifact = file.Name()
+	if needsSecretRedaction {
+		if w.secretResolver == nil {
+			return errors.New("protected secret store is unavailable on this agent")
+		}
+		keys := make([]string, 0, len(spec.SecretRefs))
+		for key := range spec.SecretRefs {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if spec.Environment == nil {
+			spec.Environment = make(map[string]string, len(keys))
+		}
+		for _, key := range keys {
+			value, resolveErr := w.secretResolver.Resolve(ctx, spec.SecretRefs[key])
+			if resolveErr != nil {
+				return errors.New("a protected secret reference could not be resolved on this agent")
+			}
+			spec.Environment[key] = value
+		}
+		spec.SecretEnvKeys = keys
+		spec.SecretRefs = nil
+	}
 	prepared, err := w.runtime.Prepare(ctx, spec)
 	if err != nil {
+		if needsSecretRedaction {
+			return errors.New("runtime preparation failed for an assignment with protected secret references")
+		}
 		return fmt.Errorf("prepare trusted native workload: %w", err)
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
@@ -251,6 +285,9 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch,
 	})
 	if err != nil {
+		if needsSecretRedaction {
+			err = errors.New("runtime start failed for an assignment with protected secret references")
+		}
 		if handle.ID != "" {
 			w.blocked[assignmentKey(assignment.ID, assignment.FencingEpoch)] = struct{}{}
 			return fmt.Errorf("start returned an ambiguous process handle: %w", err)

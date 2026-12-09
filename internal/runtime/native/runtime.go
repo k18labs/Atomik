@@ -119,22 +119,24 @@ type Runtime struct {
 }
 
 type processRecord struct {
-	cmd           *exec.Cmd
-	stdout        *ringBuffer
-	stderr        *ringBuffer
-	startedAt     time.Time
-	finishedAt    time.Time
-	exitCode      *int
-	waitErr       error
-	done          chan struct{}
-	cgroup        *cgroup.Group
-	pid           int
-	startTicks    uint64
-	token         string
-	owner         WorkloadIdentity
-	recovered     bool
-	identityError string
-	pidfd         int
+	cmd            *exec.Cmd
+	stdout         *ringBuffer
+	stderr         *ringBuffer
+	stdoutRedactor *redactingWriter
+	stderrRedactor *redactingWriter
+	startedAt      time.Time
+	finishedAt     time.Time
+	exitCode       *int
+	waitErr        error
+	done           chan struct{}
+	cgroup         *cgroup.Group
+	pid            int
+	startTicks     uint64
+	token          string
+	owner          WorkloadIdentity
+	recovered      bool
+	identityError  string
+	pidfd          int
 }
 
 // WorkloadIdentity ties a process to one desired atom generation and replica.
@@ -248,6 +250,9 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 // native process is allowed only for an explicitly trusted workload. Required
 // protections that this adapter cannot provide fail closed.
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	if len(spec.SecretRefs) != 0 {
+		return Prepared{}, errors.New("protected secret references must be resolved before native preparation")
+	}
 	if err := ctx.Err(); err != nil {
 		return Prepared{}, err
 	}
@@ -451,6 +456,12 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	stderr := newRingBuffer(r.logLimit)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	secretValues := make([]string, 0, len(prepared.spec.SecretEnvKeys))
+	for _, key := range prepared.spec.SecretEnvKeys {
+		if value := prepared.spec.Environment[key]; value != "" {
+			secretValues = append(secretValues, value)
+		}
+	}
 	configureCommand(cmd)
 	if group != nil {
 		configureCgroupCommand(cmd, int(group.FD()))
@@ -488,6 +499,12 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 		}
 		cmd.Stdout = &captureWriter{memory: stdout, persistent: persistentStdout, handle: id, stream: "stdout"}
 		cmd.Stderr = &captureWriter{memory: stderr, persistent: persistentStderr, handle: id, stream: "stderr"}
+	}
+	var stdoutRedactor, stderrRedactor *redactingWriter
+	if len(secretValues) > 0 {
+		stdoutRedactor = newRedactingWriter(cmd.Stdout, secretValues)
+		stderrRedactor = newRedactingWriter(cmd.Stderr, secretValues)
+		cmd.Stdout, cmd.Stderr = stdoutRedactor, stderrRedactor
 	}
 	if owner.AtomID != "" {
 		r.recovery[id] = entry
@@ -532,7 +549,8 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 		}
 	}
 	record := &processRecord{
-		cmd: cmd, stdout: stdout, stderr: stderr, startedAt: entry.StartedAt, done: make(chan struct{}), cgroup: group,
+		cmd: cmd, stdout: stdout, stderr: stderr, stdoutRedactor: stdoutRedactor, stderrRedactor: stderrRedactor,
+		startedAt: entry.StartedAt, done: make(chan struct{}), cgroup: group,
 		pid: pid, startTicks: startTicks, token: token, owner: owner, pidfd: -1,
 	}
 	r.processes[id] = record
@@ -563,6 +581,16 @@ func explicitEnvironment(values map[string]string) []string {
 
 func (r *Runtime) wait(id string, record *processRecord) {
 	err := record.cmd.Wait()
+	if record.stdoutRedactor != nil {
+		if flushErr := record.stdoutRedactor.Flush(); flushErr != nil {
+			slog.Warn("could not flush redacted stdout logs", "handle", id, "error", flushErr)
+		}
+	}
+	if record.stderrRedactor != nil {
+		if flushErr := record.stderrRedactor.Flush(); flushErr != nil {
+			slog.Warn("could not flush redacted stderr logs", "handle", id, "error", flushErr)
+		}
+	}
 	r.mu.Lock()
 	record.waitErr = err
 	record.finishedAt = time.Now().UTC()

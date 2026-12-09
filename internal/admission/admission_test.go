@@ -41,6 +41,41 @@ func TestValidateNativeSpecAndReportsUnenforcedRequests(t *testing.T) {
 	}
 }
 
+func TestValidateProtectedSecretReferences(t *testing.T) {
+	spec := nativeSpec()
+	spec.SecretRefs = map[string]string{"API_TOKEN": "secret://backend-api-v1"}
+	result, err := Validate(spec, NativeCapabilities())
+	if err != nil || result.Spec.SecretRefs["API_TOKEN"] != "secret://backend-api-v1" {
+		t.Fatalf("valid secret reference rejected or changed: result=%#v err=%v", result, err)
+	}
+	caps := NativeCapabilities()
+	caps.SecretReferences = false
+	if _, err := Validate(spec, caps); !IsCode(err, CodeUnsupportedCapability) {
+		t.Fatalf("secret reference accepted without provider: %v", err)
+	}
+	for _, invalid := range []domain.AtomSpec{
+		func() domain.AtomSpec {
+			next := spec
+			next.SecretRefs = map[string]string{"BAD KEY": "secret://ok"}
+			return next
+		}(),
+		func() domain.AtomSpec {
+			next := spec
+			next.SecretRefs = map[string]string{"API_TOKEN": "file:///tmp/secret"}
+			return next
+		}(),
+		func() domain.AtomSpec {
+			next := spec
+			next.Environment = map[string]string{"API_TOKEN": "literal"}
+			return next
+		}(),
+	} {
+		if _, err := Validate(invalid, NativeCapabilities()); err == nil {
+			t.Fatalf("invalid secret reference configuration was accepted: %#v", invalid.SecretRefs)
+		}
+	}
+}
+
 func TestValidateRejectsUnimplementedRollingStrategy(t *testing.T) {
 	spec := nativeSpec()
 	spec.Deployment.Strategy = "rolling"

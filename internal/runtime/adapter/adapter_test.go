@@ -15,6 +15,7 @@ import (
 type nativeRecorder struct {
 	prepared, started, stopped, cleaned int
 	owner                               native.WorkloadIdentity
+	logs                                native.LogOutput
 }
 
 func (r *nativeRecorder) Prepare(context.Context, domain.AtomSpec) (native.Prepared, error) {
@@ -33,7 +34,10 @@ func (r *nativeRecorder) StartOwned(_ context.Context, _ native.Prepared, owner 
 func (*nativeRecorder) Inspect(context.Context, native.Handle) (native.ProcessStatus, error) {
 	return native.ProcessStatus{ID: "native-handle", State: native.ProcessRunning, PID: 44}, nil
 }
-func (*nativeRecorder) Logs(context.Context, native.Handle) (native.LogOutput, error) {
+func (r *nativeRecorder) Logs(context.Context, native.Handle) (native.LogOutput, error) {
+	if r.logs.Limit != 0 {
+		return r.logs, nil
+	}
 	return native.LogOutput{Stdout: "native output", Stderr: "native error", Limit: 10}, nil
 }
 func (r *nativeRecorder) Stop(context.Context, native.Handle, time.Duration) error {
@@ -152,6 +156,44 @@ func TestRuntimeBoundsOCIOutputAndPreservesNativeStreams(t *testing.T) {
 	nativeLogs, err := runtime.Logs(context.Background(), Handle{Runtime: domain.RuntimeNative, ID: "native-handle", native: native.Handle{ID: "native-handle"}})
 	if err != nil || nativeLogs.Stdout != "native output" || nativeLogs.Stderr != "native error" {
 		t.Fatalf("native logs=%#v err=%v", nativeLogs, err)
+	}
+}
+
+func TestRuntimeRedactsSecretValuesFromOCIAndNativeLogSnapshots(t *testing.T) {
+	const secret = "private-value-42"
+	ociAdapter := &ociRecorder{logs: "before " + secret + " after"}
+	nativeAdapter := &nativeRecorder{logs: native.LogOutput{Stdout: "before " + secret + " after", Stderr: secret, Limit: MaxLogBytes}}
+	runtime, err := New(nativeAdapter, ociAdapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := runtime.Prepare(context.Background(), domain.AtomSpec{
+		Runtime: domain.RuntimeOCI, Environment: map[string]string{"TOKEN": secret}, SecretEnvKeys: []string{"TOKEN"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := runtime.StartOwned(context.Background(), prepared, WorkloadIdentity{AtomID: "atom-a", Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := runtime.Logs(context.Background(), handle)
+	if err != nil || strings.Contains(logs.Stdout, secret) || !strings.Contains(logs.Stdout, "[REDACTED]") {
+		t.Fatalf("OCI secret log redaction=%#v err=%v", logs, err)
+	}
+	prepared, err = runtime.Prepare(context.Background(), domain.AtomSpec{
+		Runtime: domain.RuntimeNative, Environment: map[string]string{"TOKEN": secret}, SecretEnvKeys: []string{"TOKEN"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err = runtime.StartOwned(context.Background(), prepared, WorkloadIdentity{AtomID: "atom-a", Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err = runtime.Logs(context.Background(), handle)
+	if err != nil || strings.Contains(logs.Stdout+logs.Stderr, secret) {
+		t.Fatalf("native secret log redaction=%#v err=%v", logs, err)
 	}
 }
 

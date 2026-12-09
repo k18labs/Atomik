@@ -1168,8 +1168,10 @@ func TestNamespaceScopedIdentityCannotReadOrWriteOtherNamespace(t *testing.T) {
 }
 
 func TestCreateListGetAndRevisionResponsesRedactEnvironment(t *testing.T) {
-	s, token, _ := newTestServer(t, auth.RoleAdmin, "")
-	body, err := json.Marshal(createDeploymentRequest{Spec: validSpec()})
+	s, token, store := newTestServer(t, auth.RoleAdmin, "")
+	spec := validSpec()
+	spec.SecretRefs = map[string]string{"DB_PASSWORD": "secret://database-password-v1"}
+	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1177,7 +1179,7 @@ func TestCreateListGetAndRevisionResponsesRedactEnvironment(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), "do-not-return") || !strings.Contains(w.Body.String(), "[REDACTED]") {
+	if strings.Contains(w.Body.String(), "do-not-return") || !strings.Contains(w.Body.String(), "[REDACTED]") || !strings.Contains(w.Body.String(), "secret://database-password-v1") {
 		t.Fatalf("create response leaked environment value: %s", w.Body.String())
 	}
 	var atom domain.Atom
@@ -1186,6 +1188,13 @@ func TestCreateListGetAndRevisionResponsesRedactEnvironment(t *testing.T) {
 	}
 	if atom.Metadata.ID == "" {
 		t.Fatal("created atom has no ID")
+	}
+	persisted, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil || persisted.Spec.SecretRefs["DB_PASSWORD"] != "secret://database-password-v1" {
+		t.Fatalf("API persistence changed secret reference: %#v err=%v", persisted.Spec.SecretRefs, err)
+	}
+	if _, exists := persisted.Spec.Environment["DB_PASSWORD"]; exists {
+		t.Fatal("API persisted a secret reference as a literal environment value")
 	}
 
 	list := request(s, http.MethodGet, "/v1/atoms", token, "")
@@ -1363,6 +1372,9 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	}
 	if !result.Features["durable_assignments"] || result.Features["distributed_agents"] {
 		t.Fatalf("durable assignment storage must be reported separately from distributed execution: %s", w.Body.String())
+	}
+	if !result.Features["secret_references"] {
+		t.Fatalf("configured local secret references are missing from capabilities: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {
 		t.Fatalf("native health check kinds are missing from capabilities: %s", w.Body.String())

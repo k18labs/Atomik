@@ -43,6 +43,7 @@ type atomManifest struct {
 	Args        []string          `toml:"args"`
 	WorkingDir  string            `toml:"working_dir"`
 	Environment map[string]string `toml:"environment"`
+	SecretRefs  map[string]string `toml:"secret_refs"`
 	Digest      string            `toml:"digest"`
 }
 
@@ -180,8 +181,8 @@ func validate(m manifest, capabilities admission.Capabilities) (Result, error) {
 		},
 		Args:        append([]string(nil), a.Args...),
 		WorkingDir:  a.WorkingDir,
-		Environment: cloneMap(a.Environment),
-		Digest:      a.Digest,
+		Environment: cloneMap(a.Environment), SecretRefs: cloneMap(a.SecretRefs),
+		Digest: a.Digest,
 	}
 	if security.Memory != nil {
 		spec.Security.MemoryProvider = security.Memory.Provider

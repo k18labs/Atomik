@@ -262,6 +262,10 @@ func eligibleCandidates(spec domain.AtomSpec, nodes []Node, used map[string]doma
 			addFailure("bond_enforcement_unavailable", fmt.Sprintf("node %q cannot enforce Bonds", node.ID))
 			continue
 		}
+		if len(spec.SecretRefs) > 0 && !node.Capabilities["secret_references"] {
+			addFailure("secret_store_unavailable", fmt.Sprintf("node %q has no protected secret store", node.ID))
+			continue
+		}
 		if !hasCapacity(node.Capacity, used[node.ID], spec.Resources.SchedulingReservation()) {
 			addFailure("insufficient_resources", fmt.Sprintf("node %q lacks unreserved CPU, memory, or PID capacity", node.ID))
 			continue

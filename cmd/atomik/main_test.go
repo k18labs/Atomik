@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -105,6 +107,30 @@ func TestValidateDoesNotPrintEnvironmentValues(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Manifest valid") || strings.Contains(out.String(), "should-not-display") {
 		t.Fatalf("unexpected validation output: %s", out.String())
+	}
+}
+
+func TestSecretSetStoresValueWithoutPrintingIt(t *testing.T) {
+	const secretValue = "private-api-token-77"
+	source := filepath.Join(t.TempDir(), "secret-input")
+	if err := os.WriteFile(source, []byte(secretValue), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	var out, errOut bytes.Buffer
+	if code := run([]string{"secret", "set", "--data-dir", dataDir, "--from-file", source, "backend-api-v1"}, &out, &errOut); code != 0 {
+		t.Fatalf("secret set code=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "secret://backend-api-v1") || strings.Contains(out.String(), secretValue) {
+		t.Fatalf("secret command output contained the value or omitted its reference: %q", out.String())
+	}
+	store, err := secrets.Open(filepath.Join(dataDir, "secrets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := store.Resolve(context.Background(), "secret://backend-api-v1")
+	if err != nil || resolved != secretValue {
+		t.Fatalf("stored secret resolve = %q, %v", resolved, err)
 	}
 }
 

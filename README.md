@@ -36,6 +36,14 @@ In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <
 
 If the administrator token is lost, stop the daemon and run `atomik auth rotate-admin --data-dir <path>` for the same data directory. This requires exclusive data-directory access, revokes all existing credentials, and prints a new administrator token once. Backups preserve token hashes, not plaintext tokens; keep tokens in a secure password manager. If all tokens are lost after restoring a backup, rotate the administrator credential before restarting the daemon.
 
+Manifests can refer to locally provisioned environment secrets without storing their values in desired state or revisions:
+
+```sh
+atomik secret set --data-dir /var/lib/atomik --from-file ./api-token backend-api-v1
+```
+
+The command prints `secret://backend-api-v1`. Add it to the manifest as `[atom.secret_refs] API_TOKEN = "secret://backend-api-v1"`. Secret names are immutable; use a new name when rotating a value and update the manifest reference. Secret files are limited to 64 KiB and are kept under `<data-dir>/secrets` with mode 0700 for the directory and 0600 for files on POSIX systems. On Windows, protect the data directory with an ACL for the Atomik service identity. Secret files are not included in backups, so provision them on a restored host and on each agent that may run the workload. Native workloads run as the daemon's user and can access that user's files, so this store does not isolate secrets from other same-user processes. OCI workloads receive only their selected secret values as environment variables; the host and container engine remain trusted.
+
 Authenticated `GET /metrics` exposes Prometheus request counts and latency histograms with bounded route, method, and status labels, plus fixed-label reconciliation and scheduling counters and duration histograms. In standalone mode it also reports local node availability and reserved CPU, memory, and PID gauges; these reservations guide placement and do not claim that native resource limits are enforced. Administrators can review the append-only management log at `GET /v1/audit`, admission decisions at `GET /v1/policy-decisions`, and node enrollment/revocation actions at `GET /v1/node-audit`. Policy records contain the actor, accepted/rejected outcome, a bounded reason code, and optional subject ID; they exclude manifests and request bodies.
 
 To enable the heartbeat listener, provide an operator-managed server certificate, private key, and CA bundle for agent client certificates:

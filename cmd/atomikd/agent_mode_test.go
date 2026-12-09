@@ -57,7 +57,7 @@ func TestBuildLocalAgentHeartbeatReportsOnlyDetectedNativeCapacity(t *testing.T)
 	if heartbeat.OS != "linux" || heartbeat.Architecture != "arm64" || heartbeat.Capacity.CPUMilli != 4000 || heartbeat.Capacity.MemoryBytes != 1<<30 || heartbeat.Capacity.PIDs <= 0 {
 		t.Fatalf("heartbeat capacity=%#v", heartbeat)
 	}
-	if len(heartbeat.Runtimes) != 1 || heartbeat.Runtimes[0] != "native" || heartbeat.FailureDomain != "zone-a" || len(heartbeat.Capabilities.Isolation) != 1 || heartbeat.Capabilities.Isolation[0] != "trusted" {
+	if len(heartbeat.Runtimes) != 1 || heartbeat.Runtimes[0] != "native" || heartbeat.FailureDomain != "zone-a" || len(heartbeat.Capabilities.Isolation) != 1 || heartbeat.Capabilities.Isolation[0] != "trusted" || !heartbeat.Capabilities.SecretReferences {
 		t.Fatalf("heartbeat capabilities=%#v", heartbeat)
 	}
 }

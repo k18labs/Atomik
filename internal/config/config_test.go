@@ -74,6 +74,20 @@ func TestParseOCIManifestOnlyWhenCapabilitiesEnableOCI(t *testing.T) {
 	}
 }
 
+func TestParseManifestRetainsOnlySecretReferences(t *testing.T) {
+	manifest := strings.Replace(validManifest, "artifact = \"./server\"", "artifact = \"./server\"\nsecret_refs = { API_TOKEN = \"secret://backend-api-v1\" }", 1)
+	result, err := Parse(strings.NewReader(manifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Spec.SecretRefs["API_TOKEN"] != "secret://backend-api-v1" {
+		t.Fatalf("secret reference was not preserved: %#v", result.Spec.SecretRefs)
+	}
+	if _, exists := result.Spec.Environment["API_TOKEN"]; exists {
+		t.Fatal("secret reference was converted into a literal environment value")
+	}
+}
+
 func FuzzParseManifest(f *testing.F) {
 	f.Add(validManifest)
 	f.Add("[atom]\nname = [\n")

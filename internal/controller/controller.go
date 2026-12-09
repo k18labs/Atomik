@@ -21,6 +21,7 @@ import (
 	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/scheduler"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -94,15 +95,37 @@ func WithMetrics(metrics *observability.Metrics) Option {
 	return func(c *Controller) { c.metrics = metrics }
 }
 
+func WithSecretResolver(resolver secrets.Resolver) Option {
+	return func(c *Controller) {
+		c.secretResolver = resolver
+		if resolver == nil {
+			return
+		}
+		provider := c.nodeProvider
+		c.nodeProvider = func() (scheduler.Node, error) {
+			node, err := provider()
+			if err != nil {
+				return node, err
+			}
+			if node.Capabilities == nil {
+				node.Capabilities = make(map[string]bool)
+			}
+			node.Capabilities["secret_references"] = true
+			return node, nil
+		}
+	}
+}
+
 type Controller struct {
-	store        Store
-	runtime      Runtime
-	pollInterval time.Duration
-	stopGrace    time.Duration
-	maxReplicas  int
-	maxProcesses int
-	nodeProvider func() (scheduler.Node, error)
-	metrics      *observability.Metrics
+	store          Store
+	runtime        Runtime
+	pollInterval   time.Duration
+	stopGrace      time.Duration
+	maxReplicas    int
+	maxProcesses   int
+	nodeProvider   func() (scheduler.Node, error)
+	metrics        *observability.Metrics
+	secretResolver secrets.Resolver
 
 	reconcileMu sync.Mutex
 	mu          sync.RWMutex
@@ -112,14 +135,16 @@ type Controller struct {
 }
 
 type workload struct {
-	generation    int64
-	resources     domain.ResourceRequest
-	instances     map[int]instance
-	retries       map[int]int
-	exhausted     map[int]bool
-	nextAttempt   map[int]time.Time
-	lastError     string
-	failureReason string
+	generation          int64
+	resources           domain.ResourceRequest
+	resolvedEnvironment map[string]string
+	secretValues        []string
+	instances           map[int]instance
+	retries             map[int]int
+	exhausted           map[int]bool
+	nextAttempt         map[int]time.Time
+	lastError           string
+	failureReason       string
 }
 
 type instance struct {
@@ -540,7 +565,14 @@ func (c *Controller) probeInstances(ctx context.Context, atom *domain.Atom, w *w
 	results := make(chan probeResult, len(jobs))
 	semaphore := make(chan struct{}, maxConcurrentHealthProbes)
 	var wg sync.WaitGroup
-	environment := workloadEnvironment(atom.Spec.Environment)
+	var environment []string
+	if atom.Spec.Health.Kind == "exec" {
+		spec, err := c.resolveWorkloadSpec(ctx, atom.Spec, w)
+		if err != nil {
+			return c.failAtom(ctx, atom, w, "SecretUnavailable", "a protected secret needed by the health check is unavailable")
+		}
+		environment = workloadEnvironment(spec.Environment)
+	}
 	for _, job := range jobs {
 		job := job
 		wg.Add(1)
@@ -662,6 +694,47 @@ func workloadEnvironment(values map[string]string) []string {
 	return environment
 }
 
+func (c *Controller) resolveWorkloadSpec(ctx context.Context, original domain.AtomSpec, w *workload) (domain.AtomSpec, error) {
+	spec := original
+	environment := make(map[string]string, len(original.Environment)+len(original.SecretRefs))
+	for key, value := range original.Environment {
+		environment[key] = value
+	}
+	if len(original.SecretRefs) > 0 {
+		secretKeys := make([]string, 0, len(original.SecretRefs))
+		for key := range original.SecretRefs {
+			secretKeys = append(secretKeys, key)
+		}
+		sort.Strings(secretKeys)
+		spec.SecretEnvKeys = secretKeys
+		if w.resolvedEnvironment != nil {
+			for key, value := range w.resolvedEnvironment {
+				environment[key] = value
+			}
+		} else {
+			if c.secretResolver == nil {
+				return domain.AtomSpec{}, errors.New("secret resolver is unavailable")
+			}
+			resolvedSecretValues := make([]string, 0, len(secretKeys))
+			for key, reference := range original.SecretRefs {
+				value, err := c.secretResolver.Resolve(ctx, reference)
+				if err != nil {
+					return domain.AtomSpec{}, errors.New("a protected secret reference could not be resolved")
+				}
+				environment[key] = value
+				resolvedSecretValues = append(resolvedSecretValues, value)
+			}
+			w.secretValues = resolvedSecretValues
+			w.resolvedEnvironment = environment
+		}
+	} else {
+		spec.SecretEnvKeys = nil
+	}
+	spec.Environment = environment
+	spec.SecretRefs = nil
+	return spec, nil
+}
+
 func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *workload, planned map[int]bool, pending map[int]string) error {
 	for index := 0; index < atom.Spec.Replicas; index++ {
 		if _, exists := w.instances[index]; exists {
@@ -679,16 +752,26 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 		if c.totalInstances() >= c.maxProcesses {
 			return c.failAtom(ctx, atom, w, "ProcessLimitExceeded", fmt.Sprintf("controller process limit %d is reached", c.maxProcesses))
 		}
-		if err := c.updateStatus(ctx, atom, domain.PhasePreparing, "", "preparing trusted native workload", readyReplicas(atom, w), 0); err != nil {
+		if err := c.updateStatus(ctx, atom, domain.PhasePreparing, "", "preparing workload", readyReplicas(atom, w), 0); err != nil {
 			return err
 		}
-		prepared, err := c.runtime.Prepare(ctx, atom.Spec)
+		launchSpec, err := c.resolveWorkloadSpec(ctx, atom.Spec, w)
+		if err != nil {
+			return c.updateStatus(ctx, atom, domain.PhasePending, "SecretUnavailable", "a protected secret reference could not be resolved", readyReplicas(atom, w), 0)
+		}
+		prepared, err := c.runtime.Prepare(ctx, launchSpec)
 		if err != nil {
 			w.exhausted[index] = true
+			if len(atom.Spec.SecretRefs) > 0 {
+				return c.failAtom(ctx, atom, w, "PrepareFailed", "runtime preparation failed for a workload with protected secret references")
+			}
 			return c.failAtom(ctx, atom, w, "PrepareFailed", err.Error())
 		}
 		handle, err := c.runtime.StartOwned(ctx, prepared, adapter.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: index})
 		if err != nil {
+			if len(atom.Spec.SecretRefs) > 0 {
+				err = errors.New("runtime start failed for a workload with protected secret references")
+			}
 			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", err)
 		}
 		status, err := c.runtime.Inspect(ctx, handle)
@@ -913,6 +996,7 @@ func healthConditionMessage(atom *domain.Atom, phase domain.Phase, reason, messa
 
 func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *workload, message string, finalPhase domain.Phase) error {
 	if len(w.instances) == 0 {
+		clearWorkloadSecrets(w)
 		if finalPhase == domain.PhasePending {
 			return c.updateStatus(ctx, atom, finalPhase, "GenerationChanged", message, 0, 0)
 		}
@@ -953,11 +1037,23 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 	if err := errors.Join(failures...); err != nil {
 		return c.updateStatus(ctx, atom, domain.PhaseFailed, "StopUnconfirmed", err.Error(), readyReplicas(atom, w), 0)
 	}
+	clearWorkloadSecrets(w)
 	observed := int64(0)
 	if finalPhase == domain.PhaseStopped {
 		observed = atom.Metadata.Generation
 	}
 	return c.updateStatus(ctx, atom, finalPhase, map[domain.Phase]string{domain.PhasePending: "GenerationChanged", domain.PhaseStopped: "Stopped"}[finalPhase], message, 0, observed)
+}
+
+func clearWorkloadSecrets(w *workload) {
+	for key := range w.resolvedEnvironment {
+		w.resolvedEnvironment[key] = ""
+	}
+	for i := range w.secretValues {
+		w.secretValues[i] = ""
+	}
+	w.resolvedEnvironment = nil
+	w.secretValues = nil
 }
 
 func isActivePhase(phase domain.Phase) bool {
@@ -1248,6 +1344,7 @@ func (c *Controller) Snapshot(ctx context.Context, atomID string) ([]ProcessSnap
 	if err != nil {
 		return nil, fmt.Errorf("load atom for process snapshot: %w", err)
 	}
+	secretValues, secretErr := c.snapshotSecretValues(ctx, atom.Spec, w)
 	out := make([]ProcessSnapshot, 0, len(indices))
 	for _, index := range indices {
 		current := instances[index]
@@ -1258,6 +1355,11 @@ func (c *Controller) Snapshot(ctx context.Context, atomID string) ([]ProcessSnap
 		logs, err := c.runtime.Logs(ctx, current.handle)
 		if err != nil {
 			return nil, fmt.Errorf("read logs for replica %d: %w", index, err)
+		}
+		if secretErr != nil {
+			logs = adapter.LogOutput{Stdout: "[logs withheld because a referenced secret is unavailable]", Stderr: "", Limit: logs.Limit}
+		} else {
+			logs = redactLogs(logs, secretValues)
 		}
 		out = append(out, ProcessSnapshot{AtomID: atomID, Namespace: atom.Metadata.Namespace, Name: atom.Metadata.Name, Generation: w.generation, Replica: index, Status: status, Logs: logs})
 	}
@@ -1292,6 +1394,7 @@ func (c *Controller) SnapshotReplica(ctx context.Context, atomID string, replica
 	if err != nil {
 		return ProcessSnapshot{}, fmt.Errorf("load atom for process snapshot: %w", err)
 	}
+	secretValues, secretErr := c.snapshotSecretValues(ctx, atom.Spec, w)
 	status, err := c.runtime.Inspect(ctx, current.handle)
 	if err != nil {
 		return ProcessSnapshot{}, fmt.Errorf("inspect replica %d: %w", replica, err)
@@ -1300,10 +1403,38 @@ func (c *Controller) SnapshotReplica(ctx context.Context, atomID string, replica
 	if err != nil {
 		return ProcessSnapshot{}, fmt.Errorf("read logs for replica %d: %w", replica, err)
 	}
+	if secretErr != nil {
+		logs = adapter.LogOutput{Stdout: "[logs withheld because a referenced secret is unavailable]", Stderr: "", Limit: logs.Limit}
+	} else {
+		logs = redactLogs(logs, secretValues)
+	}
 	logs.Stdout = tail(logs.Stdout, tailBytes)
 	logs.Stderr = tail(logs.Stderr, tailBytes)
 	logs.Limit = tailBytes
 	return ProcessSnapshot{AtomID: atomID, Namespace: atom.Metadata.Namespace, Name: atom.Metadata.Name, Generation: generation, Replica: replica, Status: status, Logs: logs}, nil
+}
+
+func (c *Controller) snapshotSecretValues(ctx context.Context, spec domain.AtomSpec, w *workload) ([]string, error) {
+	if len(spec.SecretRefs) == 0 {
+		return nil, nil
+	}
+	if len(w.secretValues) == 0 {
+		if _, err := c.resolveWorkloadSpec(ctx, spec, w); err != nil {
+			return nil, err
+		}
+	}
+	return append([]string(nil), w.secretValues...), nil
+}
+
+func redactLogs(logs adapter.LogOutput, values []string) adapter.LogOutput {
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		logs.Stdout = strings.ReplaceAll(logs.Stdout, value, "[REDACTED]")
+		logs.Stderr = strings.ReplaceAll(logs.Stderr, value, "[REDACTED]")
+	}
+	return logs
 }
 
 func tail(value string, limit int) string {

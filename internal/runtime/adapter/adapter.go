@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
@@ -55,6 +57,7 @@ type Prepared struct {
 	runtime domain.RuntimeKind
 	native  native.Prepared
 	oci     oci.Prepared
+	secrets []string
 }
 
 type Handle struct {
@@ -62,6 +65,7 @@ type Handle struct {
 	ID      string             `json:"id"`
 	native  native.Handle
 	oci     oci.Handle
+	secrets []string
 }
 
 type ProcessState string
@@ -101,6 +105,30 @@ type Runtime struct {
 	oci    OCIRuntime
 }
 
+func secretValuesForSpec(spec domain.AtomSpec) []string {
+	values := make([]string, 0, len(spec.SecretEnvKeys))
+	for _, key := range spec.SecretEnvKeys {
+		if value := spec.Environment[key]; value != "" {
+			values = append(values, value)
+		}
+	}
+	sort.Strings(values)
+	return values
+}
+
+func redactLogOutput(logs LogOutput, values []string) LogOutput {
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		logs.Stdout = strings.ReplaceAll(logs.Stdout, value, "[REDACTED]")
+		logs.Stderr = strings.ReplaceAll(logs.Stderr, value, "[REDACTED]")
+	}
+	logs.Stdout = tail(logs.Stdout, MaxLogBytes)
+	logs.Stderr = tail(logs.Stderr, MaxLogBytes)
+	return logs
+}
+
 func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime) (*Runtime, error) {
 	if nativeRuntime == nil && ociRuntime == nil {
 		return nil, errors.New("at least one runtime adapter is required")
@@ -122,19 +150,23 @@ func (r *Runtime) Available(kind domain.RuntimeKind) bool {
 }
 
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	if len(spec.SecretRefs) != 0 {
+		return Prepared{}, errors.New("protected secret references must be resolved before runtime preparation")
+	}
+	secretValues := secretValuesForSpec(spec)
 	switch spec.Runtime {
 	case domain.RuntimeNative:
 		if r.native == nil {
 			return Prepared{}, fmt.Errorf("native: %w", ErrRuntimeUnavailable)
 		}
 		prepared, err := r.native.Prepare(ctx, spec)
-		return Prepared{runtime: domain.RuntimeNative, native: prepared}, err
+		return Prepared{runtime: domain.RuntimeNative, native: prepared, secrets: secretValues}, err
 	case domain.RuntimeOCI:
 		if r.oci == nil {
 			return Prepared{}, fmt.Errorf("oci: %w", ErrRuntimeUnavailable)
 		}
 		prepared, err := r.oci.Prepare(ctx, spec)
-		return Prepared{runtime: domain.RuntimeOCI, oci: prepared}, err
+		return Prepared{runtime: domain.RuntimeOCI, oci: prepared, secrets: secretValues}, err
 	default:
 		return Prepared{}, fmt.Errorf("runtime %q: %w", spec.Runtime, ErrRuntimeUnavailable)
 	}
@@ -147,13 +179,13 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 			return Handle{}, ErrRuntimeUnavailable
 		}
 		handle, err := r.native.Start(ctx, prepared.native)
-		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle}, err
+		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	case domain.RuntimeOCI:
 		if r.oci == nil {
 			return Handle{}, ErrRuntimeUnavailable
 		}
 		handle, err := r.oci.Start(ctx, prepared.oci)
-		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle}, err
+		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	default:
 		return Handle{}, errors.New("prepared workload has no supported runtime identity")
 	}
@@ -169,7 +201,7 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 			AtomID: owner.AtomID, Generation: owner.Generation, Replica: owner.Replica,
 			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
 		})
-		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle}, err
+		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	case domain.RuntimeOCI:
 		if r.oci == nil {
 			return Handle{}, ErrRuntimeUnavailable
@@ -178,7 +210,7 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 			AtomID: owner.AtomID, Generation: owner.Generation, Replica: owner.Replica,
 			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
 		})
-		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle}, err
+		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	default:
 		return Handle{}, errors.New("prepared workload has no supported runtime identity")
 	}
@@ -216,7 +248,7 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 			return LogOutput{}, ErrRuntimeUnavailable
 		}
 		logs, err := r.native.Logs(ctx, handle.native)
-		return LogOutput{Stdout: logs.Stdout, Stderr: logs.Stderr, Limit: logs.Limit}, err
+		return redactLogOutput(LogOutput{Stdout: logs.Stdout, Stderr: logs.Stderr, Limit: logs.Limit}, handle.secrets), err
 	case domain.RuntimeOCI:
 		if r.oci == nil {
 			return LogOutput{}, ErrRuntimeUnavailable
@@ -228,7 +260,7 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 			if err != nil {
 				return LogOutput{}, err
 			}
-			return LogOutput{Stdout: tail(logs.Stdout, MaxLogBytes), Stderr: tail(logs.Stderr, MaxLogBytes), Limit: MaxLogBytes}, nil
+			return redactLogOutput(LogOutput{Stdout: tail(logs.Stdout, MaxLogBytes), Stderr: tail(logs.Stderr, MaxLogBytes), Limit: MaxLogBytes}, handle.secrets), nil
 		}
 		reader, err := r.oci.Logs(ctx, handle.oci)
 		if err != nil {
@@ -239,7 +271,7 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 		if err != nil {
 			return LogOutput{}, fmt.Errorf("read OCI logs: %w", err)
 		}
-		return LogOutput{Stdout: tail(string(limited), MaxLogBytes), Limit: MaxLogBytes}, nil
+		return redactLogOutput(LogOutput{Stdout: tail(string(limited), MaxLogBytes), Limit: MaxLogBytes}, handle.secrets), nil
 	default:
 		return LogOutput{}, errors.New("process handle has no supported runtime identity")
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/runtime/oci"
+	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -102,6 +103,10 @@ func run(args []string) error {
 	}
 	if err := os.Chmod(*dataDir, 0700); err != nil && runtimeIsUnix() {
 		return fmt.Errorf("secure data directory: %w", err)
+	}
+	secretStore, err := secrets.Open(filepath.Join(*dataDir, "secrets"))
+	if err != nil {
+		return err
 	}
 	dataDirLock, err := paths.AcquireDataDirLock(*dataDir)
 	if err != nil {
@@ -182,7 +187,7 @@ func run(args []string) error {
 		return errors.Join(err, nativeRuntime.Close(), closeOCIRuntime(ociRuntime), logStore.Close())
 	}
 	metrics := observability.NewMetrics()
-	reconciler := controller.New(store, executionRuntime, controller.WithMetrics(metrics))
+	reconciler := controller.New(store, executionRuntime, controller.WithMetrics(metrics), controller.WithSecretResolver(secretStore))
 	// Bind first so a second daemon cannot adopt workloads and then stop them
 	// when it discovers the management address is already in use.
 	listener, err := listenAndReconcile(*listen, func() error {

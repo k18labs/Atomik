@@ -80,6 +80,7 @@ type NetworkProviderCapabilities struct {
 // providers. False or absent entries mean unsupported, never implied support.
 type Capabilities struct {
 	Runtimes                  map[domain.RuntimeKind]RuntimeCapabilities
+	SecretReferences          bool
 	ArtifactSignatureVerifier bool
 	MemoryProviders           map[string]bool
 	NetworkProviders          map[string]NetworkProviderCapabilities
@@ -93,11 +94,12 @@ type Result struct {
 }
 
 var (
-	namePattern           = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	providerNamePattern   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	digestPattern         = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
-	selectorNamePattern   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
-	selectorPrefixPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	namePattern            = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	providerNamePattern    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	digestPattern          = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	selectorNamePattern    = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+	selectorPrefixPattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	secretReferencePattern = regexp.MustCompile(`^secret://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
 // NativeCapabilities describes the current native adapter truthfully:
@@ -123,6 +125,7 @@ func NativeCapabilities() Capabilities {
 			},
 		},
 		ArtifactSignatureVerifier: false,
+		SecretReferences:          true,
 		MemoryProviders:           map[string]bool{},
 		NetworkProviders:          map[string]NetworkProviderCapabilities{},
 		PublicExposure:            false,
@@ -241,6 +244,20 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	for key, value := range spec.Environment {
 		if !validEnvName(key) || strings.ContainsRune(value, '\x00') {
 			return Result{}, invalid("environment", "contains an invalid key or NUL byte")
+		}
+	}
+	if len(spec.SecretRefs) > 0 && !capabilities.SecretReferences {
+		return Result{}, unsupported("secret_refs", "protected secret references are unavailable")
+	}
+	for key, reference := range spec.SecretRefs {
+		if !validEnvName(key) {
+			return Result{}, invalid("secret_refs", "contains an invalid environment variable name")
+		}
+		if _, exists := spec.Environment[key]; exists {
+			return Result{}, invalid("secret_refs", "an environment variable cannot have both a literal and secret value")
+		}
+		if !secretReferencePattern.MatchString(reference) {
+			return Result{}, invalid("secret_refs", "values must use secret://<lowercase-name> references")
 		}
 	}
 	for _, arg := range spec.Args {
