@@ -119,6 +119,8 @@ type bondNetworkBackend interface {
 	RegisterNodeAudited(context.Context, string, NodeRegistration) (NodeRecord, error)
 	RecordNodeHeartbeat(context.Context, string, string, NodeHeartbeat) (NodeRecord, error)
 	CreateAtomAudited(context.Context, string, domain.Atom) (domain.Atom, error)
+	GetAtom(context.Context, string) (domain.Atom, error)
+	UpdateSpecAudited(context.Context, string, string, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
 	CreateAssignmentSet(context.Context, string, string, int64, []AssignmentPlacement, time.Duration, time.Duration) ([]AssignmentRecord, error)
 	AcknowledgeAssignment(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	MarkAssignmentStarting(context.Context, string, string, string, int64) (AssignmentRecord, error)
@@ -126,6 +128,9 @@ type bondNetworkBackend interface {
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
 	WithdrawAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
+	RequestAssignmentStop(context.Context, string, string, int64) (AssignmentRecord, error)
+	MarkAssignmentStopped(context.Context, string, string, string, int64) (AssignmentRecord, error)
+	RevokeNodeAudited(context.Context, string, string) error
 }
 
 func TestSQLiteBondEndpointBackendConformance(t *testing.T) {
@@ -140,7 +145,16 @@ func TestSQLiteBondEndpointBackendConformance(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = store.db.ExecContext(ctx, `UPDATE atoms SET spec_json=? WHERE id=?`, data, atomID)
+		if _, err := store.db.ExecContext(ctx, `UPDATE atoms SET spec_json=? WHERE id=?`, data, atomID); err != nil {
+			return err
+		}
+		if _, err := store.db.ExecContext(ctx, `DROP TRIGGER revisions_no_update`); err != nil {
+			return err
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE revisions SET spec_json=? WHERE atom_id=? AND number=1`, data, atomID); err != nil {
+			return err
+		}
+		_, err = store.db.ExecContext(ctx, `CREATE TRIGGER revisions_no_update BEFORE UPDATE ON revisions BEGIN SELECT RAISE(ABORT, 'revision history is immutable'); END`)
 		return err
 	})
 }
@@ -179,7 +193,11 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 		if err != nil {
 			t.Fatalf("create Atom %s: %v", workload.Spec.Name, err)
 		}
-		createdAssignments, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", created.Metadata.ID, created.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[i]}}, time.Minute, time.Minute)
+		lease := time.Minute
+		if i == 1 {
+			lease = 300 * time.Millisecond
+		}
+		createdAssignments, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", created.Metadata.ID, created.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[i]}}, time.Minute, lease)
 		if err != nil {
 			t.Fatalf("assign Atom %s: %v", workload.Spec.Name, err)
 		}
@@ -218,7 +236,12 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil || published.Version != 1 {
 		t.Fatalf("publish web endpoint=%#v err=%v", published, err)
 	}
-	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, webEndpoint); !errors.Is(err, ErrConflict) {
+	if replay, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, webEndpoint); err != nil || replay.Version != published.Version {
+		t.Fatalf("lost-response replay=%#v err=%v", replay, err)
+	}
+	changedEndpoint := webEndpoint
+	changedEndpoint.Endpoint.OverlayAddress = changedEndpoint.Endpoint.OverlayAddress.Next()
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, changedEndpoint); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale endpoint version error=%v, want ErrConflict", err)
 	}
 	if duplicate, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 1, webEndpoint); err != nil || duplicate.Version != 1 {
@@ -238,6 +261,22 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if len(view.Peers) != 2 || view.Peers[0].NodeID == ids[2] || view.Peers[1].NodeID == ids[2] {
 		t.Fatalf("authorized peers = %#v, should exclude unrelated destination node", view.Peers)
 	}
+	webAtom, err := backend.GetAtom(ctx, assignments[1].AtomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webAtom.Spec.Artifact += "-rollout"
+	webAtom, err = backend.UpdateSpecAudited(ctx, "bond-admin", AuditActionDeploy, webAtom.Metadata.ID, webAtom.Metadata.Generation, webAtom.Metadata.ResourceVersion, webAtom.Spec)
+	if err != nil {
+		t.Fatalf("update desired web generation: %v", err)
+	}
+	rolloutView, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
+	if err != nil || len(rolloutView.Endpoints) != 1 || rolloutView.Endpoints[0].Endpoint.Identity.Generation != assignments[1].Generation {
+		t.Fatalf("healthy prior-generation endpoint view=%#v err=%v; want prior generation retained", rolloutView.Endpoints, err)
+	}
+	if _, err := backend.ListBondNetworkView(ctx, ids[1], assignments[0].AtomID, assignments[0].Generation); !errors.Is(err, ErrNodeUnauthorized) {
+		t.Fatalf("other approved node requesting source view error=%v, want ErrNodeUnauthorized", err)
+	}
 	stale := toIdentity(assignments[1])
 	stale.FencingEpoch++
 	if err := backend.WithdrawAssignmentEndpoint(ctx, ids[1], fingerprints[1], stale); !errors.Is(err, ErrConflict) {
@@ -246,11 +285,140 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err := backend.WithdrawAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1])); err != nil {
 		t.Fatalf("withdraw exact endpoint: %v", err)
 	}
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, webEndpoint); !errors.Is(err, ErrConflict) {
+		t.Fatalf("delayed stale endpoint replay after withdrawal error=%v, want ErrConflict", err)
+	}
+	if wait := time.Until(assignments[1].LeaseExpiresAt); wait > 0 {
+		time.Sleep(wait)
+	}
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), published.Version+1, webEndpoint); !errors.Is(err, ErrConflict) {
+		t.Fatalf("publish after lease expiry error=%v, want ErrConflict", err)
+	}
+	if _, err := backend.RequestAssignmentStop(ctx, "bond-admin", assignments[1].ID, assignments[1].FencingEpoch); err != nil {
+		t.Fatalf("request endpoint assignment stop: %v", err)
+	}
+	createRunning := func(name string) AssignmentRecord {
+		atom := makeAtom(name)
+		created, err := backend.CreateAtomAudited(ctx, "bond-admin", atom)
+		if err != nil {
+			t.Fatalf("create competing Atom %s: %v", name, err)
+		}
+		set, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", created.Metadata.ID, created.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[1]}}, time.Minute, time.Minute)
+		if err != nil {
+			t.Fatalf("assign competing Atom %s: %v", name, err)
+		}
+		item := set[0]
+		if _, err := backend.AcknowledgeAssignment(ctx, item.ID, ids[1], fingerprints[1], item.FencingEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backend.MarkAssignmentStarting(ctx, item.ID, ids[1], fingerprints[1], item.FencingEpoch); err != nil {
+			t.Fatal(err)
+		}
+		item, err = backend.MarkAssignmentStarted(ctx, item.ID, ids[1], fingerprints[1], item.FencingEpoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	reservationProbe := createRunning("reservation-probe")
+	probeAtom, err := backend.GetAtom(ctx, reservationProbe.AtomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeEndpoint := makeEndpoint(reservationProbe, ids[1], probeAtom.Spec.Namespace+"/"+probeAtom.Spec.Name, webEndpoint.Endpoint.OverlayAddress.String())
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(reservationProbe), 0, probeEndpoint); !errors.Is(err, ErrConflict) {
+		t.Fatalf("withdrawn endpoint IP remains reserved while assignment is stopping: %v", err)
+	}
+	stopView, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
+	if err != nil || stopView.Version <= view.Version {
+		t.Fatalf("view version after assignment transition=%d err=%v; want advance from %d", stopView.Version, err, view.Version)
+	}
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), published.Version+1, webEndpoint); !errors.Is(err, ErrConflict) {
+		t.Fatalf("publish after stop request error=%v, want ErrConflict", err)
+	}
 	view, err = backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
 	if err != nil || len(view.Endpoints) != 0 {
 		t.Fatalf("view after withdrawal=%#v err=%v, want no endpoints", view, err)
 	}
-	if _, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation+1); !errors.Is(err, ErrConflict) {
-		t.Fatalf("stale source generation view error=%v, want ErrConflict", err)
+	if _, err := backend.MarkAssignmentStopped(ctx, assignments[1].ID, ids[1], fingerprints[1], assignments[1].FencingEpoch); err != nil {
+		t.Fatalf("confirm endpoint assignment stopped: %v", err)
+	}
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(reservationProbe), 0, probeEndpoint); err != nil {
+		t.Fatalf("publish endpoint after exact old assignment stop released IP: %v", err)
+	}
+	raceA, raceB := createRunning("race-a"), createRunning("race-b")
+	raceAddress := testPrivatePrefix(prefix+"-endpoints", 1).Addr().Next().Next().Next()
+	raceStart := make(chan struct{})
+	raceResults := make(chan error, 2)
+	for _, item := range []AssignmentRecord{raceA, raceB} {
+		item := item
+		go func() {
+			<-raceStart
+			atom, readErr := backend.GetAtom(ctx, item.AtomID)
+			if readErr != nil {
+				raceResults <- readErr
+				return
+			}
+			candidate := makeEndpoint(item, ids[1], atom.Spec.Namespace+"/"+atom.Spec.Name, raceAddress.String())
+			_, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(item), 0, candidate)
+			raceResults <- err
+		}()
+	}
+	close(raceStart)
+	var raceSuccess, raceConflict int
+	for range 2 {
+		err := <-raceResults
+		if err == nil {
+			raceSuccess++
+		} else if errors.Is(err, ErrConflict) {
+			raceConflict++
+			t.Logf("same-node race rejection: %v", err)
+		} else {
+			t.Fatalf("concurrent duplicate IP publish error=%v", err)
+		}
+	}
+	if raceSuccess != 1 || raceConflict != 1 {
+		t.Fatalf("concurrent same-node IP publishes: success=%d conflict=%d; want 1 each", raceSuccess, raceConflict)
+	}
+	if _, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation+1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown source generation view error=%v, want ErrNotFound", err)
+	}
+	plain := makeAtom("plain")
+	plainCreated, err := backend.CreateAtomAudited(ctx, "bond-admin", plain)
+	if err != nil {
+		t.Fatalf("create no-Bond Atom: %v", err)
+	}
+	plainSet, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", plainCreated.Metadata.ID, plainCreated.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[0]}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatalf("assign no-Bond Atom: %v", err)
+	}
+	plainAssignment := plainSet[0]
+	if _, err := backend.AcknowledgeAssignment(ctx, plainAssignment.ID, ids[0], fingerprints[0], plainAssignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.MarkAssignmentStarting(ctx, plainAssignment.ID, ids[0], fingerprints[0], plainAssignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.MarkAssignmentStarted(ctx, plainAssignment.ID, ids[0], fingerprints[0], plainAssignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	emptyView, err := backend.ListBondNetworkView(ctx, ids[0], plainCreated.Metadata.ID, plainCreated.Metadata.Generation)
+	if err != nil || len(emptyView.Peers) != 0 || len(emptyView.Endpoints) != 0 {
+		t.Fatalf("no-Bond view=%#v err=%v; want empty sets", emptyView, err)
+	}
+	versionBonds := []domain.Bond{{Source: prefix + "/reservation-probe", Destination: prefix + "/web", Protocol: "tcp", Ports: []uint16{8080}}}
+	if err := seedBonds(ctx, reservationProbe.AtomID, versionBonds); err != nil {
+		t.Fatalf("seed view-version source Bond policy: %v", err)
+	}
+	beforeRevoke, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
+	if err != nil {
+		t.Fatalf("view before target node revocation: %v", err)
+	}
+	if err := backend.RevokeNodeAudited(ctx, "bond-admin", ids[2]); err != nil {
+		t.Fatalf("revoke approved endpoint node: %v", err)
+	}
+	afterRevoke, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
+	if err != nil || afterRevoke.Version <= beforeRevoke.Version {
+		t.Fatalf("view version after node revocation=%d err=%v; want advance from %d", afterRevoke.Version, err, beforeRevoke.Version)
 	}
 }

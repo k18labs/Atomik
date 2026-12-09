@@ -89,33 +89,38 @@ func readEtcdBondVersion(ctx context.Context, store *EtcdStore) (etcdBondNetwork
 }
 
 func listEtcdBondRecords[T any](ctx context.Context, store *EtcdStore, collection, kind string) ([]T, error) {
+	values, _, err := listEtcdBondRecordsAtRevision[T](ctx, store, collection, kind, 0)
+	return values, err
+}
+
+func listEtcdBondRecordsAtRevision[T any](ctx context.Context, store *EtcdStore, collection, kind string, requestedRevision int64) ([]T, int64, error) {
 	prefix, err := etcdCollectionPrefix(collection)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var result []T
-	var revision int64
+	revision := requestedRevision
 	startAfter := ""
 	for {
 		page, pageRevision, more, err := store.List(ctx, prefix, startAfter, revision, maxEtcdPageEntries)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if revision == 0 {
 			revision = pageRevision
 		} else if revision != pageRevision {
-			return nil, ErrEtcdReadUnstable
+			return nil, 0, ErrEtcdReadUnstable
 		}
 		for _, item := range page {
 			var value T
 			if err := decodeEtcdValue(item.Value, kind, &value); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			result = append(result, value)
 			startAfter = item.Key
 		}
 		if !more {
-			return result, nil
+			return result, revision, nil
 		}
 	}
 }
@@ -274,7 +279,7 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 	nodeKey, _ := etcdKey("nodes", nodeID)
 	fingerprintKey, _ := etcdKey("node-fingerprints", certificateFingerprint)
 	assignmentKey, _ := etcdKey("assignments", identity.AssignmentID)
-	atomKey, _ := etcdKey("atoms", identity.AtomID)
+	revisionKey, _ := etcdRevisionKey(identity.AtomID, identity.Generation)
 	endpointKey := etcdBondEndpointKey(identity.AssignmentID)
 	overlayKey := etcdBondNodeOverlayKey(nodeID)
 	metaKey := etcdBondNetworkVersionKey()
@@ -283,24 +288,28 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		if err != nil {
 			return EndpointRecord{}, err
 		}
-		values, _, err := b.store.GetMany(ctx, assignmentKey, atomKey, endpointKey, overlayKey, metaKey)
+		values, _, err := b.store.GetMany(ctx, assignmentKey, revisionKey, endpointKey, overlayKey, metaKey)
 		if err != nil {
 			return EndpointRecord{}, err
 		}
 		assignmentKV, assignmentExists := values[assignmentKey]
-		atomKV, atomExists := values[atomKey]
-		if !assignmentExists || !atomExists {
-			return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment or Atom", ErrNotFound)
+		revisionKV, revisionExists := values[revisionKey]
+		if !assignmentExists || !revisionExists {
+			return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment or generation", ErrNotFound)
 		}
 		var assignment AssignmentRecord
 		if err := decodeEtcdValue(assignmentKV.Value, "assignment", &assignment); err != nil {
 			return EndpointRecord{}, err
 		}
-		var atom domain.Atom
-		if err := decodeEtcdValue(atomKV.Value, "atom", &atom); err != nil {
+		var pinned domain.Revision
+		if err := decodeEtcdValue(revisionKV.Value, "revision", &pinned); err != nil {
 			return EndpointRecord{}, err
 		}
-		if assignment.ID != identity.AssignmentID || assignment.AtomID != identity.AtomID || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.Generation != identity.Generation || assignment.NodeID != nodeID || assignment.State != AssignmentRunning || atom.Metadata.Generation != identity.Generation || atom.Spec.ServiceIdentity() != endpoint.Endpoint.Service {
+		var pinnedSpec domain.AtomSpec
+		if err := json.Unmarshal(pinned.Spec, &pinnedSpec); err != nil {
+			return EndpointRecord{}, err
+		}
+		if assignment.ID != identity.AssignmentID || assignment.AtomID != identity.AtomID || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.Generation != identity.Generation || assignment.NodeID != nodeID || assignment.State != AssignmentRunning || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) || pinnedSpec.ServiceIdentity() != endpoint.Endpoint.Service {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment identity is stale or not running", ErrConflict)
 		}
 		overlayKV, hasOverlay := values[overlayKey]
@@ -316,18 +325,42 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		}
 		oldKV, oldExists := values[endpointKey]
 		oldVersion := int64(0)
+		var old EndpointRecord
 		if oldExists {
-			var old EndpointRecord
 			if err := decodeEtcdValue(oldKV.Value, "bond_assignment_endpoint", &old); err != nil {
 				return EndpointRecord{}, err
 			}
 			oldVersion = old.Version
-			if oldVersion == expectedVersion && endpointContentEqual(old, endpoint) {
+			if old.Ready && endpointContentEqual(old, endpoint) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 				return old, nil
 			}
 		}
 		if oldVersion != expectedVersion {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, oldVersion, expectedVersion)
+		}
+		otherEndpoints, err := listEtcdBondRecords[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint")
+		if err != nil {
+			return EndpointRecord{}, err
+		}
+		for _, other := range otherEndpoints {
+			if other.Endpoint.NodeID != nodeID || other.Endpoint.Identity.AssignmentID == identity.AssignmentID || other.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
+				continue
+			}
+			otherAssignmentKey, _ := etcdKey("assignments", other.Endpoint.Identity.AssignmentID)
+			otherData, _, otherExists, err := b.store.Get(ctx, otherAssignmentKey)
+			if err != nil {
+				return EndpointRecord{}, err
+			}
+			if !otherExists {
+				continue
+			}
+			var otherAssignment AssignmentRecord
+			if err := decodeEtcdValue(otherData, "assignment", &otherAssignment); err != nil {
+				return EndpointRecord{}, err
+			}
+			if otherAssignment.State != AssignmentStopped {
+				return EndpointRecord{}, fmt.Errorf("%w: overlay address %s is already assigned on node %s", ErrConflict, endpoint.Endpoint.OverlayAddress, nodeID)
+			}
 		}
 		global := etcdBondNetworkVersion{}
 		metaKV, metaExists := values[metaKey]
@@ -346,7 +379,7 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		if err != nil {
 			return EndpointRecord{}, err
 		}
-		comparisons := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(nodeKey), "=", nodeKV.ModRevision), clientv3.Compare(clientv3.ModRevision(fingerprintKey), "=", fingerprintKV.ModRevision), clientv3.Compare(clientv3.ModRevision(assignmentKey), "=", assignmentKV.ModRevision), clientv3.Compare(clientv3.ModRevision(atomKey), "=", atomKV.ModRevision)}
+		comparisons := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(nodeKey), "=", nodeKV.ModRevision), clientv3.Compare(clientv3.ModRevision(fingerprintKey), "=", fingerprintKV.ModRevision), clientv3.Compare(clientv3.ModRevision(assignmentKey), "=", assignmentKV.ModRevision), clientv3.Compare(clientv3.ModRevision(revisionKey), "=", revisionKV.ModRevision)}
 		comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(overlayKey), "=", overlayKV.ModRevision))
 		if metaExists {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(metaKey), "=", metaKV.ModRevision))
@@ -417,6 +450,9 @@ func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID
 		if assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.NodeID != nodeID {
 			return fmt.Errorf("%w: endpoint assignment identity is stale", ErrConflict)
 		}
+		if !current.Ready {
+			return nil
+		}
 		metaKV, metaExists := values[metaKey]
 		global := etcdBondNetworkVersion{}
 		if metaExists {
@@ -428,13 +464,20 @@ func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID
 		if err != nil {
 			return err
 		}
+		current.Ready = false
+		current.Version++
+		current.PublishedAt = time.Now().UTC()
+		endpointData, err := encodeEtcdValue("bond_assignment_endpoint", current)
+		if err != nil {
+			return err
+		}
 		comparisons := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(nodeKey), "=", nodeKV.ModRevision), clientv3.Compare(clientv3.ModRevision(fingerprintKey), "=", fingerprintKV.ModRevision), clientv3.Compare(clientv3.ModRevision(endpointKey), "=", endpointKV.ModRevision), clientv3.Compare(clientv3.ModRevision(assignmentKey), "=", assignmentKV.ModRevision)}
 		if metaExists {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(metaKey), "=", metaKV.ModRevision))
 		} else {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.Version(metaKey), "=", 0))
 		}
-		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Delete: true}, {Key: metaKey, Value: metaData}}})
+		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}})
 		if err != nil {
 			return err
 		}
@@ -455,127 +498,128 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	if err := validateNodeID(atomID); err != nil {
 		return BondNetworkView{}, err
 	}
-	for attempt := 0; attempt < 4; attempt++ {
-		requestingNode, err := b.GetNode(ctx, nodeID)
-		if err != nil {
-			return BondNetworkView{}, err
+	endpoints, revision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", 0)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	assignments, _, err := listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, b.store, "assignments", "assignment", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	revisions, _, err := listEtcdBondRecordsAtRevision[domain.Revision](ctx, b.store, "revisions", "revision", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	overlays, _, err := listEtcdBondRecordsAtRevision[NodeOverlay](ctx, b.store, "bond-node-overlays", "bond_node_overlay", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	nodeByID, overlayByID, assignmentByID := map[string]NodeRecord{}, map[string]NodeOverlay{}, map[string]AssignmentRecord{}
+	for _, node := range nodes {
+		nodeByID[node.ID] = node
+	}
+	for _, overlay := range overlays {
+		overlayByID[overlay.NodeID] = overlay
+	}
+	for _, assignment := range assignments {
+		assignmentByID[assignment.ID] = assignment
+	}
+	requester, exists := nodeByID[nodeID]
+	if !exists || requester.Status != NodeStatusApproved {
+		return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	var sourceRevision *domain.Revision
+	for i := range revisions {
+		if revisions[i].AtomID == atomID && revisions[i].Number == generation {
+			sourceRevision = &revisions[i]
+			break
 		}
-		if requestingNode.Status != NodeStatusApproved {
-			return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	if sourceRevision == nil {
+		return BondNetworkView{}, fmt.Errorf("%w: revision %s/%d", ErrNotFound, atomID, generation)
+	}
+	var sourceSpec domain.AtomSpec
+	if err := json.Unmarshal(sourceRevision.Spec, &sourceSpec); err != nil {
+		return BondNetworkView{}, fmt.Errorf("decode pinned Atom generation: %w", err)
+	}
+	owned := false
+	for _, assignment := range assignments {
+		if assignment.NodeID == nodeID && assignment.AtomID == atomID && assignment.Generation == generation && assignmentEligibleForBondNetwork(assignment, time.Now().UTC()) {
+			owned = true
+			break
 		}
-		source, err := b.GetAtom(ctx, atomID)
-		if err != nil {
-			return BondNetworkView{}, err
+	}
+	if !owned {
+		return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	view := BondNetworkView{Version: revision, Peers: []NodeOverlay{}, Endpoints: []EndpointRecord{}}
+	destinations := make(map[domain.ServiceIdentity]struct{})
+	for _, bond := range sourceSpec.Network.Bonds {
+		destination, _, validationErr := bond.ValidateFor(sourceSpec.ServiceIdentity())
+		if validationErr != nil {
+			return BondNetworkView{}, fmt.Errorf("%w: invalid stored Bond policy: %s", ErrInvalid, validationErr)
 		}
-		if source.Metadata.Generation != generation {
-			return BondNetworkView{}, fmt.Errorf("%w: source Atom generation changed", ErrConflict)
-		}
-		before, _, _, err := readEtcdBondVersion(ctx, b.store)
-		if err != nil {
-			return BondNetworkView{}, err
-		}
-		view := BondNetworkView{Version: before.Version, Peers: []NodeOverlay{}, Endpoints: []EndpointRecord{}}
-		destinations := make(map[domain.ServiceIdentity]struct{})
-		for _, bond := range source.Spec.Network.Bonds {
-			destination, _, validationErr := bond.ValidateFor(source.Spec.ServiceIdentity())
-			if validationErr != nil {
-				return BondNetworkView{}, fmt.Errorf("%w: invalid stored Bond policy: %s", ErrInvalid, validationErr)
-			}
-			destinations[destination] = struct{}{}
-		}
-		endpoints, err := listEtcdBondRecords[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint")
-		if err != nil {
-			if errors.Is(err, ErrEtcdReadUnstable) {
-				continue
-			}
-			return BondNetworkView{}, err
-		}
-		peerIDs := map[string]struct{}{nodeID: {}}
-		peerOverlays := make(map[string]NodeOverlay)
-		for _, endpoint := range endpoints {
-			identity := endpoint.Endpoint.Identity
-			if !endpoint.Ready {
-				continue
-			}
-			assignment, err := b.GetAssignment(ctx, identity.AssignmentID)
-			if err != nil {
-				continue
-			}
-			if assignment.State != AssignmentRunning || assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch {
-				continue
-			}
-			destination, err := b.GetAtom(ctx, assignment.AtomID)
-			if err != nil || destination.Metadata.Generation != assignment.Generation {
-				continue
-			}
-			if _, allowed := destinations[destination.Spec.ServiceIdentity()]; !allowed {
-				continue
-			}
-			targetNode, err := b.GetNode(ctx, endpoint.Endpoint.NodeID)
-			if err != nil || targetNode.Status != NodeStatusApproved {
-				continue
-			}
-			peerKey := etcdBondNodeOverlayKey(endpoint.Endpoint.NodeID)
-			peerRaw, _, peerExists, err := b.store.Get(ctx, peerKey)
-			if err != nil {
-				return BondNetworkView{}, err
-			}
-			if !peerExists {
-				continue
-			}
-			var targetOverlay NodeOverlay
-			if err := decodeEtcdValue(peerRaw, "bond_node_overlay", &targetOverlay); err != nil {
-				return BondNetworkView{}, err
-			}
-			if !addressInOverlay(targetOverlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
-				continue
-			}
-			peerOverlays[endpoint.Endpoint.NodeID] = targetOverlay
-			view.Endpoints = append(view.Endpoints, endpoint)
-			peerIDs[endpoint.Endpoint.NodeID] = struct{}{}
-		}
-		for peerID := range peerIDs {
-			if peerOverlay, exists := peerOverlays[peerID]; exists {
-				view.Peers = append(view.Peers, peerOverlay)
-				continue
-			}
-			key := etcdBondNodeOverlayKey(peerID)
-			raw, _, exists, err := b.store.Get(ctx, key)
-			if err != nil {
-				return BondNetworkView{}, err
-			}
-			if !exists {
-				continue
-			}
-			var peer NodeOverlay
-			if err := decodeEtcdValue(raw, "bond_node_overlay", &peer); err != nil {
-				return BondNetworkView{}, err
-			}
-			if peer.NodeID == peerID {
-				view.Peers = append(view.Peers, peer)
-			}
-		}
-		after, _, _, err := readEtcdBondVersion(ctx, b.store)
-		if err != nil {
-			return BondNetworkView{}, err
-		}
-		if before.Version != after.Version {
-			continue
-		}
-		sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].NodeID < view.Peers[j].NodeID })
-		sort.Slice(view.Endpoints, func(i, j int) bool {
-			a, c := view.Endpoints[i].Endpoint, view.Endpoints[j].Endpoint
-			if a.Service != c.Service {
-				return a.Service.String() < c.Service.String()
-			}
-			if a.Identity.Replica != c.Identity.Replica {
-				return a.Identity.Replica < c.Identity.Replica
-			}
-			return a.Identity.AssignmentID < c.Identity.AssignmentID
-		})
+		destinations[destination] = struct{}{}
+	}
+	if len(destinations) == 0 {
 		return view, nil
 	}
-	return BondNetworkView{}, ErrEtcdReadUnstable
+	peerIDs := map[string]struct{}{nodeID: {}}
+	for _, endpoint := range endpoints {
+		if !endpoint.Ready {
+			continue
+		}
+		identity := endpoint.Endpoint.Identity
+		assignment, ok := assignmentByID[identity.AssignmentID]
+		if !ok || assignment.State != AssignmentRunning || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) || assignment.NodeID != endpoint.Endpoint.NodeID || assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch {
+			continue
+		}
+		destinationService := domain.ServiceIdentity{}
+		for i := range revisions {
+			if revisions[i].AtomID == assignment.AtomID && revisions[i].Number == assignment.Generation {
+				var spec domain.AtomSpec
+				if err := json.Unmarshal(revisions[i].Spec, &spec); err != nil {
+					return BondNetworkView{}, err
+				}
+				destinationService = spec.ServiceIdentity()
+				break
+			}
+		}
+		if _, ok := destinations[destinationService]; !ok {
+			continue
+		}
+		targetNode, ok := nodeByID[endpoint.Endpoint.NodeID]
+		if !ok || targetNode.Status != NodeStatusApproved {
+			continue
+		}
+		overlay, ok := overlayByID[endpoint.Endpoint.NodeID]
+		if !ok || !addressInOverlay(overlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
+			continue
+		}
+		view.Endpoints = append(view.Endpoints, endpoint)
+		peerIDs[endpoint.Endpoint.NodeID] = struct{}{}
+	}
+	for peerID := range peerIDs {
+		if overlay, ok := overlayByID[peerID]; ok {
+			view.Peers = append(view.Peers, overlay)
+		}
+	}
+	sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].NodeID < view.Peers[j].NodeID })
+	sort.Slice(view.Endpoints, func(i, j int) bool {
+		a, c := view.Endpoints[i].Endpoint, view.Endpoints[j].Endpoint
+		if a.Service != c.Service {
+			return a.Service.String() < c.Service.String()
+		}
+		if a.Identity.Replica != c.Identity.Replica {
+			return a.Identity.Replica < c.Identity.Replica
+		}
+		return a.Identity.AssignmentID < c.Identity.AssignmentID
+	})
+	return view, nil
 }
 
 func validateNodeOverlay(overlay NodeOverlay) error {
@@ -617,6 +661,56 @@ func addressInOverlay(prefix netip.Prefix, address netip.Addr) bool {
 
 func endpointContentEqual(a, b EndpointRecord) bool {
 	return a.Endpoint == b.Endpoint && a.Ready == b.Ready
+}
+
+func assignmentEligibleForBondNetwork(item AssignmentRecord, now time.Time) bool {
+	return (item.State == AssignmentProposed || item.State == AssignmentAcknowledged || item.State == AssignmentStarting || item.State == AssignmentRunning) && item.StopRequestedAt == nil && now.Before(item.LeaseExpiresAt)
+}
+
+func atomSpecAtRevision(ctx context.Context, tx *sql.Tx, atomID string, generation int64) (domain.AtomSpec, error) {
+	revision, err := scanRevision(tx.QueryRowContext(ctx, revisionSelect+` WHERE atom_id=? AND number=?`, atomID, generation))
+	if err != nil {
+		return domain.AtomSpec{}, err
+	}
+	var spec domain.AtomSpec
+	if err := json.Unmarshal(revision.Spec, &spec); err != nil {
+		return domain.AtomSpec{}, fmt.Errorf("decode pinned Atom generation: %w", err)
+	}
+	return spec, nil
+}
+
+func atomServiceAtRevision(ctx context.Context, tx *sql.Tx, atomID string, generation int64) (domain.ServiceIdentity, error) {
+	spec, err := atomSpecAtRevision(ctx, tx, atomID, generation)
+	if err != nil {
+		return domain.ServiceIdentity{}, err
+	}
+	return spec.ServiceIdentity(), nil
+}
+
+func sourceAssignmentExistsTx(ctx context.Context, tx *sql.Tx, nodeID, atomID string, generation int64) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM assignments WHERE target_node_id=? AND atom_id=? AND generation=? AND state IN ('proposed','acknowledged','starting','running') ORDER BY id`, nodeID, atomID, generation)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	now := time.Now().UTC()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		item, err := scanAssignment(tx.QueryRowContext(ctx, assignmentSelect+` WHERE id=?`, id))
+		if err != nil {
+			return false, err
+		}
+		if assignmentEligibleForBondNetwork(item, now) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func (s *Store) PublishNodeOverlay(ctx context.Context, nodeID, certificateFingerprint string, expectedVersion int64, overlay NodeOverlay) (NodeOverlay, error) {
@@ -777,20 +871,21 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	var atomID string
 	var replica int
 	var fencingEpoch, generation int64
-	var assignmentNode, assignmentState string
-	err = tx.QueryRowContext(ctx, `SELECT atom_id,replica_index,fencing_epoch,generation,target_node_id,state FROM assignments WHERE id=?`, identity.AssignmentID).Scan(&atomID, &replica, &fencingEpoch, &generation, &assignmentNode, &assignmentState)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (atomID != identity.AtomID || replica != identity.Replica || fencingEpoch != identity.FencingEpoch || generation != identity.Generation || assignmentNode != nodeID || assignmentState != string(AssignmentRunning)) {
+	var assignmentNode, assignmentState, stopRequestedAt string
+	var leaseExpiresAt string
+	err = tx.QueryRowContext(ctx, `SELECT atom_id,replica_index,fencing_epoch,generation,target_node_id,state,stop_requested_at,lease_expires_at FROM assignments WHERE id=?`, identity.AssignmentID).Scan(&atomID, &replica, &fencingEpoch, &generation, &assignmentNode, &assignmentState, &stopRequestedAt, &leaseExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (atomID != identity.AtomID || replica != identity.Replica || fencingEpoch != identity.FencingEpoch || generation != identity.Generation || assignmentNode != nodeID || assignmentState != string(AssignmentRunning) || stopRequestedAt != "" || leaseExpiresAt <= timestamp(time.Now().UTC())) {
 		return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment identity is stale or not running", ErrConflict)
 	}
 	if err != nil {
 		return EndpointRecord{}, fmt.Errorf("read endpoint assignment: %w", err)
 	}
-	atom, err := scanAtom(tx.QueryRowContext(ctx, atomSelect+` WHERE id=?`, atomID))
+	service, err := atomServiceAtRevision(ctx, tx, atomID, generation)
 	if err != nil {
 		return EndpointRecord{}, err
 	}
-	if atom.Metadata.Generation != generation || atom.Spec.ServiceIdentity() != endpoint.Endpoint.Service {
-		return EndpointRecord{}, fmt.Errorf("%w: endpoint service or generation does not match its Atom", ErrConflict)
+	if service != endpoint.Endpoint.Service {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint service does not match its pinned Atom generation", ErrConflict)
 	}
 	var oldRaw []byte
 	var oldVersion int64
@@ -802,17 +897,20 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	if !exists {
 		oldVersion = 0
 	}
-	if oldVersion != expectedVersion {
-		return EndpointRecord{}, fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, oldVersion, expectedVersion)
-	}
+	var old EndpointRecord
 	if exists {
-		var old EndpointRecord
 		if err := json.Unmarshal(oldRaw, &old); err != nil {
 			return EndpointRecord{}, fmt.Errorf("decode existing endpoint: %w", err)
 		}
-		if endpointContentEqual(old, endpoint) {
+		if old.Ready && endpointContentEqual(old, endpoint) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 			return old, nil
 		}
+	}
+	if oldVersion != expectedVersion {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, oldVersion, expectedVersion)
+	}
+	if err := ensureEndpointAddressAvailableTx(ctx, tx, nodeID, endpoint.Endpoint.OverlayAddress, identity.AssignmentID); err != nil {
+		return EndpointRecord{}, err
 	}
 	now := time.Now().UTC()
 	result := endpoint
@@ -832,6 +930,29 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 		return EndpointRecord{}, err
 	}
 	return result, nil
+}
+
+func ensureEndpointAddressAvailableTx(ctx context.Context, tx *sql.Tx, nodeID string, address netip.Addr, exceptAssignmentID string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT e.assignment_id,e.endpoint_json FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id WHERE e.node_id=? AND e.assignment_id<>? AND a.state!='stopped'`, nodeID, exceptAssignmentID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var assignmentID string
+		var raw []byte
+		if err := rows.Scan(&assignmentID, &raw); err != nil {
+			return err
+		}
+		var current EndpointRecord
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("decode endpoint address owner %s: %w", assignmentID, err)
+		}
+		if current.Endpoint.OverlayAddress == address {
+			return fmt.Errorf("%w: overlay address %s is already assigned on node %s", ErrConflict, address, nodeID)
+		}
+	}
+	return rows.Err()
 }
 
 func (s *Store) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity) error {
@@ -869,7 +990,25 @@ func (s *Store) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certific
 	if atomID != identity.AtomID || generation != identity.Generation || replica != identity.Replica || fencingEpoch != identity.FencingEpoch || endpointNode != nodeID {
 		return fmt.Errorf("%w: endpoint withdrawal identity is stale", ErrConflict)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM bond_assignment_endpoints WHERE assignment_id=? AND node_id=? AND atom_id=? AND generation=? AND replica_index=? AND fencing_epoch=?`, identity.AssignmentID, nodeID, identity.AtomID, identity.Generation, identity.Replica, identity.FencingEpoch); err != nil {
+	var raw []byte
+	var currentVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT endpoint_json,version FROM bond_assignment_endpoints WHERE assignment_id=?`, identity.AssignmentID).Scan(&raw, &currentVersion); err != nil {
+		return err
+	}
+	var tombstone EndpointRecord
+	if err := json.Unmarshal(raw, &tombstone); err != nil {
+		return err
+	}
+	if !tombstone.Ready {
+		return nil
+	}
+	tombstone.Ready = false
+	tombstone.Version, tombstone.PublishedAt = currentVersion+1, time.Now().UTC()
+	data, err := json.Marshal(tombstone)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE bond_assignment_endpoints SET version=?,ready=0,endpoint_json=?,published_at=? WHERE assignment_id=? AND node_id=? AND atom_id=? AND generation=? AND replica_index=? AND fencing_epoch=?`, tombstone.Version, data, timestamp(tombstone.PublishedAt), identity.AssignmentID, nodeID, identity.AtomID, identity.Generation, identity.Replica, identity.FencingEpoch); err != nil {
 		return err
 	}
 	if err := bumpBondNetworkVersion(ctx, tx); err != nil {
@@ -899,12 +1038,16 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 	} else if err != nil {
 		return BondNetworkView{}, err
 	}
-	atom, err := scanAtom(tx.QueryRowContext(ctx, atomSelect+` WHERE id=?`, atomID))
+	sourceSpec, err := atomSpecAtRevision(ctx, tx, atomID, generation)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
-	if atom.Metadata.Generation != generation {
-		return BondNetworkView{}, fmt.Errorf("%w: source Atom generation changed", ErrConflict)
+	owned, err := sourceAssignmentExistsTx(ctx, tx, nodeID, atomID, generation)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	if !owned {
+		return BondNetworkView{}, ErrNodeUnauthorized
 	}
 	var version int64
 	if err := tx.QueryRowContext(ctx, `SELECT version FROM bond_network_meta WHERE id=1`).Scan(&version); err != nil {
@@ -912,8 +1055,8 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 	}
 	view := BondNetworkView{Version: version, Peers: []NodeOverlay{}, Endpoints: []EndpointRecord{}}
 	destinations := make(map[domain.ServiceIdentity]struct{})
-	source := atom.Spec.ServiceIdentity()
-	for _, bond := range atom.Spec.Network.Bonds {
+	source := sourceSpec.ServiceIdentity()
+	for _, bond := range sourceSpec.Network.Bonds {
 		destination, _, validationErr := bond.ValidateFor(source)
 		if validationErr != nil {
 			return BondNetworkView{}, fmt.Errorf("%w: invalid stored Bond policy: %s", ErrInvalid, validationErr)
@@ -923,21 +1066,22 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 	if len(destinations) == 0 {
 		return view, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.endpoint_json,e.node_id,e.atom_id,e.generation,e.replica_index,e.fencing_epoch,a.atom_id,a.generation,a.replica_index,a.fencing_epoch,a.target_node_id FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id JOIN enrolled_nodes n ON n.id=e.node_id WHERE e.ready=1 AND a.state='running' AND n.status='approved' ORDER BY e.atom_id,e.replica_index`)
+	now := timestamp(time.Now().UTC())
+	rows, err := tx.QueryContext(ctx, `SELECT e.assignment_id,e.endpoint_json,e.node_id,e.atom_id,e.generation,e.replica_index,e.fencing_epoch,a.id,a.atom_id,a.generation,a.replica_index,a.fencing_epoch,a.target_node_id FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id JOIN enrolled_nodes n ON n.id=e.node_id WHERE e.ready=1 AND a.state='running' AND a.stop_requested_at='' AND a.lease_expires_at>? AND n.status='approved' ORDER BY e.atom_id,e.replica_index`, now)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
 	peerIDs := map[string]struct{}{nodeID: {}}
 	for rows.Next() {
 		var raw []byte
-		var publishedNode, publishedAtom string
+		var publishedAssignment, publishedNode, publishedAtom string
 		var publishedGeneration int64
 		var replica int
 		var fencingEpoch int64
-		var assignmentAtom, assignmentNode string
+		var assignmentID, assignmentAtom, assignmentNode string
 		var assignmentGeneration, assignmentEpoch int64
 		var assignmentReplica int
-		if err := rows.Scan(&raw, &publishedNode, &publishedAtom, &publishedGeneration, &replica, &fencingEpoch, &assignmentAtom, &assignmentGeneration, &assignmentReplica, &assignmentEpoch, &assignmentNode); err != nil {
+		if err := rows.Scan(&publishedAssignment, &raw, &publishedNode, &publishedAtom, &publishedGeneration, &replica, &fencingEpoch, &assignmentID, &assignmentAtom, &assignmentGeneration, &assignmentReplica, &assignmentEpoch, &assignmentNode); err != nil {
 			_ = rows.Close()
 			return BondNetworkView{}, err
 		}
@@ -946,11 +1090,11 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 			_ = rows.Close()
 			return BondNetworkView{}, err
 		}
-		if assignmentAtom != publishedAtom || assignmentGeneration != publishedGeneration || assignmentReplica != replica || assignmentEpoch != fencingEpoch || assignmentNode != publishedNode || record.Endpoint.Identity.AtomID != publishedAtom || record.Endpoint.Identity.Generation != publishedGeneration || record.Endpoint.Identity.Replica != replica || record.Endpoint.Identity.FencingEpoch != fencingEpoch {
+		if assignmentID != publishedAssignment || assignmentAtom != publishedAtom || assignmentGeneration != publishedGeneration || assignmentReplica != replica || assignmentEpoch != fencingEpoch || assignmentNode != publishedNode || record.Endpoint.Identity.AssignmentID != publishedAssignment || record.Endpoint.Identity.AtomID != publishedAtom || record.Endpoint.Identity.Generation != publishedGeneration || record.Endpoint.Identity.Replica != replica || record.Endpoint.Identity.FencingEpoch != fencingEpoch || record.Endpoint.NodeID != publishedNode {
 			_ = rows.Close()
 			return BondNetworkView{}, fmt.Errorf("%w: stored endpoint identity does not match assignment", ErrInvalid)
 		}
-		destinationAtom, lookupErr := scanAtom(tx.QueryRowContext(ctx, atomSelect+` WHERE id=?`, publishedAtom))
+		destinationService, lookupErr := atomServiceAtRevision(ctx, tx, publishedAtom, publishedGeneration)
 		if errors.Is(lookupErr, sql.ErrNoRows) {
 			continue
 		}
@@ -958,10 +1102,10 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 			_ = rows.Close()
 			return BondNetworkView{}, lookupErr
 		}
-		if destinationAtom.Metadata.Generation != publishedGeneration {
+		if record.Endpoint.Service != destinationService {
 			continue
 		}
-		if _, authorized := destinations[destinationAtom.Spec.ServiceIdentity()]; !authorized {
+		if _, authorized := destinations[destinationService]; !authorized {
 			continue
 		}
 		destinationOverlay, overlayExists, overlayErr := getNodeOverlayTx(ctx, tx, publishedNode)

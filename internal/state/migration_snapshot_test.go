@@ -114,7 +114,7 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if snapshot.Digest == "" {
 		t.Fatal("snapshot digest is empty")
 	}
-	if snapshot.BondNetworkVersion != 2 || len(snapshot.NodeOverlays) != 1 || len(snapshot.BondEndpoints) != 1 {
+	if snapshot.BondNetworkVersion < 2 || len(snapshot.NodeOverlays) != 1 || len(snapshot.BondEndpoints) != 1 {
 		t.Fatalf("snapshot Bond network state version=%d overlays=%#v endpoints=%#v", snapshot.BondNetworkVersion, snapshot.NodeOverlays, snapshot.BondEndpoints)
 	}
 	plan, err := buildEtcdMigrationPlan(snapshot, snapshot.Digest)

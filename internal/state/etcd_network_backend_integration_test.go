@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -53,7 +54,30 @@ func TestEtcdBondNetworkBackendConformance(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		ok, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", revision)}, Then: []EtcdMutation{{Key: key, Value: encoded}}})
+		revisionKey, err := etcdRevisionKey(atomID, atom.Metadata.Generation)
+		if err != nil {
+			return err
+		}
+		revisionRaw, revisionMod, revisionExists, err := store.Get(ctx, revisionKey)
+		if err != nil {
+			return err
+		}
+		if !revisionExists {
+			return ErrNotFound
+		}
+		var pinned domain.Revision
+		if err := decodeEtcdValue(revisionRaw, "revision", &pinned); err != nil {
+			return err
+		}
+		pinned.Spec, err = json.Marshal(atom.Spec)
+		if err != nil {
+			return err
+		}
+		pinnedData, err := encodeEtcdValue("revision", pinned)
+		if err != nil {
+			return err
+		}
+		ok, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", revision), clientv3.Compare(clientv3.ModRevision(revisionKey), "=", revisionMod)}, Then: []EtcdMutation{{Key: key, Value: encoded}, {Key: revisionKey, Value: pinnedData}}})
 		if err != nil {
 			return err
 		}

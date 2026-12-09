@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 11
+const schemaVersion = 12
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -427,6 +427,19 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("create Bond network state schema: %w", err)
+				}
+			}
+		}
+		if current < 12 {
+			for _, q := range []string{
+				`CREATE TRIGGER bond_network_atoms_invalidate AFTER UPDATE ON atoms BEGIN UPDATE bond_network_meta SET version=version+1 WHERE id=1; END`,
+				`CREATE TRIGGER bond_network_assignments_insert_invalidate AFTER INSERT ON assignments BEGIN UPDATE bond_network_meta SET version=version+1 WHERE id=1; END`,
+				`CREATE TRIGGER bond_network_assignments_update_invalidate AFTER UPDATE ON assignments BEGIN UPDATE bond_network_meta SET version=version+1 WHERE id=1; END`,
+				`CREATE TRIGGER bond_network_nodes_insert_invalidate AFTER INSERT ON enrolled_nodes BEGIN UPDATE bond_network_meta SET version=version+1 WHERE id=1; END`,
+				`CREATE TRIGGER bond_network_nodes_update_invalidate AFTER UPDATE ON enrolled_nodes BEGIN UPDATE bond_network_meta SET version=version+1 WHERE id=1; END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("create Bond network invalidation triggers: %w", err)
 				}
 			}
 		}

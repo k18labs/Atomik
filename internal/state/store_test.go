@@ -191,8 +191,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 11 {
-		t.Fatalf("schema version=%d err=%v, want 11", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
+		t.Fatalf("schema version=%d err=%v, want 12", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {
@@ -270,7 +270,7 @@ func TestSystemRollbackClearsGenerationScopedRetryAndRolloutState(t *testing.T) 
 
 func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	store, path := openTestStore(t)
-	for _, statement := range []string{`DROP TRIGGER bond_node_overlays_no_delete`, `DROP INDEX bond_assignment_endpoints_atom_ready`, `DROP TABLE bond_assignment_endpoints`, `DROP TABLE bond_node_overlays`, `DROP TABLE bond_network_meta`, `DROP TRIGGER agent_recovery_decisions_no_update`, `DROP TRIGGER agent_recovery_decisions_no_delete`, `DROP INDEX agent_recovery_decisions_node_sequence`, `DROP INDEX agent_recovery_decisions_sequence`, `DROP TABLE agent_recovery_decisions`, `DROP TABLE assignment_events`, `DROP TABLE assignments`, `DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DROP TRIGGER node_admin_events_no_update`, `DROP TRIGGER node_admin_events_no_delete`, `DROP INDEX node_admin_events_sequence`, `DROP TABLE node_admin_events`, `DROP INDEX enrolled_nodes_status_id`, `DROP TABLE enrolled_nodes`, `DELETE FROM schema_migrations WHERE version>=4`} {
+	for _, statement := range []string{`DROP TRIGGER bond_network_atoms_invalidate`, `DROP TRIGGER bond_network_assignments_insert_invalidate`, `DROP TRIGGER bond_network_assignments_update_invalidate`, `DROP TRIGGER bond_network_nodes_insert_invalidate`, `DROP TRIGGER bond_network_nodes_update_invalidate`, `DROP TRIGGER bond_node_overlays_no_delete`, `DROP INDEX bond_assignment_endpoints_atom_ready`, `DROP TABLE bond_assignment_endpoints`, `DROP TABLE bond_node_overlays`, `DROP TABLE bond_network_meta`, `DROP TRIGGER agent_recovery_decisions_no_update`, `DROP TRIGGER agent_recovery_decisions_no_delete`, `DROP INDEX agent_recovery_decisions_node_sequence`, `DROP INDEX agent_recovery_decisions_sequence`, `DROP TABLE agent_recovery_decisions`, `DROP TABLE assignment_events`, `DROP TABLE assignments`, `DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DROP TRIGGER node_admin_events_no_update`, `DROP TRIGGER node_admin_events_no_delete`, `DROP INDEX node_admin_events_sequence`, `DROP TABLE node_admin_events`, `DROP INDEX enrolled_nodes_status_id`, `DROP TABLE enrolled_nodes`, `DELETE FROM schema_migrations WHERE version>=4`} {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
@@ -287,8 +287,8 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 11 {
-		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 11", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
+		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 12", version, err)
 	}
 	for _, object := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
 		kind := "table"
@@ -304,7 +304,7 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 
 func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
 	store, path := openTestStore(t)
-	for _, statement := range []string{`DROP TRIGGER bond_node_overlays_no_delete`, `DROP INDEX bond_assignment_endpoints_atom_ready`, `DROP TABLE bond_assignment_endpoints`, `DROP TABLE bond_node_overlays`, `DROP TABLE bond_network_meta`, `DROP TRIGGER agent_recovery_decisions_no_update`, `DROP TRIGGER agent_recovery_decisions_no_delete`, `DROP INDEX agent_recovery_decisions_node_sequence`, `DROP INDEX agent_recovery_decisions_sequence`, `DROP TABLE agent_recovery_decisions`, `DROP TABLE assignment_events`, `DROP TABLE assignments`, `DELETE FROM schema_migrations WHERE version>=7`} {
+	for _, statement := range []string{`DROP TRIGGER bond_network_atoms_invalidate`, `DROP TRIGGER bond_network_assignments_insert_invalidate`, `DROP TRIGGER bond_network_assignments_update_invalidate`, `DROP TRIGGER bond_network_nodes_insert_invalidate`, `DROP TRIGGER bond_network_nodes_update_invalidate`, `DROP TRIGGER bond_node_overlays_no_delete`, `DROP INDEX bond_assignment_endpoints_atom_ready`, `DROP TABLE bond_assignment_endpoints`, `DROP TABLE bond_node_overlays`, `DROP TABLE bond_network_meta`, `DROP TRIGGER agent_recovery_decisions_no_update`, `DROP TRIGGER agent_recovery_decisions_no_delete`, `DROP INDEX agent_recovery_decisions_node_sequence`, `DROP INDEX agent_recovery_decisions_sequence`, `DROP TABLE agent_recovery_decisions`, `DROP TABLE assignment_events`, `DROP TABLE assignments`, `DELETE FROM schema_migrations WHERE version>=7`} {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
@@ -321,8 +321,8 @@ func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 11 {
-		t.Fatalf("schema version=%d err=%v, want 11", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
+		t.Fatalf("schema version=%d err=%v, want 12", version, err)
 	}
 	for _, object := range []struct{ name, kind string }{
 		{"assignments", "table"}, {"assignments_one_unresolved_replica", "index"}, {"assignments_node_state", "index"}, {"assignments_atom_replica_epoch", "index"},
