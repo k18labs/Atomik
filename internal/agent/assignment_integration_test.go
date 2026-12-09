@@ -11,7 +11,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -164,23 +166,54 @@ func TestAssignmentWorkerEndToEndMTLSRecoveryAndStop(t *testing.T) {
 		t.Fatalf("stale transition changed assignment state=%#v err=%v", item, err)
 	}
 
-	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch); err != nil {
-		t.Fatal(err)
+	// Simulate a partition after the agent's local lease deadline passes. The
+	// agent must stop its process, but the control plane must keep the reservation
+	// until that node can confirm the stop; a missed lease alone is not takeover proof.
+	processKey := assignmentKey(assignment.ID, assignment.FencingEpoch)
+	secondWorker.processes[processKey].leaseExpires = time.Now().Add(-time.Second)
+	processHandle := secondWorker.processes[processKey].handle
+	originalTransport := client.http.Transport
+	client.http.Transport = unavailableRoundTripper{}
+	if err := secondWorker.Reconcile(ctx); err == nil {
+		t.Fatal("expected control-plane partition error")
 	}
-	if err := secondWorker.Reconcile(ctx); err != nil {
-		t.Fatalf("stop and confirm recovered process: %v", err)
+	processStatus, inspectErr := secondRuntime.Inspect(ctx, processHandle)
+	if inspectErr != nil || processStatus.State != native.ProcessExited || secondWorker.processes[processKey] == nil || !secondWorker.processes[processKey].stopped {
+		t.Fatalf("partition did not stop and retain local process state: status=%#v inspect_err=%v processes=%#v", processStatus, inspectErr, secondWorker.processes)
 	}
 	item, err = store.GetAssignment(ctx, assignment.ID)
-	if err != nil || item.State != state.AssignmentStopped {
-		t.Fatalf("assignment after confirmed stop=%#v err=%v", item, err)
+	if err != nil || item.State != state.AssignmentRunning {
+		t.Fatalf("partition released assignment without remote stop confirmation: item=%#v err=%v", item, err)
 	}
 	unresolved, err := store.ListAssignmentsForNode(ctx, "node-a", 10, 0)
+	if err != nil || len(unresolved) != 1 {
+		t.Fatalf("partition released reservation: assignments=%#v err=%v", unresolved, err)
+	}
+	if _, err := store.CreateAssignmentSet(ctx, "operator-1", atom.Metadata.ID, atom.Metadata.Generation, []state.AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); err == nil {
+		t.Fatal("expired partitioned assignment allowed duplicate replica takeover")
+	}
+	client.http.Transport = originalTransport
+	if err := secondWorker.Reconcile(ctx); err != nil {
+		t.Fatalf("confirm local stop after control-plane recovery: %v", err)
+	}
+
+	item, err = store.GetAssignment(ctx, assignment.ID)
+	if err != nil || item.State != state.AssignmentStopped {
+		t.Fatalf("assignment after partition recovery and confirmed stop=%#v err=%v", item, err)
+	}
+	unresolved, err = store.ListAssignmentsForNode(ctx, "node-a", 10, 0)
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("reservation after confirmed stop=%#v err=%v", unresolved, err)
 	}
 	if len(firstWorker.processes) != 1 || len(secondWorker.processes) != 0 {
 		t.Fatalf("duplicate or unreconciled worker state: first=%d second=%d", len(firstWorker.processes), len(secondWorker.processes))
 	}
+}
+
+type unavailableRoundTripper struct{}
+
+func (unavailableRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("simulated control-plane partition")
 }
 
 func writeAgentIdentity(t *testing.T, dir string) (tls.Certificate, *x509.Certificate, string, string) {
