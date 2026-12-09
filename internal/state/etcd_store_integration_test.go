@@ -15,6 +15,9 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -24,10 +27,11 @@ import (
 )
 
 const (
-	etcdIntegrationEndpointsEnv = "ATOMIK_ETCD_INTEGRATION_ENDPOINTS"
-	etcdIntegrationCAEnv        = "ATOMIK_ETCD_INTEGRATION_CA"
-	etcdIntegrationCertEnv      = "ATOMIK_ETCD_INTEGRATION_CERT"
-	etcdIntegrationKeyEnv       = "ATOMIK_ETCD_INTEGRATION_KEY"
+	etcdIntegrationEndpointsEnv  = "ATOMIK_ETCD_INTEGRATION_ENDPOINTS"
+	etcdIntegrationCAEnv         = "ATOMIK_ETCD_INTEGRATION_CA"
+	etcdIntegrationCertEnv       = "ATOMIK_ETCD_INTEGRATION_CERT"
+	etcdIntegrationKeyEnv        = "ATOMIK_ETCD_INTEGRATION_KEY"
+	etcdIntegrationQuorumLossEnv = "ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS"
 )
 
 func TestEtcdStoreRealQuorum(t *testing.T) {
@@ -306,6 +310,88 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 			t.Fatalf("reconciled value=%q exists=%v err=%v", value, exists, err)
 		}
 	})
+
+	t.Run("linearizable operations fail closed without a quorum", func(t *testing.T) {
+		if os.Getenv(etcdIntegrationQuorumLossEnv) != "1" {
+			t.Skipf("set %s=1 to stop and restart two local fixture members", etcdIntegrationQuorumLossEnv)
+		}
+
+		// Register recovery before stopping members so every failure path restores
+		// the fixture before the outer suite continues or exits.
+		restored := false
+		restore := func() error {
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer restoreCancel()
+			if err := etcdIntegrationCompose(restoreCtx, "up", "-d", "--wait", "--wait-timeout", "75", "etcd2", "etcd3"); err != nil {
+				return fmt.Errorf("restart etcd quorum members: %w", err)
+			}
+			if err := store.Ping(restoreCtx); err != nil {
+				return fmt.Errorf("linearizable ping after quorum recovery: %w", err)
+			}
+			return nil
+		}
+		t.Cleanup(func() {
+			if restored {
+				return
+			}
+			if err := restore(); err != nil {
+				t.Errorf("restore fixture quorum during cleanup: %v", err)
+			}
+		})
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		stopErr := etcdIntegrationCompose(stopCtx, "stop", "-t", "1", "etcd2", "etcd3")
+		stopCancel()
+		if stopErr != nil {
+			t.Fatalf("stop two etcd members: %v", stopErr)
+		}
+
+		collection := etcdIntegrationCollection(t)
+		key, err := etcdKey(collection, "must-not-commit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		readCtx, readCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		_, _, _, readErr := store.Get(readCtx, key)
+		readCancel()
+		if readErr == nil {
+			t.Fatal("linearizable Get succeeded while two of three etcd members were stopped")
+		}
+
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		succeeded, writeErr := store.Transact(writeCtx, EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)},
+			Then: []EtcdMutation{{Key: key, Value: []byte("must-not-commit-without-quorum")}},
+		})
+		writeCancel()
+		if succeeded || writeErr == nil {
+			t.Fatalf("write without quorum succeeded=%v err=%v; want a fail-closed error", succeeded, writeErr)
+		}
+
+		if err := restore(); err != nil {
+			t.Fatalf("restore etcd quorum: %v", err)
+		}
+		restored = true
+		value, _, exists, err := store.Get(ctx, key)
+		if err != nil || exists {
+			t.Fatalf("after quorum recovery key exists=%v value=%q err=%v; failed write must not commit", exists, value, err)
+		}
+	})
+}
+
+func etcdIntegrationCompose(ctx context.Context, args ...string) error {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		return errors.New("resolve integration test source path for Docker Compose fixture")
+	}
+	composeFile := filepath.Join(filepath.Dir(sourceFile), "..", "..", "testdata", "etcd", "docker-compose.yml")
+	composeArgs := append([]string{"compose", "--project-name", "atomik-etcd-integration", "-f", composeFile}, args...)
+	command := exec.CommandContext(ctx, "docker", composeArgs...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker %s: %w: %s", strings.Join(composeArgs, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func etcdIntegrationOptions(t *testing.T) EtcdOptions {

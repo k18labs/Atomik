@@ -90,11 +90,13 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a heartbeat-only Linux agent command; assignment execution is not enabled.
 - [x] Record administrator-attributed node enrollment and revocation in an append-only audit log, atomically with each change.
 - [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests; assignment proposals are not execution.
+- [x] Persist append-only, certificate-attributed agent recovery decisions and prevent recovered workload adoption until the decision is durably recorded.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
 - [ ] Add a supported OCI adapter and evaluate microVM and optional K18 integrations without overstating their guarantees.
-- [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.
+- [x] Verify Seal v1 detached Ed25519 signatures for Linux native and WASI file artifacts against operator-managed public keys; recheck the admitted digest at execution and keep unsupported runtimes fail-closed.
+- [ ] Implement enforceable Bonds using an authenticated provider that confirms assignment-scoped install, recovery, and cleanup.
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
 - [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
@@ -102,5 +104,6 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Centralize API, controller, and agent persistence contracts in `internal/state` while keeping SQLite as the only implementation.
 - [x] Add the initial versioned etcd key namespace and bounded, strict record envelope encoding; no etcd service is enabled yet.
 - [x] Add a TLS-only etcd client with linearizable reads, snapshot pagination, compare-and-swap writes, and exact transaction size bounds; it does not implement or enable HA management state.
+- [x] Add an opt-in integration harness against a real mutual-TLS three-member etcd quorum for the bounded client primitives; assignment/reservation state remains SQLite-only.
 - [ ] Implement the etcd backend and prove atomic assignment/reservation behavior against a real quorum cluster.
 

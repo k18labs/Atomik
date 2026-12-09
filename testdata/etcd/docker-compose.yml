@@ -23,8 +23,13 @@ services:
     ports:
       - 127.0.0.1:23791:2379
     volumes:
-      - ./.data/certs:/etc/etcd/tls:ro
-      - ./.data/member1:/etcd-data
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
+        target: /etc/etcd/tls
+        read_only: true
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member1
+        target: /etcd-data
     healthcheck:
       test:
         - CMD
@@ -64,8 +69,13 @@ services:
     ports:
       - 127.0.0.1:23792:2379
     volumes:
-      - ./.data/certs:/etc/etcd/tls:ro
-      - ./.data/member2:/etcd-data
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
+        target: /etc/etcd/tls
+        read_only: true
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member2
+        target: /etcd-data
     healthcheck:
       test:
         - CMD
@@ -105,8 +115,13 @@ services:
     ports:
       - 127.0.0.1:23793:2379
     volumes:
-      - ./.data/certs:/etc/etcd/tls:ro
-      - ./.data/member3:/etcd-data
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
+        target: /etc/etcd/tls
+        read_only: true
+      - type: bind
+        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member3
+        target: /etcd-data
     healthcheck:
       test:
         - CMD
