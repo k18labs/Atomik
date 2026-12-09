@@ -34,7 +34,7 @@ type BondEndpointPublicationRequest struct {
 	ExpectedVersion int64            `json:"expected_version"`
 	Endpoint        network.Endpoint `json:"endpoint"`
 	Evidence        network.Evidence `json:"evidence"`
-	Healthy         bool             `json:"healthy"`
+	Healthy         *bool            `json:"healthy"`
 }
 
 // NewBondNetworkHandler serves authenticated Bond views and endpoint updates.
@@ -168,7 +168,7 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		http.Error(w, "invalid Bond endpoint publication", http.StatusBadRequest)
 		return
 	}
-	if request.ExpectedVersion < 0 || request.Endpoint.NodeID != nodeID || request.Endpoint.Validate() != nil {
+	if request.ExpectedVersion < 0 || request.Healthy == nil || request.Endpoint.NodeID != nodeID || request.Endpoint.Validate() != nil {
 		http.Error(w, "invalid Bond endpoint publication", http.StatusBadRequest)
 		return
 	}
@@ -177,15 +177,15 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		http.Error(w, "invalid Bond endpoint identity", http.StatusBadRequest)
 		return
 	}
-	if !request.Healthy {
-		if err := store.WithdrawAssignmentEndpoint(r.Context(), nodeID, peer.fingerprint, identity); err != nil {
+	if !*request.Healthy {
+		if err := store.WithdrawAssignmentEndpointVersion(r.Context(), nodeID, peer.fingerprint, identity, request.ExpectedVersion); err != nil {
 			writeBondNetworkError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if err := request.Evidence.ValidateFor(identity); err != nil || request.Evidence.OverlayAddress != request.Endpoint.OverlayAddress {
+	if err := request.Evidence.ValidateFor(identity); err != nil || request.Evidence.ProviderVersion != network.SupportedBondProviderVersion || request.Evidence.VerifiedAt.After(time.Now().UTC().Add(network.ProviderClockSkewTolerance)) || request.Evidence.OverlayAddress != request.Endpoint.OverlayAddress {
 		http.Error(w, "invalid Bond provider evidence", http.StatusBadRequest)
 		return
 	}
@@ -204,24 +204,26 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		writeBondNetworkError(w, err)
 		return
 	}
-	if err := validateBondNetworkView(view, time.Now().UTC()); err != nil || request.Evidence.ViewVersion != view.Version {
+	if err := validateBondNetworkView(view, time.Now().UTC()); err != nil {
 		http.Error(w, "stale or invalid Bond network view", http.StatusConflict)
 		return
 	}
-	destinations := make([]network.Endpoint, 0, len(view.Endpoints))
-	for _, endpoint := range view.Endpoints {
-		if !endpoint.Ready {
-			continue
+	if request.Evidence.ViewVersion == view.Version {
+		destinations := make([]network.Endpoint, 0, len(view.Endpoints))
+		for _, endpoint := range view.Endpoints {
+			if !endpoint.Ready {
+				continue
+			}
+			destinations = append(destinations, endpoint.Endpoint)
 		}
-		destinations = append(destinations, endpoint.Endpoint)
+		install := network.InstallRequest{Spec: spec, Identity: identity, NodeID: nodeID, LocalEndpoint: request.Endpoint, DestinationEndpoints: destinations, ViewVersion: view.Version}
+		digest, digestErr := network.PolicyDigest(install)
+		if digestErr != nil || digest != request.Evidence.PolicyDigest {
+			http.Error(w, "Bond provider evidence does not match the authorized policy", http.StatusConflict)
+			return
+		}
 	}
-	install := network.InstallRequest{Spec: spec, Identity: identity, NodeID: nodeID, LocalEndpoint: request.Endpoint, DestinationEndpoints: destinations, ViewVersion: view.Version}
-	digest, err := network.PolicyDigest(install)
-	if err != nil || digest != request.Evidence.PolicyDigest {
-		http.Error(w, "Bond provider evidence does not match the authorized policy", http.StatusConflict)
-		return
-	}
-	endpointRecord, err := store.PublishAssignmentEndpoint(r.Context(), nodeID, peer.fingerprint, identity, request.ExpectedVersion, state.EndpointRecord{Endpoint: request.Endpoint, Ready: true})
+	endpointRecord, err := store.PublishVerifiedAssignmentEndpoint(r.Context(), nodeID, peer.fingerprint, identity, request.ExpectedVersion, request.Evidence.ViewVersion, view.ValidUntil, state.EndpointRecord{Endpoint: request.Endpoint, Ready: true}, request.Evidence)
 	if err != nil {
 		writeBondNetworkError(w, err)
 		return

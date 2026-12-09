@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -86,6 +87,35 @@ func TestEtcdBondNetworkBackendConformance(t *testing.T) {
 		}
 		return nil
 	})
+	// Simulate an imported/pre-marker Etcd state. Unauthenticated requests must
+	// not initialize the marker; an authorized view request bootstraps it, then
+	// returns a snapshot pinned to the committed marker revision.
+	markerKey := etcdBondViewVersionKey()
+	_, markerMod, markerExists, err := store.Get(ctx, markerKey)
+	if err != nil || !markerExists {
+		t.Fatalf("Bond view marker after fixture setup exists=%v err=%v", markerExists, err)
+	}
+	if ok, err := store.migrationTransact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(markerKey), "=", markerMod)}, Then: []EtcdMutation{{Key: markerKey, Delete: true}}}); err != nil || !ok {
+		t.Fatalf("remove view marker to simulate imported legacy data: ok=%v err=%v", ok, err)
+	}
+	sourceAssignments, err := backend.ListAssignmentsForNode(ctx, prefix+"-src", 100, 0)
+	if err != nil || len(sourceAssignments) == 0 {
+		t.Fatalf("read source assignment for marker bootstrap: assignments=%d err=%v", len(sourceAssignments), err)
+	}
+	source := sourceAssignments[0]
+	if _, err := backend.ListBondNetworkView(ctx, prefix+"-unauthorized", source.AtomID, source.Generation); !errors.Is(err, ErrNodeUnauthorized) {
+		t.Fatalf("unauthorized pre-marker view error=%v, want ErrNodeUnauthorized", err)
+	}
+	if _, _, exists, err := store.Get(ctx, markerKey); err != nil || exists {
+		t.Fatalf("unauthorized read created view marker: exists=%v err=%v", exists, err)
+	}
+	view, err := backend.ListBondNetworkView(ctx, prefix+"-src", source.AtomID, source.Generation)
+	if err != nil || view.Version < 1 {
+		t.Fatalf("authorized legacy-state view=%#v err=%v", view, err)
+	}
+	if markerRaw, markerMod, exists, err := store.Get(ctx, markerKey); err != nil || !exists || markerMod != view.Version || string(markerRaw) != "bond-view-v1" {
+		t.Fatalf("bootstrapped marker value=%q revision=%d exists=%v view=%d err=%v", markerRaw, markerMod, exists, view.Version, err)
+	}
 	allRevisions, _, err := listEtcdBondRecordsAtRevision[domain.Revision](ctx, store, "revisions", "revision", 0)
 	if err != nil {
 		t.Fatalf("list nested revision keys across pages: %v", err)

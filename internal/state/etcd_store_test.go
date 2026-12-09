@@ -4,6 +4,27 @@ import (
 	"testing"
 )
 
+func TestBondViewInvalidationTracksEveryViewInputCollection(t *testing.T) {
+	for _, collection := range []string{"nodes", "assignments", "revisions", "bond-node-overlays", "bond-assignment-endpoints"} {
+		key, err := etcdKey(collection, "sample")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bondViewMutation([]EtcdMutation{{Key: key, Value: []byte("x")}}) {
+			t.Errorf("mutation to %s did not request view invalidation", collection)
+		}
+	}
+	for _, collection := range []string{"audit", "policy-decisions", "bond-view-version"} {
+		key, err := etcdKey(collection, "sample")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bondViewMutation([]EtcdMutation{{Key: key, Value: []byte("x")}}) {
+			t.Errorf("mutation to unrelated %s requested view invalidation", collection)
+		}
+	}
+}
+
 func TestEtcdListCursorAllowsNestedRevisionKeysOnly(t *testing.T) {
 	prefix, err := etcdCollectionPrefix("revisions")
 	if err != nil {

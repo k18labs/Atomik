@@ -41,6 +41,8 @@ type etcdAssignmentStore interface {
 	// operationLimit is the application budget after reserving the migration
 	// readiness comparison and recovery execution-fence comparison.
 	operationLimit() int
+	// bondOperationLimit also reserves the Bond view-marker compare and write.
+	bondOperationLimit() int
 	transactionByteLimit() int
 }
 
@@ -49,6 +51,13 @@ func (s *EtcdStore) transactionByteLimit() int {
 		return 0
 	}
 	return s.maxTxnBytes - etcdStoreGuardByteOverhead()
+}
+
+func (s *EtcdStore) bondOperationLimit() int {
+	if s == nil || s.maxTxnOps <= 4 {
+		return 0
+	}
+	return s.maxTxnOps - 4
 }
 
 var (
@@ -166,8 +175,8 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 	}
 	// Reject known-impossible operation bounds before any state read RPC.
 	minimumClientOps := 7 + 3*len(seenNodes) + 8*len(placements)
-	if store.operationLimit() < minimumClientOps {
-		return nil, fmt.Errorf("%w: complete assignment set needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
+	if store.bondOperationLimit() < minimumClientOps {
+		return nil, fmt.Errorf("%w: complete assignment set needs %d application operations plus the migration guard and Bond view marker; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.bondOperationLimit())
 	}
 
 	now := time.Now().UTC()
@@ -580,8 +589,8 @@ func readEtcdAssignmentNodes(ctx context.Context, store etcdAssignmentStore, nod
 
 func validateEtcdAssignmentTxn(store etcdAssignmentStore, transaction EtcdTransaction) error {
 	clientOperationCount := len(transaction.If) + len(transaction.Then)
-	if clientOperationCount > store.operationLimit() {
-		return fmt.Errorf("%w: complete assignment set uses %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, clientOperationCount, store.operationLimit())
+	if clientOperationCount > store.bondOperationLimit() {
+		return fmt.Errorf("%w: complete assignment set uses %d application operations plus the migration guard and Bond view marker; available application-operation limit is %d", ErrEtcdTxnTooLarge, clientOperationCount, store.bondOperationLimit())
 	}
 	request := &etcdserverpb.TxnRequest{}
 	compared := make(map[string]struct{}, len(transaction.If))

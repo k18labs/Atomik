@@ -19,6 +19,8 @@ import (
 	"github.com/k18labs/atomik/internal/state"
 )
 
+func boolPointer(value bool) *bool { return &value }
+
 type bondAPIRecorder struct {
 	*assignmentRecorder
 	view         state.BondNetworkView
@@ -33,6 +35,7 @@ type bondAPIRecorder struct {
 	identity     network.AssignmentIdentity
 	endpoint     state.EndpointRecord
 	expected     int64
+	published    *state.EndpointRecord
 	revision     domain.Revision
 }
 
@@ -51,10 +54,30 @@ func (s *bondAPIRecorder) PublishAssignmentEndpoint(_ context.Context, nodeID, f
 	return endpoint, nil
 }
 
+func (s *bondAPIRecorder) PublishVerifiedAssignmentEndpoint(ctx context.Context, nodeID, fingerprint string, identity network.AssignmentIdentity, expected, viewVersion int64, validUntil time.Time, endpoint state.EndpointRecord, evidence network.Evidence) (state.EndpointRecord, error) {
+	if s.published != nil && s.published.Ready && s.published.Endpoint == endpoint.Endpoint && s.published.Evidence != nil && *s.published.Evidence == evidence && (expected == s.published.Version || expected == s.published.Version-1) {
+		return *s.published, nil
+	}
+	if evidence.ViewVersion != s.view.Version || !time.Now().UTC().Before(validUntil) {
+		return state.EndpointRecord{}, state.ErrConflict
+	}
+	endpoint.Evidence = &evidence
+	result, err := s.PublishAssignmentEndpoint(ctx, nodeID, fingerprint, identity, expected, endpoint)
+	if err == nil {
+		s.published = &result
+	}
+	return result, err
+}
+
 func (s *bondAPIRecorder) WithdrawAssignmentEndpoint(_ context.Context, nodeID, fingerprint string, identity network.AssignmentIdentity) error {
 	s.withdrawals++
 	s.nodeID, s.fingerprint, s.identity = nodeID, fingerprint, identity
 	return s.publishErr
+}
+
+func (s *bondAPIRecorder) WithdrawAssignmentEndpointVersion(ctx context.Context, nodeID, fingerprint string, identity network.AssignmentIdentity, expected int64) error {
+	s.expected = expected
+	return s.WithdrawAssignmentEndpoint(ctx, nodeID, fingerprint, identity)
 }
 
 func (s *bondAPIRecorder) ListBondNetworkView(_ context.Context, nodeID, atomID string, generation int64) (state.BondNetworkView, error) {
@@ -78,6 +101,7 @@ func newBondAPIRecorder(t *testing.T, cert *x509.Certificate) *bondAPIRecorder {
 	store := assignmentStoreFor(cert)
 	store.atom.Spec.Namespace = "default"
 	store.atom.Spec.Replicas = 1
+	store.atoms = map[string]domain.Atom{store.atom.Metadata.ID: store.atom}
 	specJSON, err := json.Marshal(store.atom.Spec)
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +109,9 @@ func newBondAPIRecorder(t *testing.T, cert *x509.Certificate) *bondAPIRecorder {
 	now := time.Now().UTC()
 	return &bondAPIRecorder{
 		assignmentRecorder: store,
-		view:               state.BondNetworkView{Version: 7, EvaluatedAt: now, ValidUntil: now.Add(time.Minute), Peers: []state.NodeOverlay{}, Endpoints: []state.EndpointRecord{}},
-		revision:           domain.Revision{AtomID: store.atom.Metadata.ID, Number: store.atom.Metadata.Generation, Spec: specJSON},
+		// Atom copies let assignment-feed regressions mix ordinary and bonded workloads.
+		view:     state.BondNetworkView{Version: 7, EvaluatedAt: now, ValidUntil: now.Add(time.Minute), Peers: []state.NodeOverlay{}, Endpoints: []state.EndpointRecord{}},
+		revision: domain.Revision{AtomID: store.atom.Metadata.ID, Number: store.atom.Metadata.Generation, Spec: specJSON},
 	}
 }
 
@@ -171,6 +196,7 @@ func TestAssignmentEnvelopeCarriesBondNetworkViewVersion(t *testing.T) {
 	cert := certificate(t)
 	store := newBondAPIRecorder(t, cert)
 	store.assignments[0].LeaseExpiresAt = time.Now().UTC().Add(time.Minute)
+	store.atom.Spec.Network.Bonds = []domain.Bond{{Source: "default/demo", Destination: "default/db", Protocol: "tcp", Ports: []uint16{5432}}}
 	rr := httptest.NewRecorder()
 	NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, http.MethodGet, "/v1/agent/assignments?node_id=node-a", "", true))
 	if rr.Code != http.StatusOK {
@@ -185,6 +211,50 @@ func TestAssignmentEnvelopeCarriesBondNetworkViewVersion(t *testing.T) {
 	}
 }
 
+func TestAssignmentFeedQueriesViewsOnlyForBondsAndReusesPageView(t *testing.T) {
+	cert := certificate(t)
+	t.Run("ordinary assignment remains deliverable when bonded view fails", func(t *testing.T) {
+		store := newBondAPIRecorder(t, cert)
+		store.viewErr = errors.New("temporary view read failure")
+		ordinary := store.assignments[0]
+		ordinary.ID = "ordinary-assignment"
+		ordinary.AtomID = "ordinary-atom"
+		ordinary.LeaseExpiresAt = time.Now().UTC().Add(time.Minute)
+		bonded := ordinary
+		bonded.ID = "bonded-assignment"
+		bonded.AtomID = "bonded-atom"
+		store.assignments = []state.AssignmentRecord{ordinary, bonded}
+		plain := store.atom
+		plain.Metadata.ID = ordinary.AtomID
+		plain.Spec.Network.Bonds = nil
+		bondedAtom := plain
+		bondedAtom.Metadata.ID = bonded.AtomID
+		bondedAtom.Spec.Network.Bonds = []domain.Bond{{Source: "default/demo", Destination: "default/db", Protocol: "tcp", Ports: []uint16{5432}}}
+		store.atoms[ordinary.AtomID], store.atoms[bonded.AtomID] = plain, bondedAtom
+		rr := httptest.NewRecorder()
+		NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, http.MethodGet, "/v1/agent/assignments?node_id=node-a", "", true))
+		var page AssignmentPage
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &page) != nil || len(page.Items) != 2 || store.viewCalls != 1 {
+			t.Fatalf("status=%d items=%d view calls=%d body=%s", rr.Code, len(page.Items), store.viewCalls, rr.Body.String())
+		}
+	})
+	t.Run("same source generation reuses one view", func(t *testing.T) {
+		store := newBondAPIRecorder(t, cert)
+		store.atom.Spec.Network.Bonds = []domain.Bond{{Source: "default/demo", Destination: "default/db", Protocol: "tcp", Ports: []uint16{5432}}}
+		store.atoms[store.atom.Metadata.ID] = store.atom
+		first, second := store.assignments[0], store.assignments[0]
+		first.ID, second.ID = "assignment-one", "assignment-two"
+		first.Replica, second.Replica = 0, 1
+		first.LeaseExpiresAt, second.LeaseExpiresAt = time.Now().UTC().Add(time.Minute), time.Now().UTC().Add(time.Minute)
+		store.assignments = []state.AssignmentRecord{first, second}
+		rr := httptest.NewRecorder()
+		NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, http.MethodGet, "/v1/agent/assignments?node_id=node-a", "", true))
+		if rr.Code != http.StatusOK || store.viewCalls != 1 {
+			t.Fatalf("status=%d view calls=%d body=%s", rr.Code, store.viewCalls, rr.Body.String())
+		}
+	})
+}
+
 func TestBondEndpointPublicationValidatesEvidenceAndFencing(t *testing.T) {
 	cert := certificate(t)
 	store := newBondAPIRecorder(t, cert)
@@ -194,8 +264,8 @@ func TestBondEndpointPublicationValidatesEvidenceAndFencing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := network.Evidence{ProviderVersion: "atomik/linux-test", Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: store.view.Version, VerifiedAt: time.Now().UTC()}
-	request := BondEndpointPublicationRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence, Healthy: true}
+	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: store.view.Version, VerifiedAt: time.Now().UTC()}
+	request := BondEndpointPublicationRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence, Healthy: boolPointer(true)}
 	body, err := json.Marshal(request)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +283,12 @@ func TestBondEndpointPublicationValidatesEvidenceAndFencing(t *testing.T) {
 	if store.publishCalls != 1 || !store.endpoint.Ready || store.expected != 0 || store.identity != identity || published.Version != 1 {
 		t.Fatalf("published=%#v calls=%d endpoint=%#v expected=%d identity=%#v", published, store.publishCalls, store.endpoint, store.expected, store.identity)
 	}
+	store.view.Version++ // a lost HTTP response may be retried after another durable view write
+	retry := httptest.NewRecorder()
+	NewHandler(store).ServeHTTP(retry, assignmentRequest(t, cert, http.MethodPost, path, string(body), true))
+	if retry.Code != http.StatusOK || store.publishCalls != 1 {
+		t.Fatalf("exact stale-view retry status=%d publish calls=%d body=%s", retry.Code, store.publishCalls, retry.Body.String())
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -226,6 +302,10 @@ func TestBondEndpointPublicationValidatesEvidenceAndFencing(t *testing.T) {
 		{name: "evidence identity mismatch", mutate: func(r *BondEndpointPublicationRequest) { r.Evidence.Identity.FencingEpoch++ }},
 		{name: "digest mismatch", mutate: func(r *BondEndpointPublicationRequest) { r.Evidence.PolicyDigest = "sha256:" + strings.Repeat("0", 64) }},
 		{name: "view version mismatch", mutate: func(r *BondEndpointPublicationRequest) { r.Evidence.ViewVersion-- }},
+		{name: "unsupported provider", mutate: func(r *BondEndpointPublicationRequest) { r.Evidence.ProviderVersion = "atomik/linux-v999" }},
+		{name: "far future evidence", mutate: func(r *BondEndpointPublicationRequest) {
+			r.Evidence.VerifiedAt = time.Now().UTC().Add(network.ProviderClockSkewTolerance + time.Second)
+		}},
 		{name: "endpoint node mismatch", mutate: func(r *BondEndpointPublicationRequest) { r.Endpoint.NodeID = "node-b" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,7 +346,7 @@ func TestUnhealthyBondEndpointWithdrawsExactEpoch(t *testing.T) {
 	cert := certificate(t)
 	store := newBondAPIRecorder(t, cert)
 	identity := network.AssignmentIdentity{AtomID: "atom-a", Generation: 3, Replica: 0, AssignmentID: "assignment-a", FencingEpoch: 4}
-	request := BondEndpointPublicationRequest{ExpectedVersion: 1, Endpoint: network.Endpoint{Identity: identity, Service: domain.ServiceIdentity{Namespace: "default", Name: "demo"}, NodeID: "node-a", OverlayAddress: netip.MustParseAddr("10.240.0.1")}, Healthy: false}
+	request := BondEndpointPublicationRequest{ExpectedVersion: 1, Endpoint: network.Endpoint{Identity: identity, Service: domain.ServiceIdentity{Namespace: "default", Name: "demo"}, NodeID: "node-a", OverlayAddress: netip.MustParseAddr("10.240.0.1")}, Healthy: boolPointer(false)}
 	body, err := json.Marshal(request)
 	if err != nil {
 		t.Fatal(err)
@@ -275,6 +355,19 @@ func TestUnhealthyBondEndpointWithdrawsExactEpoch(t *testing.T) {
 	NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, http.MethodPost, "/v1/agent/bond-endpoints?node_id=node-a", string(body), true))
 	if rr.Code != http.StatusNoContent || store.withdrawals != 1 || store.publishCalls != 0 || store.identity != identity {
 		t.Fatalf("status=%d withdraw=%d publish=%d identity=%#v body=%s", rr.Code, store.withdrawals, store.publishCalls, store.identity, rr.Body.String())
+	}
+}
+
+func TestBondEndpointHealthMustBeExplicit(t *testing.T) {
+	cert := certificate(t)
+	store := newBondAPIRecorder(t, cert)
+	identity := network.AssignmentIdentity{AtomID: "atom-a", Generation: 3, Replica: 0, AssignmentID: "assignment-a", FencingEpoch: 4}
+	endpoint := network.Endpoint{Identity: identity, Service: domain.ServiceIdentity{Namespace: "default", Name: "demo"}, NodeID: "node-a", OverlayAddress: netip.MustParseAddr("10.240.0.1")}
+	body, _ := json.Marshal(map[string]any{"expected_version": 0, "endpoint": endpoint})
+	rr := httptest.NewRecorder()
+	NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, http.MethodPost, "/v1/agent/bond-endpoints?node_id=node-a", string(body), true))
+	if rr.Code != http.StatusBadRequest || store.publishCalls != 0 || store.withdrawals != 0 {
+		t.Fatalf("omitted health status=%d publish=%d withdraw=%d body=%s", rr.Code, store.publishCalls, store.withdrawals, rr.Body.String())
 	}
 }
 
@@ -308,6 +401,47 @@ func TestBondViewClientRejectsNonMonotonicAndExpiredSnapshots(t *testing.T) {
 	if len(minimums) != 2 || minimums[0] != "" || minimums[1] != "4" {
 		t.Fatalf("minimum version query history=%v", minimums)
 	}
+	expiredServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UTC()
+		_ = json.NewEncoder(w).Encode(state.BondNetworkView{Version: 1, EvaluatedAt: now.Add(-time.Minute), ValidUntil: now.Add(-time.Second), Peers: []state.NodeOverlay{}, Endpoints: []state.EndpointRecord{}})
+	}))
+	defer expiredServer.Close()
+	expiredURL, _ := url.Parse(expiredServer.URL)
+	expiredClient := &Client{serverURL: expiredURL, http: expiredServer.Client()}
+	if _, err := expiredClient.GetBondNetworkView(context.Background(), "node-a", "atom-a", 3); err == nil {
+		t.Fatal("accepted expired Bond network view")
+	}
+}
+
+func TestBondViewClientAllowsSameVersionContentChangeOnlyAfterExpiry(t *testing.T) {
+	calls := 0
+	firstUntil := time.Now().UTC().Add(200 * time.Millisecond)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		now := time.Now().UTC()
+		validUntil := firstUntil
+		port := uint16(51820)
+		if calls > 1 {
+			port = 51821
+		}
+		if calls > 2 {
+			validUntil = now.Add(time.Minute)
+		}
+		_ = json.NewEncoder(w).Encode(state.BondNetworkView{Version: 9, EvaluatedAt: now, ValidUntil: validUntil, Peers: []state.NodeOverlay{{NodeID: "node-peer", Version: 1, UnderlayAddress: netip.MustParseAddr("203.0.113.2"), ListenPort: port, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}, Endpoints: []state.EndpointRecord{}})
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	client := &Client{serverURL: u, http: server.Client()}
+	if _, err := client.GetBondNetworkView(context.Background(), "node-a", "atom-a", 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetBondNetworkView(context.Background(), "node-a", "atom-a", 3); err == nil {
+		t.Fatal("accepted changed same-version view before prior ValidUntil")
+	}
+	time.Sleep(time.Until(firstUntil) + 10*time.Millisecond)
+	if _, err := client.GetBondNetworkView(context.Background(), "node-a", "atom-a", 3); err != nil {
+		t.Fatalf("rejected changed same-version view after prior ValidUntil: %v", err)
+	}
 }
 
 func TestBondNetworkClientUsesVerifiedMTLSForViewAndEndpoint(t *testing.T) {
@@ -338,10 +472,16 @@ func TestBondNetworkClientUsesVerifiedMTLSForViewAndEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := network.Evidence{ProviderVersion: "atomik/linux-test", Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: view.Version, VerifiedAt: time.Now().UTC()}
-	published, err := client.PublishBondEndpoint(ctx, "node-a", BondEndpointPublicationRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence, Healthy: true})
+	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: view.Version, VerifiedAt: time.Now().UTC()}
+	publication := BondEndpointPublicationRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence, Healthy: boolPointer(true)}
+	published, err := client.PublishBondEndpoint(ctx, "node-a", publication)
 	if err != nil || published.Version != 1 || !published.Ready {
 		t.Fatalf("mTLS endpoint=%#v err=%v", published, err)
+	}
+	publication.ExpectedVersion = published.Version
+	ack, err := client.PublishBondEndpoint(ctx, "node-a", publication)
+	if err != nil || ack.Version != published.Version || ack.Evidence == nil || *ack.Evidence != evidence {
+		t.Fatalf("same-version idempotent acknowledgment=%#v err=%v", ack, err)
 	}
 }
 

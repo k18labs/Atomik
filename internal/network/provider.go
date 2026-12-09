@@ -17,6 +17,11 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 )
 
+const (
+	SupportedBondProviderVersion = "atomik/linux-v1"
+	ProviderClockSkewTolerance   = 2 * time.Minute
+)
+
 var (
 	ErrInvalid          = errors.New("invalid network input")
 	ErrIdentityMismatch = errors.New("network identity mismatch")

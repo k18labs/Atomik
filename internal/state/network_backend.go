@@ -32,10 +32,11 @@ type NodeOverlay struct {
 
 // EndpointRecord is a health-gated, fenced workload endpoint publication.
 type EndpointRecord struct {
-	Endpoint    network.Endpoint `json:"endpoint"`
-	Ready       bool             `json:"ready"`
-	Version     int64            `json:"version"`
-	PublishedAt time.Time        `json:"published_at"`
+	Endpoint    network.Endpoint  `json:"endpoint"`
+	Ready       bool              `json:"ready"`
+	Version     int64             `json:"version"`
+	PublishedAt time.Time         `json:"published_at"`
+	Evidence    *network.Evidence `json:"evidence,omitempty"`
 }
 
 // BondNetworkView contains only peer records needed to route authorized,
@@ -56,7 +57,9 @@ type BondNetworkView struct {
 type BondNetworkBackend interface {
 	PublishNodeOverlay(context.Context, string, string, int64, NodeOverlay) (NodeOverlay, error)
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
+	PublishVerifiedAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
 	WithdrawAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity) error
+	WithdrawAssignmentEndpointVersion(context.Context, string, string, network.AssignmentIdentity, int64) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
 }
 
@@ -68,6 +71,16 @@ type etcdBondNetworkVersion struct {
 }
 
 func etcdBondNetworkVersionKey() string { key, _ := etcdKey("bond-network-meta", "global"); return key }
+func etcdBondViewVersionKey() string    { key, _ := etcdKey("bond-view-version", "global"); return key }
+
+func ensureEtcdBondViewMarker(ctx context.Context, store *EtcdStore) error {
+	key := etcdBondViewVersionKey()
+	_, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("bond-view-v1")}}})
+	if errors.Is(err, ErrEtcdCompareFailed) {
+		return nil // another writer initialized the marker
+	}
+	return err
+}
 
 func etcdBondNodeOverlayKey(nodeID string) string {
 	key, _ := etcdKey("bond-node-overlays", nodeID)
@@ -263,6 +276,14 @@ func (b *EtcdAtomBackend) PublishNodeOverlay(ctx context.Context, nodeID, certif
 }
 
 func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion int64, endpoint EndpointRecord) (EndpointRecord, error) {
+	return b.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, 0, time.Time{}, endpoint, nil)
+}
+
+func (b *EtcdAtomBackend) PublishVerifiedAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	return b.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
+}
+
+func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence *network.Evidence) (EndpointRecord, error) {
 	if ctx == nil || expectedVersion < 0 {
 		return EndpointRecord{}, fmt.Errorf("%w: context and nonnegative expected endpoint version are required", ErrInvalid)
 	}
@@ -275,9 +296,10 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 	if err := identity.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID {
+	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) {
 		return EndpointRecord{}, fmt.Errorf("%w: endpoint must be ready and match the authenticated assignment and node", ErrInvalid)
 	}
+	endpoint.Evidence = evidence
 	if err := endpoint.Endpoint.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -293,7 +315,8 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		if err != nil {
 			return EndpointRecord{}, err
 		}
-		values, _, err := b.store.GetMany(ctx, assignmentKey, revisionKey, endpointKey, overlayKey, metaKey)
+		viewMarkerKey := etcdBondViewVersionKey()
+		values, _, err := b.store.GetMany(ctx, assignmentKey, revisionKey, endpointKey, overlayKey, metaKey, viewMarkerKey)
 		if err != nil {
 			return EndpointRecord{}, err
 		}
@@ -339,8 +362,14 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 			if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 				return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 			}
-			if old.Ready && endpointContentEqual(old, endpoint) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+			if old.Ready && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 				return old, nil
+			}
+		}
+		if evidence != nil {
+			markerKV, markerExists := values[viewMarkerKey]
+			if !time.Now().UTC().Before(validUntil) || !markerExists || markerKV.ModRevision != viewVersion {
+				return EndpointRecord{}, fmt.Errorf("%w: validated Bond view is stale or expired", ErrConflict)
 			}
 		}
 		if oldVersion != expectedVersion {
@@ -394,6 +423,13 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		} else {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.Version(metaKey), "=", 0))
 		}
+		if evidence != nil {
+			markerKV := values[viewMarkerKey]
+			comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(viewMarkerKey), "=", markerKV.ModRevision))
+			if !time.Now().UTC().Before(validUntil) {
+				return EndpointRecord{}, fmt.Errorf("%w: validated Bond view expired before endpoint write", ErrConflict)
+			}
+		}
 		if oldExists {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(endpointKey), "=", oldKV.ModRevision))
 		} else {
@@ -401,6 +437,9 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 		}
 		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}})
 		if err != nil {
+			if evidence != nil && errors.Is(err, ErrEtcdCompareFailed) {
+				continue
+			}
 			return EndpointRecord{}, err
 		}
 		if ok {
@@ -410,7 +449,25 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 	return EndpointRecord{}, ErrEtcdReadUnstable
 }
 
+func evidenceEqual(a, b *network.Evidence) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity) error {
+	return b.withdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, nil)
+}
+
+func (b *EtcdAtomBackend) WithdrawAssignmentEndpointVersion(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion int64) error {
+	if expectedVersion < 0 {
+		return fmt.Errorf("%w: nonnegative expected endpoint version is required", ErrInvalid)
+	}
+	return b.withdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, &expectedVersion)
+}
+
+func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion *int64) error {
 	if ctx == nil {
 		return fmt.Errorf("%w: context is required", ErrInvalid)
 	}
@@ -438,6 +495,9 @@ func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID
 		}
 		endpointKV, exists := values[endpointKey]
 		if !exists {
+			if expectedVersion != nil && *expectedVersion != 0 {
+				return fmt.Errorf("%w: endpoint version is 0, expected %d", ErrConflict, *expectedVersion)
+			}
 			return nil
 		}
 		var current EndpointRecord
@@ -457,6 +517,9 @@ func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID
 		}
 		if assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.NodeID != nodeID {
 			return fmt.Errorf("%w: endpoint assignment identity is stale", ErrConflict)
+		}
+		if expectedVersion != nil && current.Version != *expectedVersion {
+			return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, current.Version, *expectedVersion)
 		}
 		if !current.Ready {
 			return nil
@@ -487,6 +550,9 @@ func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID
 		}
 		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}})
 		if err != nil {
+			if expectedVersion != nil && errors.Is(err, ErrEtcdCompareFailed) {
+				continue
+			}
 			return err
 		}
 		if ok {
@@ -527,6 +593,18 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	if err != nil {
 		return BondNetworkView{}, err
 	}
+	viewPrefix, _ := etcdCollectionPrefix("bond-view-version")
+	viewMarker, markerRevision, _, err := b.store.List(ctx, viewPrefix, "", revision, 2)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	if markerRevision != revision || len(viewMarker) > 1 {
+		return BondNetworkView{}, ErrEtcdReadUnstable
+	}
+	viewVersion := int64(0)
+	if len(viewMarker) == 1 {
+		viewVersion = viewMarker[0].ModRevision
+	}
 	nodeByID, overlayByID, assignmentByID := map[string]NodeRecord{}, map[string]NodeOverlay{}, map[string]AssignmentRecord{}
 	for _, node := range nodes {
 		nodeByID[node.ID] = node
@@ -564,7 +642,15 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	if sourceBoundary.IsZero() {
 		return BondNetworkView{}, ErrNodeUnauthorized
 	}
-	view := BondNetworkView{Version: revision, EvaluatedAt: evaluatedAt, ValidUntil: sourceBoundary, Peers: []NodeOverlay{}, Endpoints: []EndpointRecord{}}
+	if len(viewMarker) == 0 {
+		// Older Etcd state may predate the invalidation marker. Bootstrap it only
+		// after source authorization, then rebuild the view at the new snapshot.
+		if err := ensureEtcdBondViewMarker(ctx, b.store); err != nil {
+			return BondNetworkView{}, err
+		}
+		return b.ListBondNetworkView(ctx, nodeID, atomID, generation)
+	}
+	view := BondNetworkView{Version: viewVersion, EvaluatedAt: evaluatedAt, ValidUntil: sourceBoundary, Peers: []NodeOverlay{}, Endpoints: []EndpointRecord{}}
 	destinations := make(map[domain.ServiceIdentity]struct{})
 	for _, bond := range sourceSpec.Network.Bonds {
 		destination, _, validationErr := bond.ValidateFor(sourceSpec.ServiceIdentity())
@@ -859,6 +945,14 @@ func bumpBondNetworkVersion(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion int64, endpoint EndpointRecord) (EndpointRecord, error) {
+	return s.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, 0, time.Time{}, endpoint, nil)
+}
+
+func (s *Store) PublishVerifiedAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	return s.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
+}
+
+func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence *network.Evidence) (EndpointRecord, error) {
 	if ctx == nil || expectedVersion < 0 {
 		return EndpointRecord{}, fmt.Errorf("%w: context and nonnegative expected endpoint version are required", ErrInvalid)
 	}
@@ -871,9 +965,10 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	if err := identity.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID {
+	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) {
 		return EndpointRecord{}, fmt.Errorf("%w: endpoint must be ready and match the authenticated assignment and node", ErrInvalid)
 	}
+	endpoint.Evidence = evidence
 	if err := endpoint.Endpoint.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -930,8 +1025,17 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 		if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 		}
-		if old.Ready && endpointContentEqual(old, endpoint) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+		if old.Ready && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 			return old, nil
+		}
+	}
+	if evidence != nil {
+		var currentViewVersion int64
+		if err := tx.QueryRowContext(ctx, `SELECT version FROM bond_network_meta WHERE id=1`).Scan(&currentViewVersion); err != nil {
+			return EndpointRecord{}, err
+		}
+		if !time.Now().UTC().Before(validUntil) || currentViewVersion != viewVersion {
+			return EndpointRecord{}, fmt.Errorf("%w: validated Bond view is stale or expired", ErrConflict)
 		}
 	}
 	if oldVersion != expectedVersion {
@@ -939,6 +1043,9 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	}
 	if err := ensureEndpointAddressAvailableTx(ctx, tx, nodeID, endpoint.Endpoint.OverlayAddress, identity.AssignmentID); err != nil {
 		return EndpointRecord{}, err
+	}
+	if evidence != nil && !time.Now().UTC().Before(validUntil) {
+		return EndpointRecord{}, fmt.Errorf("%w: validated Bond view expired before endpoint write", ErrConflict)
 	}
 	now := time.Now().UTC()
 	result := endpoint
@@ -984,6 +1091,17 @@ func ensureEndpointAddressAvailableTx(ctx context.Context, tx *sql.Tx, nodeID st
 }
 
 func (s *Store) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity) error {
+	return s.withdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, nil)
+}
+
+func (s *Store) WithdrawAssignmentEndpointVersion(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion int64) error {
+	if expectedVersion < 0 {
+		return fmt.Errorf("%w: nonnegative expected endpoint version is required", ErrInvalid)
+	}
+	return s.withdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, &expectedVersion)
+}
+
+func (s *Store) withdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion *int64) error {
 	if ctx == nil {
 		return fmt.Errorf("%w: context is required", ErrInvalid)
 	}
@@ -1010,6 +1128,9 @@ func (s *Store) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certific
 	var fencingEpoch int64
 	err = tx.QueryRowContext(ctx, `SELECT atom_id,generation,replica_index,fencing_epoch,node_id FROM bond_assignment_endpoints WHERE assignment_id=?`, identity.AssignmentID).Scan(&atomID, &generation, &replica, &fencingEpoch, &endpointNode)
 	if errors.Is(err, sql.ErrNoRows) {
+		if expectedVersion != nil && *expectedVersion != 0 {
+			return fmt.Errorf("%w: endpoint version is 0, expected %d", ErrConflict, *expectedVersion)
+		}
 		return nil
 	}
 	if err != nil {
@@ -1026,6 +1147,9 @@ func (s *Store) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certific
 	var tombstone EndpointRecord
 	if err := json.Unmarshal(raw, &tombstone); err != nil {
 		return err
+	}
+	if expectedVersion != nil && currentVersion != *expectedVersion {
+		return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, currentVersion, *expectedVersion)
 	}
 	if !tombstone.Ready {
 		return nil

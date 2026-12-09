@@ -99,8 +99,8 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			minimumClientOps = 10
 		}
 	}
-	if store.operationLimit() < minimumClientOps {
-		return AssignmentRecord{}, fmt.Errorf("%w: assignment transition needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
+	if store.bondOperationLimit() < minimumClientOps {
+		return AssignmentRecord{}, fmt.Errorf("%w: assignment transition needs %d application operations plus the migration guard and Bond view marker; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.bondOperationLimit())
 	}
 
 	for attempt := 0; attempt < maxEtcdAssignmentCAS; attempt++ {

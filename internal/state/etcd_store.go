@@ -538,6 +538,25 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if s == nil || s.client == nil || ctx == nil {
 		return false, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
 	}
+	if bondViewMutation(transaction.Then) {
+		markerKey := etcdBondViewVersionKey()
+		markerResponse, markerErr := s.client.Get(ctx, markerKey)
+		if markerErr != nil {
+			return false, fmt.Errorf("read Bond view invalidation marker: %w", markerErr)
+		}
+		if err := s.pinnedClusterID(markerResponse.Header.ClusterId); err != nil {
+			return false, err
+		}
+		if len(markerResponse.Kvs) > 1 {
+			return false, errInvalidEtcdEncoding
+		}
+		if len(markerResponse.Kvs) == 1 {
+			transaction.If = append(transaction.If, clientv3.Compare(clientv3.ModRevision(markerKey), "=", markerResponse.Kvs[0].ModRevision))
+		} else {
+			transaction.If = append(transaction.If, clientv3.Compare(clientv3.Version(markerKey), "=", 0))
+		}
+		transaction.Then = append(transaction.Then, EtcdMutation{Key: markerKey, Value: []byte("bond-view-v1")})
+	}
 	operationCount := len(transaction.If) + len(transaction.Then) + 2
 	if len(transaction.If) == 0 || len(transaction.Then) == 0 {
 		return false, fmt.Errorf("%w: a guarded transaction requires at least one compare and one mutation", ErrInvalid)
@@ -649,6 +668,21 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 		return false, ErrEtcdCompareFailed
 	}
 	return true, nil
+}
+
+// bondViewMutation identifies state writes that can change an authorized
+// Bond view. The marker is written in the same transaction as each such
+// change, so endpoint publication can compare its exact snapshot revision.
+func bondViewMutation(mutations []EtcdMutation) bool {
+	for _, mutation := range mutations {
+		for _, collection := range []string{"nodes", "assignments", "revisions", "bond-node-overlays", "bond-assignment-endpoints"} {
+			prefix, _ := etcdCollectionPrefix(collection)
+			if strings.HasPrefix(mutation.Key, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // migrationGet, migrationGetMany, migrationList, and migrationTransact are
@@ -789,6 +823,25 @@ func (s *EtcdStore) migrationList(ctx context.Context, prefix, startAfter string
 func (s *EtcdStore) migrationTransact(ctx context.Context, transaction EtcdTransaction) (bool, error) {
 	if s == nil || s.client == nil || ctx == nil {
 		return false, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
+	}
+	if bondViewMutation(transaction.Then) {
+		markerKey := etcdBondViewVersionKey()
+		response, err := s.client.Get(ctx, markerKey)
+		if err != nil {
+			return false, err
+		}
+		if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+			return false, err
+		}
+		if len(response.Kvs) > 1 {
+			return false, errInvalidEtcdEncoding
+		}
+		if len(response.Kvs) == 1 {
+			transaction.If = append(transaction.If, clientv3.Compare(clientv3.ModRevision(markerKey), "=", response.Kvs[0].ModRevision))
+		} else {
+			transaction.If = append(transaction.If, clientv3.Compare(clientv3.Version(markerKey), "=", 0))
+		}
+		transaction.Then = append(transaction.Then, EtcdMutation{Key: markerKey, Value: []byte("bond-view-v1")})
 	}
 	if len(transaction.If) == 0 || len(transaction.Then) == 0 {
 		return false, fmt.Errorf("%w: importer transaction requires compares and mutations", ErrInvalid)

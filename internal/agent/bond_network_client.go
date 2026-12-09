@@ -148,11 +148,11 @@ func (c *Client) PublishBondEndpoint(ctx context.Context, nodeID string, publica
 	if err := c.validateNodeID(nodeID); err != nil {
 		return state.EndpointRecord{}, err
 	}
-	if publication.ExpectedVersion < 0 || publication.Endpoint.NodeID != nodeID || publication.Endpoint.Validate() != nil {
+	if publication.ExpectedVersion < 0 || publication.Healthy == nil || publication.Endpoint.NodeID != nodeID || publication.Endpoint.Validate() != nil {
 		return state.EndpointRecord{}, errors.New("invalid Bond endpoint publication")
 	}
-	if publication.Healthy {
-		if err := publication.Evidence.ValidateFor(publication.Endpoint.Identity); err != nil || publication.Evidence.OverlayAddress != publication.Endpoint.OverlayAddress {
+	if *publication.Healthy {
+		if err := publication.Evidence.ValidateFor(publication.Endpoint.Identity); err != nil || publication.Evidence.ProviderVersion != network.SupportedBondProviderVersion || publication.Evidence.VerifiedAt.After(time.Now().UTC().Add(network.ProviderClockSkewTolerance)) || publication.Evidence.OverlayAddress != publication.Endpoint.OverlayAddress {
 			return state.EndpointRecord{}, errors.New("invalid Bond provider evidence")
 		}
 	}
@@ -174,7 +174,7 @@ func (c *Client) PublishBondEndpoint(ctx context.Context, nodeID string, publica
 		return state.EndpointRecord{}, errors.New("Bond endpoint request failed")
 	}
 	defer resp.Body.Close()
-	if !publication.Healthy && resp.StatusCode == http.StatusNoContent {
+	if !*publication.Healthy && resp.StatusCode == http.StatusNoContent {
 		return state.EndpointRecord{}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -187,7 +187,7 @@ func (c *Client) PublishBondEndpoint(ctx context.Context, nodeID string, publica
 	var record state.EndpointRecord
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version <= publication.ExpectedVersion || record.PublishedAt.IsZero() {
+	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version < publication.ExpectedVersion || record.PublishedAt.IsZero() || record.Evidence == nil || *record.Evidence != publication.Evidence {
 		return state.EndpointRecord{}, errors.New("invalid Bond endpoint response")
 	}
 	var extra any

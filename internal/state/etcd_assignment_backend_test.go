@@ -160,7 +160,7 @@ func TestEtcdAssignmentSetAtExactGuardedOperationBound(t *testing.T) {
 	ctx := context.Background()
 	sqlite, _ := openTestStore(t)
 	atom, node, heartbeat := createAssignmentTestFixture(t, sqlite, "fake-assignment-exact-bound")
-	fake := newMemoryEtcdAssignmentStore(28, 1<<20) // 26 assignment operations plus two Etcd safety guards
+	fake := newMemoryEtcdAssignmentStore(30, 1<<20) // 26 assignment operations plus four Etcd and Bond-view guards
 	seedMemoryEtcdAssignmentState(t, fake, sqlite, atom, node)
 	backend := memoryEtcdAssignmentBackend{store: fake}
 	heartbeat.Capacity.CPUMilli = 1000
@@ -445,6 +445,12 @@ func (s *memoryEtcdAssignmentStore) operationLimit() int {
 		return 0
 	}
 	return s.maxOps - 2
+}
+func (s *memoryEtcdAssignmentStore) bondOperationLimit() int {
+	if s.maxOps <= 4 {
+		return 0
+	}
+	return s.maxOps - 4
 }
 func (s *memoryEtcdAssignmentStore) transactionByteLimit() int {
 	limit := s.maxBytes - etcdStoreGuardByteOverhead()

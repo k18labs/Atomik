@@ -207,20 +207,10 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 	}
 	page := AssignmentPage{Items: make([]AssignmentEnvelope, 0, len(assignments))}
 	sentSpecs := make(map[string]struct{})
+	bondViews := make(map[string]int64)
+	bondViewChecked := make(map[string]bool)
 	for i, assignment := range assignments {
 		envelope := AssignmentEnvelope{Assignment: assignment}
-		if networkStore, ok := store.(state.BondNetworkBackend); ok && bondViewAssignmentEligible(assignment, time.Now().UTC()) {
-			view, err := networkStore.ListBondNetworkView(r.Context(), nodeID, assignment.AtomID, assignment.Generation)
-			if err != nil {
-				writeBondNetworkError(w, err)
-				return
-			}
-			if err := validateBondNetworkView(view, time.Now().UTC()); err != nil {
-				http.Error(w, "Bond network view is expired or invalid", http.StatusConflict)
-				return
-			}
-			envelope.BondNetworkViewVersion = view.Version
-		}
 		atom, err := store.GetAtom(r.Context(), assignment.AtomID)
 		if err != nil && !errors.Is(err, state.ErrNotFound) {
 			writeAssignmentError(w, err)
@@ -233,6 +223,21 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 				spec := atom.Spec
 				envelope.Spec = &spec
 				sentSpecs[key] = struct{}{}
+			}
+			if len(atom.Spec.Network.Bonds) > 0 && bondViewAssignmentEligible(assignment, time.Now().UTC()) {
+				if networkStore, ok := store.(state.BondNetworkBackend); ok {
+					key := assignment.AtomID + "/" + strconv.FormatInt(assignment.Generation, 10)
+					version := bondViews[key]
+					if !bondViewChecked[key] {
+						bondViewChecked[key] = true
+						view, viewErr := networkStore.ListBondNetworkView(r.Context(), nodeID, assignment.AtomID, assignment.Generation)
+						if viewErr == nil && validateBondNetworkView(view, time.Now().UTC()) == nil {
+							version = view.Version
+							bondViews[key] = version
+						}
+					}
+					envelope.BondNetworkViewVersion = version
+				}
 			}
 		}
 		page.Items = append(page.Items, envelope)

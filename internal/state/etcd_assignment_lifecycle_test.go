@@ -25,7 +25,7 @@ func TestEtcdAssignmentCancelAtExactGuardedOperationBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := createAgentProtocolAssignments(t, backend, atom, updatedNode)
-	fake.maxOps = 10 // eight cancellation operations plus two Etcd safety guards
+	fake.maxOps = 12 // eight cancellation operations plus four Etcd and Bond-view guards
 	cancelled, err := backend.CancelProposedAssignment(ctx, "operator", items[0].ID, items[0].FencingEpoch)
 	if err != nil || cancelled.State != AssignmentStopped {
 		t.Fatalf("cancel at exact guarded bound=%#v err=%v", cancelled, err)

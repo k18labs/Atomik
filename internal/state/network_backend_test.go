@@ -126,7 +126,9 @@ type bondNetworkBackend interface {
 	MarkAssignmentStarting(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	MarkAssignmentStarted(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
+	PublishVerifiedAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
 	WithdrawAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity) error
+	WithdrawAssignmentEndpointVersion(context.Context, string, string, network.AssignmentIdentity, int64) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
 	RequestAssignmentStop(context.Context, string, string, int64) (AssignmentRecord, error)
 	MarkAssignmentStopped(context.Context, string, string, string, int64) (AssignmentRecord, error)
@@ -255,6 +257,9 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil || published.Version != 1 {
 		t.Fatalf("publish web endpoint=%#v err=%v", published, err)
 	}
+	if err := backend.WithdrawAssignmentEndpointVersion(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("delayed unhealthy report with stale endpoint version error=%v, want ErrConflict", err)
+	}
 	if replay, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, webEndpoint); err != nil || replay.Version != published.Version {
 		t.Fatalf("lost-response replay=%#v err=%v", replay, err)
 	}
@@ -284,6 +289,17 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	}
 	if len(view.Peers) != 2 || view.Peers[0].NodeID == ids[2] || view.Peers[1].NodeID == ids[2] {
 		t.Fatalf("authorized peers = %#v, should exclude unrelated destination node", view.Peers)
+	}
+	// A view can be current when read and stale by the time the provider
+	// publishes. Mutating a peer overlay between those steps must fence the
+	// ready write even though the endpoint CAS version still matches.
+	changedOverlay := NodeOverlay{NodeID: ids[2], Version: 2, UnderlayAddress: netip.MustParseAddr("198.51.100.23"), ListenPort: 51821, OverlayCIDR: testPrivatePrefix(prefix+"-endpoints", 2), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+	if _, err := backend.PublishNodeOverlay(ctx, ids[2], fingerprints[2], 1, changedOverlay); err != nil {
+		t.Fatalf("mutate peer overlay after view read: %v", err)
+	}
+	staleEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: toIdentity(assignments[1]), NamespaceInode: 1, WorkloadAddress: netip.MustParseAddr("10.10.0.2"), OverlayAddress: webEndpoint.Endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: view.Version, VerifiedAt: time.Now().UTC()}
+	if _, err := backend.PublishVerifiedAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), published.Version, view.Version, time.Now().UTC().Add(time.Minute), webEndpoint, staleEvidence); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conditional endpoint publication after view mutation error=%v, want ErrConflict", err)
 	}
 	webAtom, err := backend.GetAtom(ctx, assignments[1].AtomID)
 	if err != nil {

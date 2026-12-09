@@ -22,6 +22,7 @@ import (
 type assignmentRecorder struct {
 	node                                                                                                   state.NodeRecord
 	atom                                                                                                   domain.Atom
+	atoms                                                                                                  map[string]domain.Atom
 	assignments                                                                                            []state.AssignmentRecord
 	getNodeCalls, getAtomCalls, listCalls, ackCalls, startingCalls, startedCalls, renewCalls, stoppedCalls int
 	recoveryCalls                                                                                          int
@@ -50,6 +51,9 @@ func (s *assignmentRecorder) GetAtom(_ context.Context, id string) (domain.Atom,
 		return domain.Atom{}, s.getAtomErr
 	}
 	if id != s.atom.Metadata.ID {
+		if atom, ok := s.atoms[id]; ok {
+			return atom, nil
+		}
 		return domain.Atom{}, state.ErrNotFound
 	}
 	return s.atom, nil
