@@ -38,6 +38,8 @@
 - Modify: `internal/domain/types.go`
 - Modify: `internal/config/config.go`
 - Modify: `internal/config/config_test.go`
+- Modify: `cmd/atomikd/agent_mode.go`
+- Modify: `cmd/atomikd/agent_mode_test.go`
 - Create: `internal/network/provider.go`
 - Create: `internal/network/provider_test.go`
 - Modify: `internal/admission/admission.go`
@@ -52,7 +54,8 @@
 
 - [ ] Add failing tests for malformed underlay address, invalid/overlapping overlay CIDR, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
 - [ ] Run `go test ./internal/config ./internal/admission ./internal/network` and confirm each new test fails for the intended missing contract.
-- [ ] Add TOML configuration for operator-supplied underlay address, UDP listen port, overlay allocation, and private state directory; validate bounds and reject absent required settings when Bonds are enabled.
+- [ ] Add workload-manifest parsing tests for namespace/name service identity and operator configuration tests for underlay address, UDP listen port, overlay allocation, and private state directory. Keep daemon networking settings separate from workload manifests.
+- [ ] Wire validated operator network settings from `cmd/atomikd/agent_mode.go` into the provider and reject enabling Bonds when required settings are absent.
 - [ ] Add typed versioned provider and evidence models with strict identity validation and canonical policy digest computation.
 - [ ] Run the focused tests and `go test ./internal/config ./internal/admission ./internal/network`.
 
@@ -86,8 +89,10 @@
 - Modify: `internal/agent/assignment_handler.go`
 - Modify: `internal/agent/assignment_client.go`
 - Modify: `internal/agent/client.go`
-- Modify: `internal/api/server.go`
-- Modify: `internal/api/server_test.go`
+- Modify: `internal/agent/handler.go`
+- Modify: `internal/agent/handler_test.go`
+- Modify: `internal/agent/assignment_handler.go`
+- Modify: `internal/agent/assignments_test.go`
 - Modify: `internal/agent/assignments_test.go`
 - Modify: `cmd/atomikd/agent_mode.go`
 
@@ -96,7 +101,7 @@
 - `PublishBondEndpoint(ctx, nodeID, identity, evidence, health) error` validates certificate/node binding, assignment epoch, provider version, evidence digest, and health state.
 - Assignment envelopes carry the network-view version needed to reject stale snapshots; no private key is ever serialized.
 
-- [ ] Add tests proving unregistered, revoked, wrong-certificate, stale-epoch, wrong-source, and non-monotonic view requests are rejected.
+- [ ] Add tests proving unregistered, revoked, wrong-certificate, stale-epoch, wrong-source, and non-monotonic view requests are rejected; verify `<name>.<namespace>.svc.atomik` resolution exposes no endpoint without a matching Bond.
 - [ ] Run focused API/agent tests and observe expected failures.
 - [ ] Implement handlers/client serialization using existing mutual TLS and node authorization middleware; ensure logs omit public/private key material and endpoint secrets.
 - [ ] Run `go test ./internal/api ./internal/agent` and Etcd-backed agent integration tests.

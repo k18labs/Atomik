@@ -9,6 +9,7 @@ Implement the Bond networking described in `DESIGN.md` for trusted native worklo
 - Place each supported native workload in its own Linux network namespace before its executable starts.
 - Connect participating nodes with a kernel WireGuard overlay using operator-configured, routable underlay addresses. A node key is generated and retained by that node; only the public key is exchanged, through the existing enrolled-node mTLS control channel.
 - Use `namespace/name` as the stable service identity. A Bond source must identify the declaring Atom; a destination must resolve to one or more current, ready assignments of that service.
+- Map the service identity `namespace/name` to the in-overlay DNS name `<name>.<namespace>.svc.atomik`. Each namespace resolver answers this name only for a source that has an authorized Bond to that identity. DNS queries are intercepted locally; arbitrary external DNS and egress remain denied.
 - Provide in-namespace service discovery for ready, authorized destinations. Enforce authorization separately in nftables; DNS answers are not access control.
 - Default deny workload traffic. Permit only the declared Bond protocols and ports to the resolved destination endpoints. Do not modify global host firewall policy or expose host services.
 - Bind every endpoint, overlay peer, route, namespace, and policy to node identity and the complete assignment identity, including fencing epoch. A stale epoch may not replace or remove a newer epoch's state.
