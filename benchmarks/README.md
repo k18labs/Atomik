@@ -60,6 +60,26 @@ set at both sizes. The host was not isolated from background work, so this is
 evidence of benchmark instability rather than a reliable capacity comparison;
 the Linux performance gate remains open.
 
+`cmd/atomik-runtime-bench` measures a local Linux native process lifecycle. It
+uses an explicitly trusted executable (default `/bin/sleep`), hashes it before
+preparation, persists process recovery records, times start and confirmed
+stop/cleanup, and samples RSS once from `/proc/<pid>/statm` after start. The RSS
+values are not peak RSS. This is a small process fixture and excludes the
+daemon, SQLite, concurrent workloads, CPU use, and crash-recovery time; do not
+use it as a production capacity claim. Run five times and retain each report:
+
+```sh
+ATOMIK_SOURCE_REVISION="$(git rev-parse HEAD)" go run ./cmd/atomik-runtime-bench \
+  -samples 100 \
+  -hardware "record CPU and memory here" > native-lifecycle.json
+```
+
+`linux-amd64-docker-desktop-7094299-native-lifecycle.json` is one 20-sample
+preliminary run on the same Docker Desktop Linux VM described above. Durable
+start measured 4.24 ms p50 / 8.94 ms p95; stop and cleanup measured 2.25 ms
+p50 / 2.82 ms p95; observed one-time RSS was 1.70 MiB p50 / 1.79 MiB p95.
+This result does not close end-to-end performance targets.
+
 Example:
 
 ```sh
