@@ -60,7 +60,7 @@ A single binary may expose `atomikd server`, `atomikd agent` and `atomikd standa
 | API | Versioned HTTP/JSON management API |
 | Agent transport | Authenticated TLS channel; gRPC candidate |
 | Local state | SQLite, transactional single-writer model |
-| HA state | Established Raft-backed store, candidate etcd; no custom consensus |
+| HA state | etcd v3, versioned key-value backend and no custom consensus; implementation pending ([ADR 0003](docs/adr/0003-high-availability-state-backend.md)) |
 | Configuration | TOML with strict schema validation |
 | OCI | Existing OCI-compatible runtime adapter |
 | WASM | wazero, WASI Preview 1 |

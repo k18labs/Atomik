@@ -98,4 +98,6 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
 - [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
+- [x] Select etcd v3 as the optional Raft-backed HA state direction; document atomicity, partition, migration, and recovery gates in ADR 0003.
+- [ ] Implement the etcd backend and prove atomic assignment/reservation behavior against a real quorum cluster.
 
