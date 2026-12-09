@@ -131,6 +131,14 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		etcdIntegrationCleanup(t, ctx, store, etcdAtomConformanceCleanupKeys([]domain.Atom{concurrent}))
 	})
 
+	t.Run("node admin backend conformance", func(t *testing.T) {
+		runEtcdNodeAdminBackendConformance(t, store, ctx)
+	})
+
+	t.Run("policy decision backend conformance", func(t *testing.T) {
+		runEtcdPolicyDecisionBackendConformance(t, store)
+	})
+
 	t.Run("linearizable get and snapshot pagination", func(t *testing.T) {
 		collection := etcdIntegrationCollection(t)
 		prefix, err := etcdCollectionPrefix(collection)
