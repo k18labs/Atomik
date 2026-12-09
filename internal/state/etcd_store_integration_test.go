@@ -139,6 +139,10 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		runEtcdPolicyDecisionBackendConformance(t, store)
 	})
 
+	t.Run("controller backend conformance", func(t *testing.T) {
+		runEtcdControllerBackendConformance(t, store)
+	})
+
 	t.Run("linearizable get and snapshot pagination", func(t *testing.T) {
 		collection := etcdIntegrationCollection(t)
 		prefix, err := etcdCollectionPrefix(collection)
@@ -461,7 +465,7 @@ func etcdIntegrationOptions(t *testing.T) EtcdOptions {
 			Certificates: []tls.Certificate{clientCertificate},
 		},
 		DialTimeout: 5 * time.Second,
-		MaxTxnOps:   16,
+		MaxTxnOps:   32,
 		MaxTxnBytes: 64 << 10,
 	}
 }
