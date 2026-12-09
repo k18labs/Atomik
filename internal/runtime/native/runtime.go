@@ -23,6 +23,7 @@ import (
 	"github.com/k18labs/atomik/internal/cgroup"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/logstore"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/sealverify"
 )
 
@@ -39,6 +40,7 @@ var (
 	ErrClosed            = errors.New("native runtime is closed")
 	ErrUnsupportedPolicy = errors.New("native runtime cannot enforce the requested security policy")
 	ErrUnknownHandle     = errors.New("unknown native process handle")
+	ErrLaunchUnconfirmed = errors.New("native runtime could not confirm the failed launch exited")
 )
 
 type Option func(*Runtime)
@@ -79,6 +81,16 @@ type Prepared struct {
 	runtimeID  string
 	spec       domain.AtomSpec
 	executable string
+	network    bool
+}
+
+// NetworkLaunch supplies verified provider descriptors and operator-selected
+// workload credentials. The credentials must be distinct from the agent's.
+type NetworkLaunch struct {
+	Target   network.NetworkLaunch
+	Evidence network.Evidence
+	UID      uint32
+	GID      uint32
 }
 
 // Handle identifies a process owned by a Runtime. It is not a PID credential.
@@ -146,6 +158,7 @@ type processRecord struct {
 	recovered      bool
 	identityError  string
 	pidfd          int
+	network        *networkRecovery
 }
 
 // WorkloadIdentity ties a process to one desired atom generation and replica.
@@ -160,10 +173,18 @@ type WorkloadIdentity struct {
 }
 
 type RecoveredProcess struct {
-	Owner   WorkloadIdentity `json:"owner"`
-	Handle  Handle           `json:"handle"`
-	Status  ProcessStatus    `json:"status"`
-	Unknown string           `json:"unknown,omitempty"`
+	Owner           WorkloadIdentity  `json:"owner"`
+	Handle          Handle            `json:"handle"`
+	Status          ProcessStatus     `json:"status"`
+	Unknown         string            `json:"unknown,omitempty"`
+	NetworkEvidence *network.Evidence `json:"network_evidence,omitempty"`
+}
+
+type networkRecovery struct {
+	Evidence        network.Evidence `json:"evidence"`
+	NamespaceDevice uint64           `json:"namespace_device"`
+	UID             uint32           `json:"uid"`
+	GID             uint32           `json:"gid"`
 }
 
 type recoveryEntry struct {
@@ -177,6 +198,7 @@ type recoveryEntry struct {
 	StartTicks uint64           `json:"start_ticks,omitempty"`
 	StartedAt  time.Time        `json:"started_at"`
 	Cgroup     bool             `json:"cgroup,omitempty"`
+	Network    *networkRecovery `json:"network,omitempty"`
 }
 
 type recoveryFile struct {
@@ -260,6 +282,19 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 // native process is allowed only for an explicitly trusted workload. Required
 // protections that this adapter cannot provide fail closed.
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	return r.prepare(ctx, spec, false)
+}
+
+// PrepareInNetwork validates a native workload for an assignment launch backed
+// by a verified network provider. StartOwnedInNetwork enforces that binding.
+func (r *Runtime) PrepareInNetwork(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	if !networkLaunchSupported() {
+		return Prepared{}, fmt.Errorf("native Bond launch requires Linux: %w", ErrUnsupportedPolicy)
+	}
+	return r.prepare(ctx, spec, true)
+}
+
+func (r *Runtime) prepare(ctx context.Context, spec domain.AtomSpec, inNetwork bool) (Prepared, error) {
 	if len(spec.SecretRefs) != 0 {
 		return Prepared{}, errors.New("protected secret references must be resolved before native preparation")
 	}
@@ -281,7 +316,10 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if spec.Security.MemoryRequired {
 		return Prepared{}, fmt.Errorf("native runtime has no required memory-hardening provider: %w", ErrUnsupportedPolicy)
 	}
-	if spec.Security.NetworkRequired || spec.Network.Required || len(spec.Network.Bonds) > 0 {
+	if spec.Network.Public && inNetwork {
+		return Prepared{}, fmt.Errorf("native Bond launch cannot expose a public network endpoint: %w", ErrUnsupportedPolicy)
+	}
+	if !inNetwork && (spec.Security.NetworkRequired || spec.Network.Required || len(spec.Network.Bonds) > 0) {
 		return Prepared{}, fmt.Errorf("native runtime cannot enforce required network policy or Bonds: %w", ErrUnsupportedPolicy)
 	}
 	if spec.Resources.Limits != nil && hasResourceLimits(*spec.Resources.Limits) && !r.cgroupAvailable {
@@ -326,7 +364,7 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 			return Prepared{}, fmt.Errorf("verify required artifact signature: %w", err)
 		}
 	}
-	return Prepared{runtimeID: r.identity, spec: spec, executable: executable}, nil
+	return Prepared{runtimeID: r.identity, spec: spec, executable: executable, network: inNetwork}, nil
 }
 
 func verifyDigest(path, expected string) error {
@@ -418,6 +456,16 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 // The random marker is inherited by the child and lets Recover locate it if
 // the daemon exits between process creation and PID persistence.
 func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner WorkloadIdentity) (Handle, error) {
+	return r.startOwned(ctx, prepared, owner, nil)
+}
+
+// StartOwnedInNetwork joins the verified provider namespace before executing
+// the pinned native workload. Kernel or identity failures block execution.
+func (r *Runtime) StartOwnedInNetwork(ctx context.Context, prepared Prepared, owner WorkloadIdentity, launch NetworkLaunch) (Handle, error) {
+	return r.startOwned(ctx, prepared, owner, &launch)
+}
+
+func (r *Runtime) startOwned(ctx context.Context, prepared Prepared, owner WorkloadIdentity, launch *NetworkLaunch) (Handle, error) {
 	if err := ctx.Err(); err != nil {
 		return Handle{}, err
 	}
@@ -427,12 +475,23 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	if err := validateWorkloadAssignmentIdentity(owner); err != nil {
 		return Handle{}, err
 	}
+	if prepared.network != (launch != nil) {
+		return Handle{}, fmt.Errorf("native preparation and launch require the same network policy: %w", ErrUnsupportedPolicy)
+	}
+	if launch != nil {
+		if err := validateNetworkLaunch(owner, *launch); err != nil {
+			return Handle{}, err
+		}
+		if r.recoveryFile == "" {
+			return Handle{}, errors.New("native Bond launch requires a configured recovery file")
+		}
+	}
 	if owner.AtomID != "" && !processRecoverySupported() {
 		return Handle{}, ErrRecoveryUnsupported
 	}
 	var launchArtifact *os.File
-	if prepared.spec.Security.VerifySignature {
-		if r.signatureVerifier == nil || !r.signatureVerifier.Available() {
+	if prepared.spec.Security.VerifySignature || launch != nil {
+		if prepared.spec.Security.VerifySignature && (r.signatureVerifier == nil || !r.signatureVerifier.Available()) {
 			return Handle{}, fmt.Errorf("required artifact signature verifier is unavailable: %w", ErrUnsupportedPolicy)
 		}
 		pathInfo, err := os.Lstat(prepared.executable)
@@ -448,11 +507,15 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 		if err != nil || !os.SameFile(pathInfo, openedInfo) {
 			return Handle{}, errors.New("signed artifact changed while opening for launch")
 		}
-		if err := verifyDigestOpenFile(launchArtifact, prepared.spec.Digest); err != nil {
-			return Handle{}, err
+		if prepared.spec.Digest != "" || prepared.spec.Security.VerifySignature {
+			if err := verifyDigestOpenFile(launchArtifact, prepared.spec.Digest); err != nil {
+				return Handle{}, err
+			}
 		}
-		if _, err := r.signatureVerifier.VerifyOpenFile(ctx, launchArtifact, prepared.spec.Security.SignaturePath, prepared.spec.Digest); err != nil {
-			return Handle{}, fmt.Errorf("recheck required artifact signature before launch: %w", err)
+		if prepared.spec.Security.VerifySignature {
+			if _, err := r.signatureVerifier.VerifyOpenFile(ctx, launchArtifact, prepared.spec.Security.SignaturePath, prepared.spec.Digest); err != nil {
+				return Handle{}, fmt.Errorf("recheck required artifact signature before launch: %w", err)
+			}
 		}
 	} else if err := verifyDigest(prepared.executable, prepared.spec.Digest); err != nil {
 		return Handle{}, err
@@ -502,7 +565,7 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	}
 	args := append([]string(nil), prepared.spec.Args...)
 	cmd := exec.CommandContext(r.ctx, prepared.executable, args...)
-	if launchArtifact != nil {
+	if launchArtifact != nil && launch == nil {
 		if err := configurePinnedExecutable(cmd, launchArtifact, prepared.executable); err != nil {
 			_ = cleanupGroup()
 			return Handle{}, fmt.Errorf("pin signed executable for launch: %w", err)
@@ -524,6 +587,15 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	configureCommand(cmd)
 	if group != nil {
 		configureCgroupCommand(cmd, int(group.FD()))
+	}
+	var launcher *networkLauncher
+	if launch != nil {
+		launcher, entry.Network, err = prepareNetworkLauncher(ctx, cmd, *launch, launchArtifact)
+		if err != nil {
+			_ = cleanupGroup()
+			return Handle{}, err
+		}
+		defer launcher.close()
 	}
 
 	r.mu.Lock()
@@ -592,6 +664,46 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	}
 	pid := cmd.Process.Pid
 	startTicks, identityErr := processStartTicks(pid)
+	if launcher != nil {
+		err := launcher.release(ctx, func() error {
+			if identityErr != nil {
+				return fmt.Errorf("read gated workload start time: %w", identityErr)
+			}
+			if err := verifyNetworkLaunchProcess(pid, startTicks, token, entry.Network); err != nil {
+				return err
+			}
+			entry.PID, entry.StartTicks = pid, startTicks
+			r.recovery[id] = entry
+			return r.persistRecoveryLocked()
+		})
+		if err != nil {
+			_ = killProcess(cmd)
+			_ = cmd.Wait()
+			cleanupErr := cleanupGroup()
+			// The launcher cannot execute before receiving permission. Once
+			// permission may have reached it, retain the recovery intent if
+			// exit and containment cannot both be confirmed.
+			exitConfirmed := false
+			if cleanupErr == nil && cmd.ProcessState != nil {
+				remaining, inspectErr := processGroupHasMembers(pid)
+				if inspectErr == nil && !remaining {
+					exitConfirmed = true
+					delete(r.recovery, id)
+					cleanupErr = r.persistRecoveryLocked()
+				} else {
+					cleanupErr = errors.Join(inspectErr, errors.New("cannot confirm gated workload tree exited"))
+				}
+			}
+			if r.logStore != nil {
+				_ = r.logStore.CloseHandle(id)
+			}
+			r.mu.Unlock()
+			if !exitConfirmed {
+				cleanupErr = errors.Join(cleanupErr, ErrLaunchUnconfirmed)
+			}
+			return Handle{}, errors.Join(fmt.Errorf("start native workload in its verified network: %w", err), cleanupErr)
+		}
+	}
 	if identityErr != nil && owner.AtomID != "" {
 		// Keep the child supervised and retain the PID-less durable intent. A
 		// future daemon can locate it by marker; treating this as a launch error
@@ -599,7 +711,7 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 		startTicks = 0
 		slog.Warn("could not read native process start time; retaining marker-only recovery intent", "handle", id, "pid", pid, "error", identityErr)
 	}
-	if owner.AtomID != "" && identityErr == nil {
+	if owner.AtomID != "" && identityErr == nil && launcher == nil {
 		entry.PID, entry.StartTicks = pid, startTicks
 		r.recovery[id] = entry
 		// The pre-launch token entry remains sufficient if this update fails.
@@ -610,7 +722,7 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	record := &processRecord{
 		cmd: cmd, stdout: stdout, stderr: stderr, stdoutRedactor: stdoutRedactor, stderrRedactor: stderrRedactor,
 		startedAt: entry.StartedAt, done: make(chan struct{}), cgroup: group,
-		pid: pid, startTicks: startTicks, token: token, owner: owner, pidfd: -1,
+		pid: pid, startTicks: startTicks, token: token, owner: owner, pidfd: -1, network: entry.Network,
 	}
 	r.processes[id] = record
 	r.mu.Unlock()
@@ -883,6 +995,9 @@ func (r *Runtime) killAndWaitCgroup(record *processRecord, cause error) error {
 		}
 		if !alive {
 			return errors.Join(cause, errors.New("recorded process exited before cgroup cleanup could be confirmed"))
+		}
+		if err := verifyProcessNetworkNamespace(record.pid, record.network); err != nil {
+			return errors.Join(cause, fmt.Errorf("refuse cgroup cleanup for unverified network namespace: %w", err))
 		}
 	}
 	killErr := record.cgroup.Kill()

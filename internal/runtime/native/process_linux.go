@@ -25,7 +25,10 @@ import (
 var cgroupProbeCache sync.Map
 
 func configureCommand(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
 }
 
 // configurePinnedExecutable passes an already verified open file to the
@@ -53,7 +56,12 @@ func configureCgroupCommand(cmd *exec.Cmd, fd int) {
 	if fd < 0 {
 		return
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, UseCgroupFD: true, CgroupFD: fd}
+	if cmd.SysProcAttr == nil {
+		configureCommand(cmd)
+	}
+	cmd.SysProcAttr.Setpgid = true
+	cmd.SysProcAttr.UseCgroupFD = true
+	cmd.SysProcAttr.CgroupFD = fd
 }
 
 func signalProcess(cmd *exec.Cmd) error {
@@ -119,6 +127,9 @@ func signalRecoveredGroup(record *processRecord, signal unix.Signal) error {
 			return err
 		}
 	} else if alive {
+		if err := verifyProcessNetworkNamespace(record.pid, record.network); err != nil {
+			return err
+		}
 		leaderGroup, _, groupErr := processGroup(record.pid)
 		if groupErr != nil {
 			return groupErr
@@ -154,8 +165,11 @@ func signalRecoveredGroup(record *processRecord, signal unix.Signal) error {
 		}
 		groupAgain, ticksAgain, statErr := processGroup(pid)
 		if statErr == nil && groupAgain == record.pid && ticksAgain == ticks {
-			signalErr := unix.PidfdSendSignal(fd, signal, nil, 0)
-			if signalErr != nil && !errors.Is(signalErr, unix.ESRCH) {
+			if nsErr := verifyProcessNetworkNamespace(pid, record.network); nsErr != nil {
+				if !errors.Is(nsErr, os.ErrNotExist) {
+					failures = append(failures, fmt.Errorf("verify network namespace of process-group member %d: %w", pid, nsErr))
+				}
+			} else if signalErr := unix.PidfdSendSignal(fd, signal, nil, 0); signalErr != nil && !errors.Is(signalErr, unix.ESRCH) {
 				failures = append(failures, fmt.Errorf("signal verified process-group member %d: %w", pid, signalErr))
 			}
 		}

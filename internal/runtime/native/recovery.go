@@ -14,9 +14,56 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/cgroup"
+	"github.com/k18labs/atomik/internal/network"
 )
 
 var ErrRecoveryUnsupported = errors.New("verified process adoption is unsupported on this platform")
+
+// UpdateNetworkEvidence persists a newer verified provider view for the
+// existing process. Identity, namespace, address, and credentials stay bound
+// to the original launch intent.
+func (r *Runtime) UpdateNetworkEvidence(ctx context.Context, handle Handle, evidence network.Evidence) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	record := r.processes[handle.ID]
+	if record == nil {
+		return ErrUnknownHandle
+	}
+	entry, exists := r.recovery[handle.ID]
+	if !exists || entry.Network == nil {
+		return errors.New("process has no durable verified network state")
+	}
+	select {
+	case <-record.done:
+		return os.ErrProcessDone
+	default:
+	}
+	if err := validateNetworkEvidence(entry.Owner, evidence); err != nil {
+		return err
+	}
+	previous := entry.Network.Evidence
+	if previous.NamespaceInode != evidence.NamespaceInode || previous.OverlayAddress != evidence.OverlayAddress ||
+		previous.WorkloadAddress != evidence.WorkloadAddress || previous.ViewVersion > evidence.ViewVersion ||
+		previous.ViewVersion == evidence.ViewVersion && previous.PolicyDigest != evidence.PolicyDigest {
+		return network.ErrIdentityMismatch
+	}
+	if previous.Equal(evidence) {
+		return nil
+	}
+	priorEntry := entry
+	next := *entry.Network
+	next.Evidence = evidence
+	entry.Network = &next
+	r.recovery[handle.ID] = entry
+	if err := r.persistRecoveryLocked(); err != nil {
+		r.recovery[handle.ID] = priorEntry
+		return fmt.Errorf("persist updated native process network evidence: %w", err)
+	}
+	return nil
+}
 
 func validateWorkloadAssignmentIdentity(owner WorkloadIdentity) error {
 	if owner.AssignmentID == "" && owner.FencingEpoch == 0 {
@@ -84,6 +131,13 @@ func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
 			recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: "pin verified process identity: " + err.Error()})
 			continue
 		}
+		if entry.Network != nil {
+			if err := verifyNetworkLaunchProcess(pid, ticks, entry.Token, entry.Network); err != nil {
+				_ = closeProcessHandle(pidfd)
+				recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Unknown: err.Error()})
+				continue
+			}
+		}
 		var group = (*cgroup.Group)(nil)
 		if entry.Cgroup {
 			if r.cgroupRoot == "" {
@@ -108,7 +162,7 @@ func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
 		record := &processRecord{
 			cmd: cmd, stdout: newRingBuffer(r.logLimit), stderr: newRingBuffer(r.logLimit),
 			startedAt: entry.StartedAt, done: make(chan struct{}), cgroup: group,
-			pid: pid, startTicks: ticks, token: entry.Token, owner: entry.Owner, recovered: true, pidfd: pidfd,
+			pid: pid, startTicks: ticks, token: entry.Token, owner: entry.Owner, recovered: true, pidfd: pidfd, network: entry.Network,
 		}
 		r.mu.Lock()
 		if existing := r.processes[entry.HandleID]; existing != nil {
@@ -123,7 +177,12 @@ func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
 		r.mu.Unlock()
 		go r.waitAdopted(entry.HandleID, record)
 		status := ProcessStatus{ID: entry.HandleID, PID: pid, State: ProcessRunning, StartedAt: entry.StartedAt}
-		recovered = append(recovered, RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Status: status})
+		item := RecoveredProcess{Owner: entry.Owner, Handle: Handle{ID: entry.HandleID}, Status: status}
+		if entry.Network != nil {
+			evidence := entry.Network.Evidence
+			item.NetworkEvidence = &evidence
+		}
+		recovered = append(recovered, item)
 	}
 	return recovered, nil
 }
@@ -133,6 +192,9 @@ func (r *Runtime) waitAdopted(id string, record *processRecord) {
 	defer ticker.Stop()
 	for range ticker.C {
 		alive, err := verifyProcessIdentity(record.pid, record.startTicks, record.token)
+		if err == nil && alive {
+			err = verifyProcessNetworkNamespace(record.pid, record.network)
+		}
 		r.mu.Lock()
 		if err != nil {
 			record.identityError = err.Error()
@@ -232,6 +294,9 @@ func (r *Runtime) loadRecoveryLocked() error {
 		}
 		if err := validateWorkloadAssignmentIdentity(entry.Owner); err != nil {
 			return fmt.Errorf("process recovery record has invalid assignment identity: %w", err)
+		}
+		if err := validateNetworkRecovery(entry.Owner, entry.Network); err != nil {
+			return fmt.Errorf("process recovery record has invalid network identity: %w", err)
 		}
 		if _, exists := r.recovery[entry.HandleID]; exists {
 			return errors.New("duplicate handle in process recovery registry")

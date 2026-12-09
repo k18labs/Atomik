@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/k18labs/atomik/internal/network"
 )
 
 func processRecoverySupported() bool { return true }
@@ -166,7 +168,7 @@ func findVerifiedProcess(entry recoveryEntry) (int, uint64, error) {
 		if !alive {
 			return 0, 0, errors.New("persisted process is no longer running")
 		}
-		if err := verifyExecutable(entry.PID, entry.Executable, entry.Device, entry.Inode); err != nil {
+		if err := verifyRecoveryProcess(entry.PID, entry); err != nil {
 			return 0, 0, err
 		}
 		return entry.PID, entry.StartTicks, nil
@@ -185,7 +187,7 @@ func findVerifiedProcess(entry recoveryEntry) (int, uint64, error) {
 		if err != nil || !hasRecoveryMarker(env, entry.Token) {
 			continue
 		}
-		if err := verifyExecutable(pid, entry.Executable, entry.Device, entry.Inode); err != nil {
+		if err := verifyRecoveryProcess(pid, entry); err != nil {
 			continue
 		}
 		ticks, err := readProcStartTicks(pid)
@@ -201,6 +203,92 @@ func findVerifiedProcess(entry recoveryEntry) (int, uint64, error) {
 		return 0, 0, errors.New("launch intent has no verifiable matching process; refusing automatic restart")
 	}
 	return foundPID, foundTicks, nil
+}
+
+func verifyRecoveryProcess(pid int, entry recoveryEntry) error {
+	if err := verifyExecutable(pid, entry.Executable, entry.Device, entry.Inode); err != nil {
+		return err
+	}
+	if entry.Network == nil {
+		return nil
+	}
+	if err := verifyProcessNetworkNamespace(pid, entry.Network); err != nil {
+		return err
+	}
+	return verifyProcessNetworkCredentials(pid, entry.Network)
+}
+
+func verifyNetworkLaunchProcess(pid int, startTicks uint64, token string, record *networkRecovery) error {
+	alive, err := verifyProcessIdentity(pid, startTicks, token)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		return os.ErrProcessDone
+	}
+	group, _, err := processGroup(pid)
+	if err != nil {
+		return err
+	}
+	if group != pid {
+		return errors.New("gated native process does not lead its assigned process group")
+	}
+	if err := verifyProcessNetworkNamespace(pid, record); err != nil {
+		return err
+	}
+	return verifyProcessNetworkCredentials(pid, record)
+}
+
+func verifyProcessNetworkNamespace(pid int, record *networkRecovery) error {
+	if record == nil {
+		return nil
+	}
+	procNamespace := filepath.Join("/proc", strconv.Itoa(pid), "ns", "net")
+	device, inode, err := executableIdentity(procNamespace)
+	if err != nil {
+		return fmt.Errorf("inspect workload network namespace: %w", err)
+	}
+	if device != record.NamespaceDevice || inode != record.Evidence.NamespaceInode {
+		return fmt.Errorf("workload network namespace differs from the verified provider: %w", network.ErrIdentityMismatch)
+	}
+	return nil
+}
+
+func verifyProcessNetworkCredentials(pid int, record *networkRecovery) error {
+	if record == nil {
+		return nil
+	}
+	status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	if err != nil {
+		return fmt.Errorf("inspect workload credentials: %w", err)
+	}
+	// Verify all user/group IDs, supplementary groups, and capability sets.
+	uid, gid := strconv.FormatUint(uint64(record.UID), 10), strconv.FormatUint(uint64(record.GID), 10)
+	want := map[string]string{
+		"Uid":    strings.Join([]string{uid, uid, uid, uid}, " "),
+		"Gid":    strings.Join([]string{gid, gid, gid, gid}, " "),
+		"Groups": "", "NoNewPrivs": "1",
+		"CapInh": "0000000000000000", "CapPrm": "0000000000000000",
+		"CapEff": "0000000000000000", "CapBnd": "0000000000000000", "CapAmb": "0000000000000000",
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		expected, checked := want[key]
+		if !checked {
+			continue
+		}
+		if strings.Join(strings.Fields(value), " ") != expected {
+			return fmt.Errorf("workload privilege check failed for %s: %w", key, network.ErrIdentityMismatch)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		return errors.New("cannot confirm all workload credentials and capability sets")
+	}
+	return nil
 }
 
 func verifyExecutable(pid int, expected string, device, inode uint64) error {
