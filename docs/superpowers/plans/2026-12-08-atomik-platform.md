@@ -113,6 +113,6 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Wire explicit daemon etcd selection with mTLS, imported-marker readiness, restore fencing, and no HA/distributed capability claim.
 - [x] Add a validated offline export/import CLI against a real ready-marked etcd target; export is read-only and import is digest-bound, resumable, bounded, and verified before readiness.
 - [x] Add an integration harness against a real mutual-TLS three-member etcd quorum for management and assignment/reservation conformance.
-- [x] Exercise the assignment worker over mutual TLS against the shared Etcd backend, including stale fencing rejection and lease-expiry partition recovery across worker restart with durable stop-journal replay.
+- [x] Exercise the assignment worker over mutual TLS against the shared Etcd backend, including stale fencing rejection, control-plane partition recovery, and real quorum loss while stopping. Verify the local process is cleaned once, the durable stop journal and reservation remain until quorum returns, and restart replay commits stop confirmation.
 - [x] Complete quorum-loss tests for assignment creation, stop confirmation, node revocation, and audit commits, plus end-to-end restore/recovery against a real three-member cluster. HA and distributed-agent capabilities remain disabled until broader distributed partition and fencing gates pass.
 

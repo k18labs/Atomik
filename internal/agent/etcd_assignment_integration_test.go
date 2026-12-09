@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,8 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/state"
 )
+
+const etcdIntegrationQuorumLossEnv = "ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS"
 
 // TestEtcdBackedAssignmentWorkerMTLS exercises an authenticated agent against
 // assignment state stored in the real three-member Etcd fixture.
@@ -140,6 +144,10 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	if runtime.startCalls() != 1 {
 		t.Fatalf("duplicate assignment delivery started runtime %d times; want exactly once", runtime.startCalls())
 	}
+	if os.Getenv(etcdIntegrationQuorumLossEnv) == "1" {
+		exerciseEtcdAgentQuorumLoss(t, ctx, backend, worker, client, runtime, artifacts, journalPath, nodeID, assignments[0])
+		return
+	}
 
 	// Once the local lease expires, the agent must stop and clean up its process,
 	// but keep the Etcd reservation until stop confirmation reaches the control
@@ -198,6 +206,115 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	if len(restartedWorker.processes) != 0 || runtime.stopCalls != 1 || runtime.cleanupCall != 1 || restartedRuntime.stopCalls != 0 || restartedRuntime.cleanupCall != 0 {
 		t.Fatalf("stop replay duplicated cleanup or retained process: processes=%#v original-stop=%d original-cleanup=%d restarted-stop=%d restarted-cleanup=%d", restartedWorker.processes, runtime.stopCalls, runtime.cleanupCall, restartedRuntime.stopCalls, restartedRuntime.cleanupCall)
 	}
+}
+
+func exerciseEtcdAgentQuorumLoss(t *testing.T, ctx context.Context, backend *state.EtcdAtomBackend, worker *AssignmentWorker, client *Client, runtime *workerRuntime, artifacts *artifact.Store, journalPath, nodeID string, assignment state.AssignmentRecord) {
+	t.Helper()
+	processKey := assignmentKey(assignment.ID, assignment.FencingEpoch)
+	process := worker.processes[processKey]
+	if process == nil || process.stopped {
+		t.Fatalf("expected a running local process before quorum loss: %#v", process)
+	}
+	quorumStopped := false
+	startMembers := func() error {
+		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer restoreCancel()
+		return etcdIntegrationCompose(restoreCtx, "up", "-d", "--wait", "--wait-timeout", "75", "etcd2", "etcd3")
+	}
+	restore := func() error {
+		if err := startMembers(); err != nil {
+			return err
+		}
+		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer restoreCancel()
+		if err := backend.Ping(restoreCtx); err != nil {
+			return err
+		}
+		quorumStopped = false
+		return nil
+	}
+	t.Cleanup(func() {
+		if quorumStopped {
+			if err := startMembers(); err != nil {
+				t.Errorf("restore Etcd quorum after agent test: %v", err)
+			}
+		}
+	})
+	stopCtx, stopCancel := context.WithTimeout(ctx, 20*time.Second)
+	err := etcdIntegrationCompose(stopCtx, "stop", "-t", "1", "etcd2", "etcd3")
+	stopCancel()
+	if err != nil {
+		t.Fatalf("stop two Etcd members: %v", err)
+	}
+	quorumStopped = true
+
+	process.leaseExpires = time.Now().Add(-time.Second)
+	shortCtx, shortCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = worker.Reconcile(shortCtx)
+	shortCancel()
+	if err == nil {
+		t.Fatal("expected lease-expiry reconciliation to report failed durable stop confirmation without quorum")
+	}
+	process = worker.processes[processKey]
+	if process == nil || !process.stopped || runtime.stopCalls != 1 || runtime.cleanupCall != 1 {
+		t.Fatalf("local process was not stopped and cleaned exactly once during quorum loss: process=%#v stop=%d cleanup=%d", process, runtime.stopCalls, runtime.cleanupCall)
+	}
+	journal := worker.stopJournal.snapshot()
+	if len(journal) != 1 || journal[0].AssignmentID != assignment.ID || journal[0].FencingEpoch != assignment.FencingEpoch || !journal[0].CleanupComplete {
+		t.Fatalf("durable local stop journal missing after quorum loss: %#v", journal)
+	}
+	if _, err := backend.GetAssignment(ctx, assignment.ID); err == nil {
+		t.Fatal("linearizable assignment read succeeded without quorum")
+	}
+	if err := restore(); err != nil {
+		t.Fatalf("restore Etcd quorum: %v", err)
+	}
+	current, err := backend.GetAssignment(ctx, assignment.ID)
+	if err != nil || current.State != state.AssignmentRunning {
+		t.Fatalf("quorum loss changed assignment before stop confirmation replay: %#v err=%v", current, err)
+	}
+	reserved, err := backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(reserved) != 1 || reserved[0].ID != assignment.ID {
+		t.Fatalf("quorum loss released the reservation before stop confirmation replay: %#v err=%v", reserved, err)
+	}
+
+	restartedRuntime := &workerRuntime{}
+	restartedWorker, err := NewAssignmentWorkerWithStopJournal(ctx, nodeID, client, restartedRuntime, artifacts, journalPath)
+	if err != nil {
+		t.Fatalf("reopen worker stop journal after restart: %v", err)
+	}
+	if err := restartedWorker.Reconcile(ctx); err != nil {
+		t.Fatalf("replay durable stop confirmation after quorum recovery: %v", err)
+	}
+	current, err = backend.GetAssignment(ctx, assignment.ID)
+	if err != nil || current.State != state.AssignmentStopped {
+		t.Fatalf("assignment after durable stop replay: %#v err=%v", current, err)
+	}
+	reserved, err = backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(reserved) != 0 {
+		t.Fatalf("reservation after confirmed stop replay: %#v err=%v", reserved, err)
+	}
+	if len(worker.stopJournal.snapshot()) != 1 || len(restartedWorker.stopJournal.snapshot()) != 0 {
+		t.Fatalf("stop journal was not acknowledged exactly once after recovery: original=%#v restarted=%#v", worker.stopJournal.snapshot(), restartedWorker.stopJournal.snapshot())
+	}
+	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 || restartedRuntime.stopCalls != 0 || restartedRuntime.cleanupCall != 0 {
+		t.Fatalf("quorum recovery replay repeated process cleanup: original-stop=%d original-cleanup=%d restarted-stop=%d restarted-cleanup=%d", runtime.stopCalls, runtime.cleanupCall, restartedRuntime.stopCalls, restartedRuntime.cleanupCall)
+	}
+}
+
+func etcdIntegrationCompose(ctx context.Context, args ...string) error {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		return fmt.Errorf("resolve integration test source path for Docker Compose fixture")
+	}
+	composeFile := filepath.Join(filepath.Dir(sourceFile), "..", "..", "testdata", "etcd", "docker-compose.yml")
+	composeArgs := append([]string{"compose", "--project-name", "atomik-etcd-integration", "-f", composeFile}, args...)
+	command := exec.CommandContext(ctx, "docker", composeArgs...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker %s: %w: %s", strings.Join(composeArgs, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }
 
 func openEtcdAgentIntegrationStore(t *testing.T, ctx context.Context) *state.EtcdStore {
