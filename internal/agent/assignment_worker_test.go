@@ -35,6 +35,18 @@ type workerControl struct {
 	stopAfterAck        bool
 }
 
+func privateStopJournalTestDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "agent-state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func (c *workerControl) ListAssignments(ctx context.Context, _ string) ([]AssignmentEnvelope, error) {
 	c.listCalls++
 	if c.listErr != nil {
@@ -385,7 +397,7 @@ func TestAssignmentWorkerRetriesRemoteStoppedConfirmation(t *testing.T) {
 
 func TestAssignmentWorkerReplaysConfirmedStopAfterRestart(t *testing.T) {
 	worker, control, runtime, assignment := workerFixture(t)
-	journalPath := filepath.Join(t.TempDir(), "stop-confirmations.json")
+	journalPath := filepath.Join(privateStopJournalTestDir(t), "stop-confirmations.json")
 	journal, err := openStopConfirmationJournal(journalPath, "node-a")
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +442,7 @@ func TestAssignmentWorkerReplaysConfirmedStopAfterRestart(t *testing.T) {
 
 func TestAssignmentWorkerDoesNotReplayStopBeforeCleanupCompletes(t *testing.T) {
 	worker, control, _, assignment := workerFixture(t)
-	journal, err := openStopConfirmationJournal(filepath.Join(t.TempDir(), "stop-confirmations.json"), "node-a")
+	journal, err := openStopConfirmationJournal(filepath.Join(privateStopJournalTestDir(t), "stop-confirmations.json"), "node-a")
 	if err != nil {
 		t.Fatal(err)
 	}
