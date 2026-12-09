@@ -106,6 +106,14 @@ is a short idle observation, not a CPU average or peak-memory measurement; it
 does not cover concurrent workloads, sustained operation, or a representative
 production host.
 
+An enrolled, idle agent built from the same source tree ran beside the daemon
+and a three-member Etcd fixture in a Go 1.27.4 Linux AMD64 container under
+Docker Desktop. Two process snapshots 15 seconds apart reported 21,332 KiB and
+21,328 KiB RSS, with 0.0% CPU in both snapshots. It sent its initial mTLS
+heartbeat and remained connected; no workload was assigned. This short
+observation is below the initial 32 MiB idle-agent RSS target, but it is not a
+sustained CPU average or production-host capacity result.
+
 Five 100-sample ARM64 lifecycle reports from commit `b3a39a1` are recorded as
 `linux-arm64-docker-emulated-b3a39a1d8336c6a7e13abf69c193feddb1c0dd9c-native-lifecycle-run1.json`
 through the corresponding `run5.json`. They ran
