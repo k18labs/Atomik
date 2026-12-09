@@ -213,6 +213,12 @@ func verify(args []string) error {
 		if len(parts) != 2 {
 			return errors.New("invalid SHA256SUMS line")
 		}
+		if len(parts[0]) != sha256.Size*2 {
+			return fmt.Errorf("invalid SHA-256 digest for %s", parts[1])
+		}
+		if _, err := hex.DecodeString(parts[0]); err != nil {
+			return fmt.Errorf("invalid SHA-256 digest for %s", parts[1])
+		}
 		name := filepath.Base(parts[1])
 		if name != parts[1] || name == "SHA256SUMS" || seen[name] {
 			return fmt.Errorf("invalid or duplicate asset name %q", parts[1])
@@ -250,6 +256,9 @@ func verify(args []string) error {
 		if !found {
 			return fmt.Errorf("missing archive for %s/%s", target.goos, target.goarch)
 		}
+	}
+	if !seen["atomik_sbom.spdx.json"] {
+		return errors.New("missing SPDX SBOM")
 	}
 	fmt.Println("verified release checksums and archives")
 	return nil
