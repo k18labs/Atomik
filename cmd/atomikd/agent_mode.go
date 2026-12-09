@@ -29,8 +29,8 @@ import (
 type networkProviderFactory func(network.Config) (network.Provider, error)
 
 func runAgent(args []string) error {
-	return runAgentWithNetworkProvider(args, func(network.Config) (network.Provider, error) {
-		return nil, network.ErrUnavailable
+	return runAgentWithNetworkProvider(args, func(cfg network.Config) (network.Provider, error) {
+		return newPlatformBondProvider(cfg)
 	})
 }
 
@@ -46,11 +46,14 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 	interval := flags.Duration("heartbeat-interval", 10*time.Second, "node heartbeat interval (1s-5m)")
 	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
 	var networkOptions config.AgentNetworkOptions
+	var provider network.Provider
 	flags.BoolVar(&networkOptions.Enabled, "enable-bonds", false, "enable the node-local Bonds network provider")
 	flags.StringVar(&networkOptions.UnderlayAddress, "bond-underlay-address", "", "reachable IP address for the WireGuard tunnel")
 	flags.IntVar(&networkOptions.ListenPort, "bond-listen-port", 0, "WireGuard UDP listen port")
 	flags.StringVar(&networkOptions.OverlayCIDR, "bond-overlay-cidr", "", "overlay CIDR allocated to this node")
 	flags.StringVar(&networkOptions.StateDir, "bond-state-dir", "", "absolute path to private Bonds provider state")
+	flags.UintVar(&networkOptions.WorkloadUID, "bond-workload-uid", 0, "dedicated unprivileged UID for native Bond workloads")
+	flags.UintVar(&networkOptions.WorkloadGID, "bond-workload-gid", 0, "dedicated unprivileged GID for native Bond workloads")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -72,10 +75,18 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 		if err != nil {
 			return fmt.Errorf("--bond-state-dir: %w", err)
 		}
-		if _, err := newNetworkProvider(networkConfig); err != nil {
+		networkConfig.NodeID = *nodeID
+		provider, err = newNetworkProvider(networkConfig)
+		if err != nil {
 			return fmt.Errorf("initialize Bonds: %w", err)
 		}
-		return fmt.Errorf("%w: assignment worker has no Bonds integration", network.ErrUnavailable)
+	}
+	if provider != nil {
+		defer func() {
+			if closer, ok := provider.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
+		}()
 	}
 	if err := validateAgentListenerOptions("configured", *clientCert, *clientKey, *serverCA); err != nil {
 		return err
@@ -112,6 +123,30 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 	if err != nil {
 		_ = nativeRuntime.Close()
 		return err
+	}
+	if networkOptions.Enabled {
+		if err := worker.ConfigureBonds(provider, client, uint32(networkOptions.WorkloadUID), uint32(networkOptions.WorkloadGID)); err != nil {
+			_ = nativeRuntime.Close()
+			return err
+		}
+		publicKey, err := provider.PublicKey()
+		if err != nil {
+			_ = nativeRuntime.Close()
+			return fmt.Errorf("load Bonds public key: %w", err)
+		}
+		existing, overlayErr := client.BondNodeOverlay(ctx, *nodeID)
+		expectedVersion := int64(0)
+		if overlayErr == nil {
+			expectedVersion = existing.Version
+		} else if !errors.Is(overlayErr, agentruntime.ErrBondNodeOverlayNotFound) {
+			_ = nativeRuntime.Close()
+			return fmt.Errorf("read existing Bonds node overlay: %w", overlayErr)
+		}
+		overlay := state.NodeOverlay{NodeID: *nodeID, UnderlayAddress: networkConfig.UnderlayAddress, ListenPort: networkConfig.ListenPort, OverlayCIDR: networkConfig.OverlayCIDR, PublicKey: publicKey}
+		if _, err := client.PublishNodeOverlay(ctx, *nodeID, expectedVersion, overlay); err != nil {
+			_ = nativeRuntime.Close()
+			return fmt.Errorf("publish Bonds node overlay: %w", err)
+		}
 	}
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()

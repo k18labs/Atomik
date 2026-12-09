@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -48,6 +49,22 @@ type assignmentTransitionRequest struct {
 // NewAssignmentHandler serves the mTLS assignment lifecycle endpoints.
 func NewAssignmentHandler(store AssignmentStore) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/bond-network-view" || r.URL.Path == "/v1/agent/bond-endpoints" || r.URL.Path == "/v1/agent/bond-endpoint-claims" {
+			if bondStore, ok := store.(BondNetworkStore); ok {
+				NewBondNetworkHandler(bondStore).ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "Bond network protocol unavailable", http.StatusNotImplemented)
+			return
+		}
+		if r.URL.Path == "/v1/agent/bond-node-overlay" {
+			if bondStore, ok := store.(BondNetworkStore); ok {
+				NewBondNodeOverlayHandler(bondStore).ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "Bond network protocol unavailable", http.StatusNotImplemented)
+			return
+		}
 		if r.URL.Path == "/v1/agent/recovery-decisions" {
 			serveRecoveryDecision(w, r, store)
 			return
@@ -200,6 +217,14 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 		http.Error(w, "node is not authorized", http.StatusForbidden)
 		return
 	}
+	var networkStore interface {
+		ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
+	}
+	if typed, ok := store.(interface {
+		ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
+	}); ok {
+		networkStore = typed
+	}
 	assignments, err := store.ListAssignmentsForNode(r.Context(), nodeID, limit, offset)
 	if err != nil {
 		writeAssignmentError(w, err)
@@ -225,7 +250,7 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 				sentSpecs[key] = struct{}{}
 			}
 			if len(atom.Spec.Network.Bonds) > 0 && bondViewAssignmentEligible(assignment, time.Now().UTC()) {
-				if networkStore, ok := store.(state.BondNetworkBackend); ok {
+				if networkStore != nil {
 					key := assignment.AtomID + "/" + strconv.FormatInt(assignment.Generation, 10)
 					version := bondViews[key]
 					if !bondViewChecked[key] {

@@ -6,6 +6,7 @@ package linux
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,21 +16,24 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/health"
 	network "github.com/k18labs/atomik/internal/network"
 )
 
 var ErrNotFound = errors.New("network reservation not found")
 
 type Config struct {
-	NodeID             string
-	UnderlayAddress    netip.Addr
-	ListenPort         uint16
-	OverlayCIDR        netip.Prefix
-	StateDir           string
-	NodePrivateKeyPath string
+	NodeID               string
+	UnderlayAddress      netip.Addr
+	ListenPort           uint16
+	OverlayCIDR          netip.Prefix
+	StateDir             string
+	NodePrivateKeyPath   string
+	NetworkNamespacePath string
 }
 
 // StateStore must durably fence reservations before Prepare returns.
@@ -44,6 +48,11 @@ type StateStore interface {
 	Update(context.Context, Reservation, int64) error
 	List(context.Context) ([]Reservation, error)
 	Lock(context.Context) (func(), error)
+}
+
+type peerSnapshotStore interface {
+	PeerSnapshot(context.Context) ([]network.NodePeer, int64, error)
+	SavePeerSnapshot(context.Context, []network.NodePeer, int64) error
 }
 
 type Reservation struct {
@@ -80,11 +89,17 @@ type Provider struct {
 }
 
 func NewLinuxProvider(config Config, store StateStore, ops KernelOps) (*Provider, error) {
-	if config.NodeID == "" || !config.UnderlayAddress.IsValid() || !config.UnderlayAddress.IsGlobalUnicast() || config.ListenPort == 0 || network.ValidateOverlayPrefix(config.OverlayCIDR) != nil || !filepath.IsAbs(config.StateDir) || store == nil {
+	if config.NodeID == "" || !config.UnderlayAddress.IsValid() || !config.UnderlayAddress.IsGlobalUnicast() || config.ListenPort == 0 || network.ValidateOverlayPrefix(config.OverlayCIDR) != nil || !filepath.IsAbs(config.StateDir) || config.NodePrivateKeyPath != "" && !filepath.IsAbs(config.NodePrivateKeyPath) || config.NetworkNamespacePath != "" && !filepath.IsAbs(config.NetworkNamespacePath) || store == nil {
 		return nil, fmt.Errorf("%w: invalid Linux provider configuration", network.ErrInvalid)
+	}
+	if config.OverlayCIDR.Addr().Is6() {
+		return nil, fmt.Errorf("%w: IPv6 workload overlays are unsupported until neighbor discovery policy is implemented", network.ErrInvalid)
 	}
 	if ops == nil {
 		ops = NewKernelOps()
+	}
+	if config.NetworkNamespacePath != "" {
+		ops = &namespaceKernelOps{path: config.NetworkNamespacePath, inner: ops}
 	}
 	if config.NodePrivateKeyPath == "" {
 		config.NodePrivateKeyPath = filepath.Join(config.StateDir, "wireguard.key")
@@ -96,7 +111,7 @@ func NewLinuxProvider(config Config, store StateStore, ops KernelOps) (*Provider
 	if err != nil {
 		return nil, err
 	}
-	if !stateInfo.IsDir() || stateInfo.Mode().Perm()&0077 != 0 {
+	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.IsDir() || stateInfo.Mode().Perm()&0077 != 0 || stateInfo.Mode().Perm()&0700 != 0700 {
 		return nil, fmt.Errorf("network state directory must be private (mode 0700)")
 	}
 	if err := ensurePrivateKey(config.NodePrivateKeyPath); err != nil {
@@ -115,6 +130,125 @@ func (p *Provider) PublicKey() (string, error) {
 		return "", err
 	}
 	return key.PublicKey().String(), nil
+}
+
+func (p *Provider) UpdatePeers(ctx context.Context, peers []network.NodePeer, viewVersion int64) error {
+	return p.updatePeers(ctx, peers, viewVersion, nil)
+}
+
+func (p *Provider) updatePeers(ctx context.Context, peers []network.NodePeer, viewVersion int64, current *Reservation) error {
+	if ctx == nil {
+		return network.ErrInvalid
+	}
+	unlock, err := p.store.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return p.updatePeersLocked(ctx, peers, viewVersion, current)
+}
+
+func (p *Provider) updatePeersLocked(ctx context.Context, peers []network.NodePeer, viewVersion int64, current *Reservation) error {
+	version := viewVersion
+	if current != nil {
+		return network.ErrInvalid
+	}
+	for _, peer := range peers {
+		if err := peer.Validate(p.config.NodeID, p.config.OverlayCIDR.Addr()); err != nil {
+			return err
+		}
+	}
+	peers = append([]network.NodePeer(nil), peers...)
+	slices.SortFunc(peers, func(a, b network.NodePeer) int { return strings.Compare(a.NodeID, b.NodeID) })
+	for i := 1; i < len(peers); i++ {
+		if peers[i-1].NodeID == peers[i].NodeID {
+			return network.ErrIdentityMismatch
+		}
+	}
+	seenKeys := make(map[string]string, len(peers))
+	for _, peer := range peers {
+		decodedKey, err := base64.StdEncoding.DecodeString(peer.PublicKey)
+		if err != nil || base64.StdEncoding.EncodeToString(decodedKey) != peer.PublicKey {
+			return network.ErrInvalid
+		}
+		canonicalKey := string(decodedKey)
+		if oldNode, exists := seenKeys[canonicalKey]; exists && oldNode != peer.NodeID {
+			return network.ErrIdentityMismatch
+		}
+		seenKeys[canonicalKey] = peer.NodeID
+	}
+	id := network.AssignmentIdentity{}
+	if current != nil {
+		id = current.Identity
+	}
+	var oldPeers []network.NodePeer
+	var oldVersion int64
+	if snapshots, ok := p.store.(peerSnapshotStore); ok {
+		var err error
+		oldPeers, oldVersion, err = snapshots.PeerSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if version < oldVersion || version == oldVersion && !equalNodePeers(peers, oldPeers) {
+			return network.ErrIdentityMismatch
+		}
+	} else {
+		return network.ErrUnavailable
+	}
+	object := p.nodeWireGuardObject(id, peers)
+	if err := p.ops.Apply(ctx, object); err != nil {
+		return errors.Join(err, p.restorePeerKernel(ctx, id, oldPeers))
+	}
+	actual, exists, err := p.ops.Inspect(ctx, object)
+	if err != nil {
+		return errors.Join(err, p.restorePeerKernel(ctx, id, oldPeers))
+	}
+	if !exists || actual.Owner != object.Owner {
+		return errors.Join(network.ErrUnavailable, p.restorePeerKernel(ctx, id, oldPeers))
+	}
+	if snapshots, ok := p.store.(peerSnapshotStore); ok {
+		if err := snapshots.SavePeerSnapshot(ctx, peers, version); err != nil {
+			restoreErr := p.restorePeerKernel(ctx, id, oldPeers)
+			return errors.Join(err, restoreErr)
+		}
+	}
+	return nil
+}
+
+func (p *Provider) restorePeerKernel(ctx context.Context, id network.AssignmentIdentity, peers []network.NodePeer) error {
+	rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	object := p.nodeWireGuardObject(id, peers)
+	if err := p.ops.Apply(rollbackCtx, object); err != nil {
+		return err
+	}
+	actual, exists, err := p.ops.Inspect(rollbackCtx, object)
+	if err != nil {
+		return err
+	}
+	if !exists || actual.Owner != object.Owner {
+		return network.ErrUnavailable
+	}
+	return nil
+}
+
+func (p *Provider) CheckHealth(ctx context.Context, identity network.AssignmentIdentity, check domain.HealthCheck, processRunning bool, environment []string) error {
+	unlock, err := p.store.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reservation, err := p.store.Get(identity)
+	if err != nil {
+		return err
+	}
+	if !reservation.Installed || reservation.Identity != identity {
+		return network.ErrIdentityMismatch
+	}
+	path := filepath.Join("/var/run/netns", reservation.Name)
+	return withNetworkNamespace(path, func() error {
+		return health.Check(ctx, check, processRunning, environment, nil)
+	})
 }
 
 // ReserveEndpoint selects a deterministic, durable node-local address before
@@ -162,6 +296,12 @@ func (p *Provider) ReserveEndpoint(ctx context.Context, id network.AssignmentIde
 
 func (p *Provider) Prepare(ctx context.Context, request network.InstallRequest) (network.PreparedNetwork, error) {
 	if err := request.Validate(); err != nil {
+		return network.PreparedNetwork{}, err
+	}
+	if err := validateLiveRequest(request, p.now().UTC()); err != nil {
+		return network.PreparedNetwork{}, err
+	}
+	if _, err := BuildPlan(request); err != nil {
 		return network.PreparedNetwork{}, err
 	}
 	if request.NodeID != p.config.NodeID {
@@ -212,16 +352,18 @@ func (p *Provider) Install(ctx context.Context, prepared network.PreparedNetwork
 	if err != nil {
 		return network.Evidence{}, err
 	}
+	if err := validateLiveRequest(reservation.Request, p.now().UTC()); err != nil {
+		return network.Evidence{}, err
+	}
 	plan, err := BuildPlan(reservation.Request)
 	if err != nil {
 		return network.Evidence{}, err
 	}
-	reservations, err := p.store.List(ctx)
+	peers, _, err := p.currentPeerSnapshot(ctx)
 	if err != nil {
 		return network.Evidence{}, err
 	}
-	peers, err := peerUnion(reservations, nil)
-	if err != nil {
+	if err := requirePeerRoster(reservation.Request.Peers, peers); err != nil {
 		return network.Evidence{}, err
 	}
 	objects := installationObjects(p.config, reservation, plan)
@@ -232,8 +374,11 @@ func (p *Provider) Install(ctx context.Context, prepared network.PreparedNetwork
 	}
 	for _, object := range objects {
 		if err := p.ops.Apply(ctx, object); err != nil {
-			return network.Evidence{}, p.rollback(ctx, reservation, objects, err)
+			return network.Evidence{}, p.rollback(ctx, reservation, objects, fmt.Errorf("apply %s %s: %w", object.Kind, object.Name, err))
 		}
+	}
+	if !p.now().Before(reservation.Request.ViewValidUntil) {
+		return network.Evidence{}, p.rollback(ctx, reservation, objects, network.ErrUnavailable)
 	}
 	var namespaceInode uint64
 	for _, object := range objects {
@@ -241,6 +386,8 @@ func (p *Provider) Install(ctx context.Context, prepared network.PreparedNetwork
 		if err != nil || !exists || actual.Owner != object.Owner || actual.Identity != object.Identity {
 			if err == nil {
 				err = fmt.Errorf("kernel read-back mismatch for %s", object.Kind)
+			} else {
+				err = fmt.Errorf("inspect %s %s: %w", object.Kind, object.Name, err)
 			}
 			return network.Evidence{}, p.rollback(ctx, reservation, objects, err)
 		}
@@ -287,6 +434,9 @@ func (p *Provider) Reconcile(ctx context.Context, request network.InstallRequest
 	if err := request.Validate(); err != nil {
 		return network.Evidence{}, err
 	}
+	if err := validateLiveRequest(request, p.now().UTC()); err != nil {
+		return network.Evidence{}, err
+	}
 	if request.NodeID != p.config.NodeID || request.LocalEndpoint.OverlayAddress != old.Request.LocalEndpoint.OverlayAddress || request.ViewValidUntil.IsZero() || !p.now().Before(request.ViewValidUntil) {
 		return network.Evidence{}, network.ErrInvalid
 	}
@@ -295,27 +445,53 @@ func (p *Provider) Reconcile(ctx context.Context, request network.InstallRequest
 		return network.Evidence{}, err
 	}
 	if request.ViewVersion == old.Request.ViewVersion {
-		if digest == old.PolicyDigest {
-			return previous, nil
+		// Same-version renewal may update only the deadline; policy content remains fenced.
+		oldContent, _ := network.PolicyDigest(old.Request)
+		if digest != oldContent {
+			return network.Evidence{}, network.ErrIdentityMismatch
 		}
-		return network.Evidence{}, network.ErrIdentityMismatch
 	}
 	if request.ViewVersion < old.Request.ViewVersion {
 		return network.Evidence{}, network.ErrIdentityMismatch
 	}
+	if time.Until(request.ViewValidUntil) <= firewallExpiryMargin {
+		return network.Evidence{}, network.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return network.Evidence{}, err
+	}
 	next := old
 	next.Request = request
 	next.PolicyDigest = digest
-	if err := p.store.Update(ctx, next, old.Request.ViewVersion); err != nil {
-		return network.Evidence{}, err
-	}
 	if err := p.applyObjects(ctx, next); err != nil {
-		restoreErr := p.store.Update(ctx, old, request.ViewVersion)
-		if restoreErr == nil {
-			restoreErr = p.applyObjects(ctx, old)
+		restoreCtx := ctx
+		cancel := func() {}
+		if ctx.Err() != nil {
+			restoreCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 		}
+		defer cancel()
+		restoreErr := p.applyObjects(restoreCtx, old)
 		if restoreErr != nil {
 			return network.Evidence{}, fmt.Errorf("reconcile failed (%v), restoring prior fenced policy failed: %w", err, restoreErr)
+		}
+		return network.Evidence{}, err
+	}
+	if !p.now().Before(request.ViewValidUntil) {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		restoreErr := p.applyObjects(rollbackCtx, old)
+		return network.Evidence{}, errors.Join(network.ErrUnavailable, restoreErr)
+	}
+	if err := p.store.Update(ctx, next, old.Request.ViewVersion); err != nil {
+		restoreCtx := ctx
+		cancel := func() {}
+		if ctx.Err() != nil {
+			restoreCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		}
+		defer cancel()
+		restoreErr := p.applyObjects(restoreCtx, old)
+		if restoreErr != nil {
+			return network.Evidence{}, fmt.Errorf("persist reconciled provider journal failed (%v), restoring prior fenced policy failed: %w", err, restoreErr)
 		}
 		return network.Evidence{}, err
 	}
@@ -327,8 +503,22 @@ func (p *Provider) applyObjects(ctx context.Context, r Reservation) error {
 	if err != nil {
 		return err
 	}
-	peers, err := peerUnion(reservations, nil)
+	found := false
+	for i := range reservations {
+		if reservations[i].Identity == r.Identity {
+			reservations[i] = r
+			found = true
+			break
+		}
+	}
+	if !found {
+		reservations = append(reservations, r)
+	}
+	peers, _, err := p.currentPeerSnapshot(ctx)
 	if err != nil {
+		return err
+	}
+	if err := requirePeerRoster(r.Request.Peers, peers); err != nil {
 		return err
 	}
 	objects := installationObjects(p.config, r, mustPlan(r.Request))
@@ -361,11 +551,21 @@ func (p *Provider) Verify(ctx context.Context, request network.InstallRequest, e
 	if err := evidence.ValidateFor(request.Identity); err != nil {
 		return network.Evidence{}, err
 	}
+	if err := validateLiveRequest(request, p.now().UTC()); err != nil {
+		return network.Evidence{}, err
+	}
+	if _, err := BuildPlan(request); err != nil {
+		return network.Evidence{}, err
+	}
 	reservation, err := p.store.Get(request.Identity)
 	if err != nil {
 		return network.Evidence{}, err
 	}
 	if !reservationEvidenceMatches(reservation, evidence) {
+		return network.Evidence{}, network.ErrIdentityMismatch
+	}
+	actualNamespace, exists, err := p.ops.Inspect(ctx, KernelObject{Kind: "namespace", Name: reservation.Name, Identity: reservation.Identity, Owner: ownerToken(reservation.Identity)})
+	if err != nil || !exists || nsInode(actualNamespace) != evidence.NamespaceInode {
 		return network.Evidence{}, network.ErrIdentityMismatch
 	}
 	requestDigest, err := network.PolicyDigest(request)
@@ -376,12 +576,11 @@ func (p *Provider) Verify(ctx context.Context, request network.InstallRequest, e
 		return network.Evidence{}, network.ErrIdentityMismatch
 	}
 	objects := installationObjects(p.config, reservation, mustPlan(reservation.Request))
-	reservations, err := p.store.List(ctx)
+	peers, _, err := p.currentPeerSnapshot(ctx)
 	if err != nil {
 		return network.Evidence{}, err
 	}
-	peers, err := peerUnion(reservations, nil)
-	if err != nil {
+	if err := requirePeerRoster(request.Peers, peers); err != nil {
 		return network.Evidence{}, err
 	}
 	for i := range objects {
@@ -418,12 +617,15 @@ func (p *Provider) Withdraw(ctx context.Context, id network.AssignmentIdentity, 
 	}
 	reservation, err := p.store.Get(id)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
 		return err
 	}
 	if !reservationEvidenceMatches(reservation, evidence) {
 		return network.ErrIdentityMismatch
 	}
-	for _, object := range installationObjects(p.config, reservation, mustPlan(reservation.Request)) {
+	for _, object := range installationObjects(p.config, reservation, mustPlanForCleanup(reservation.Request)) {
 		if object.Kind == "dns" {
 			return p.ops.Delete(ctx, object)
 		}
@@ -441,14 +643,23 @@ func (p *Provider) Remove(ctx context.Context, id network.AssignmentIdentity, ev
 	}
 	reservation, err := p.store.Get(id)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
 		return err
 	}
 	if !reservationEvidenceMatches(reservation, evidence) {
 		return network.ErrIdentityMismatch
 	}
-	objects := installationObjects(p.config, reservation, mustPlan(reservation.Request))
+	objects := installationObjects(p.config, reservation, mustPlanForCleanup(reservation.Request))
 	for i := len(objects) - 1; i >= 0; i-- {
 		if objects[i].Kind == "wireguard" {
+			continue
+		}
+		if objects[i].Kind == "firewall" {
+			if err := p.ops.Delete(ctx, objects[i]); err != nil {
+				return err
+			}
 			continue
 		}
 		actual, ok, err := p.ops.Inspect(ctx, objects[i])
@@ -458,10 +669,8 @@ func (p *Provider) Remove(ctx context.Context, id network.AssignmentIdentity, ev
 		if ok && (actual.Owner != objects[i].Owner || actual.Identity != id) {
 			return network.ErrIdentityMismatch
 		}
-		if ok {
-			if err := p.ops.Delete(ctx, objects[i]); err != nil {
-				return err
-			}
+		if err := p.ops.Delete(ctx, objects[i]); err != nil {
+			return err
 		}
 	}
 	if err := p.syncPeers(ctx, &id); err != nil {
@@ -475,16 +684,26 @@ func reservationEvidenceMatches(r Reservation, e network.Evidence) bool {
 }
 
 func (p *Provider) nodeWireGuardObject(id network.AssignmentIdentity, peers []network.NodePeer) KernelObject {
-	return KernelObject{Kind: "wireguard", Name: "akwg0", Identity: network.AssignmentIdentity{}, Owner: "atomik-node:" + p.config.NodeID, Payload: peerConfig{Underlay: p.config.UnderlayAddress, Port: p.config.ListenPort, Overlay: p.config.OverlayCIDR, PrivateKeyPath: p.config.NodePrivateKeyPath, Peers: peers}}
+	return KernelObject{Kind: "wireguard", Name: "akwg0", Identity: network.AssignmentIdentity{}, Owner: "atomik-node:" + p.config.NodeID, Payload: peerConfig{Underlay: p.config.UnderlayAddress, Port: p.config.ListenPort, Overlay: p.config.OverlayCIDR, PrivateKeyPath: p.config.NodePrivateKeyPath, NetworkNamespacePath: p.config.NetworkNamespacePath, Peers: peers}}
 }
 func (p *Provider) syncPeers(ctx context.Context, exclude *network.AssignmentIdentity) error {
 	reservations, err := p.store.List(ctx)
 	if err != nil {
 		return err
 	}
-	peers, err := peerUnion(reservations, exclude)
-	if err != nil {
-		return err
+	var peers []network.NodePeer
+	if snapshots, ok := p.store.(peerSnapshotStore); ok {
+		var err error
+		peers, _, err = snapshots.PeerSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		peers, err = peerUnion(reservations, exclude)
+		if err != nil {
+			return err
+		}
 	}
 	id := network.AssignmentIdentity{}
 	for _, r := range reservations {
@@ -494,6 +713,22 @@ func (p *Provider) syncPeers(ctx context.Context, exclude *network.AssignmentIde
 		}
 	}
 	return p.ops.Apply(ctx, p.nodeWireGuardObject(id, peers))
+}
+
+func (p *Provider) currentPeerSnapshot(ctx context.Context) ([]network.NodePeer, int64, error) {
+	if snapshots, ok := p.store.(peerSnapshotStore); ok {
+		peers, version, err := snapshots.PeerSnapshot(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		return peers, version, nil
+	}
+	reservations, err := p.store.List(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	peers, err := peerUnion(reservations, nil)
+	return peers, 0, err
 }
 func peerUnion(reservations []Reservation, exclude *network.AssignmentIdentity) ([]network.NodePeer, error) {
 	byNode := map[string]network.NodePeer{}
@@ -514,6 +749,19 @@ func peerUnion(reservations []Reservation, exclude *network.AssignmentIdentity) 
 	}
 	slices.SortFunc(out, func(a, b network.NodePeer) int { return strings.Compare(a.NodeID, b.NodeID) })
 	return out, nil
+}
+
+func requirePeerRoster(required, roster []network.NodePeer) error {
+	byID := make(map[string]network.NodePeer, len(roster))
+	for _, peer := range roster {
+		byID[peer.NodeID] = peer
+	}
+	for _, peer := range required {
+		if actual, ok := byID[peer.NodeID]; !ok || actual != peer {
+			return network.ErrIdentityMismatch
+		}
+	}
+	return nil
 }
 
 func (p *Provider) rollback(ctx context.Context, r Reservation, objects []KernelObject, cause error) error {
@@ -611,7 +859,28 @@ func nsInode(o KernelObject) uint64 {
 	return 0
 }
 func mustPlan(r network.InstallRequest) Plan { p, _ := BuildPlan(r); return p }
-func (p *Provider) String() string           { return "atomik-linux-provider:" + p.config.NodeID }
+func mustPlanForCleanup(r network.InstallRequest) Plan {
+	plan, err := BuildPlan(r)
+	if err == nil {
+		return plan
+	}
+	// Cleanup uses only identity-scoped object names and recorded selectors;
+	// an expired policy must remain removable after it stops authorizing traffic.
+	return Plan{Identity: r.Identity, Source: r.LocalEndpoint.OverlayAddress, DefaultAction: ActionDrop, ViewVersion: r.ViewVersion, ViewValidUntil: r.ViewValidUntil, Peers: slices.Clone(r.Peers), IngressRules: slices.Clone(r.IngressRules)}
+}
+
+func validateLiveRequest(request network.InstallRequest, now time.Time) error {
+	if request.ViewValidUntil.IsZero() || request.ViewValidUntil.Sub(now) <= firewallExpiryMargin {
+		return fmt.Errorf("%w: Bond network view is expired or has no deadline", network.ErrInvalid)
+	}
+	for _, rule := range request.IngressRules {
+		if rule.ValidUntil.IsZero() || rule.ValidUntil.Sub(now) <= firewallExpiryMargin {
+			return fmt.Errorf("%w: ingress authorization expired", network.ErrInvalid)
+		}
+	}
+	return nil
+}
+func (p *Provider) String() string { return "atomik-linux-provider:" + p.config.NodeID }
 
 type launchTarget struct {
 	provider       *Provider
@@ -633,6 +902,9 @@ func (t *launchTarget) OpenNamespace() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateLiveRequest(reservation.Request, t.provider.now().UTC()); err != nil {
+		return nil, err
+	}
 	object := KernelObject{Kind: "namespace", Name: reservation.Name, Identity: t.identity, Owner: ownerToken(t.identity)}
 	actual, ok, err := t.provider.ops.Inspect(context.Background(), object)
 	if err != nil {
@@ -641,7 +913,21 @@ func (t *launchTarget) OpenNamespace() (*os.File, error) {
 	if !ok || nsInode(actual) != t.namespaceInode {
 		return nil, network.ErrIdentityMismatch
 	}
-	return t.provider.ops.OpenNamespace(context.Background(), t.identity)
+	file, err := t.provider.ops.OpenNamespace(context.Background(), t.identity)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(stat.Ino) != t.namespaceInode {
+		file.Close()
+		return nil, network.ErrIdentityMismatch
+	}
+	return file, nil
 }
 
 func (t *launchTarget) OpenResolverConfig() (*os.File, error) {
@@ -652,6 +938,9 @@ func (t *launchTarget) OpenResolverConfig() (*os.File, error) {
 	}
 	reservation, err := t.provider.store.Get(t.identity)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateLiveRequest(reservation.Request, t.provider.now().UTC()); err != nil {
 		return nil, err
 	}
 	var object KernelObject
@@ -668,5 +957,18 @@ func (t *launchTarget) OpenResolverConfig() (*os.File, error) {
 	if !ok || actual.Owner != object.Owner || actual.Identity != object.Identity {
 		return nil, network.ErrUnavailable
 	}
-	return os.Open(t.resolverPath)
+	file, err := os.Open(t.resolverPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		file.Close()
+		return nil, network.ErrIdentityMismatch
+	}
+	return file, nil
 }

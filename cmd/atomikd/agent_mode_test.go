@@ -127,7 +127,8 @@ func TestRunAgentRequiresBondsSettingsBeforeConnecting(t *testing.T) {
 		{"no state directory", "state-dir", []string{"--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820", "--bond-overlay-cidr", "10.18.0.0/24"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := runAgent(append([]string{"--node-id", "node-a", "--enable-bonds"}, tc.flags...))
+			args := []string{"--node-id", "node-a", "--enable-bonds", "--bond-workload-uid", "10001", "--bond-workload-gid", "10001"}
+			err := runAgent(append(args, tc.flags...))
 			if err == nil || !strings.Contains(err.Error(), "--bond-"+tc.field) {
 				t.Fatalf("runAgent() error = %v, want missing %s", err, tc.field)
 			}
@@ -136,8 +137,15 @@ func TestRunAgentRequiresBondsSettingsBeforeConnecting(t *testing.T) {
 }
 
 func TestRunAgentDoesNotStartWithoutBondsProvider(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux Bond provider is unavailable on this platform")
+	}
+	if _, err := os.Stat("/proc/self/ns/net"); err != nil {
+		t.Skip("Linux network namespaces are unavailable on this host")
+	}
 	path := filepath.Join(t.TempDir(), "network")
-	err := runAgent([]string{"--node-id", "node-a", "--enable-bonds", "--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820", "--bond-overlay-cidr", "10.18.0.0/24", "--bond-state-dir", path})
+	args := []string{"--node-id", "node-a", "--enable-bonds", "--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820", "--bond-overlay-cidr", "10.18.0.0/24", "--bond-state-dir", path, "--bond-workload-uid", "10001", "--bond-workload-gid", "10001", "--server", "https://127.0.0.1:9443", "--tls-cert", "client.crt", "--tls-key", "client.key", "--server-ca", "server-ca.pem"}
+	err := runAgentWithNetworkProvider(args, func(network.Config) (network.Provider, error) { return nil, network.ErrUnavailable })
 	if err == nil || !strings.Contains(err.Error(), "network provider unavailable") {
 		t.Fatalf("runAgent() error = %v, want unavailable provider", err)
 	}
@@ -153,6 +161,7 @@ func TestRunAgentDoesNotStartWithoutBondsProvider(t *testing.T) {
 func TestRunAgentPassesValidatedConfigToBondsProvider(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "bonds")
 	wantConfig := network.Config{
+		NodeID:          "node-a",
 		UnderlayAddress: netip.MustParseAddr("192.0.2.9"),
 		ListenPort:      51821,
 		OverlayCIDR:     netip.MustParsePrefix("10.19.0.0/24"),
@@ -172,7 +181,8 @@ func TestRunAgentPassesValidatedConfigToBondsProvider(t *testing.T) {
 	}
 	err := runAgentWithNetworkProvider([]string{"--node-id", "node-a", "--enable-bonds",
 		"--bond-underlay-address", "192.0.2.9", "--bond-listen-port", "51821",
-		"--bond-overlay-cidr", "10.19.0.0/24", "--bond-state-dir", stateDir}, newProvider)
+		"--bond-overlay-cidr", "10.19.0.0/24", "--bond-state-dir", stateDir,
+		"--bond-workload-uid", "10001", "--bond-workload-gid", "10001"}, newProvider)
 	if !errors.Is(err, wantErr) || calls != 1 {
 		t.Fatalf("runAgentWithNetworkProvider() error = %v, construction calls = %d, want %v and one call", err, calls, wantErr)
 	}

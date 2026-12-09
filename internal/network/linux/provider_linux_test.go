@@ -3,9 +3,12 @@
 package linux
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -13,9 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"github.com/k18labs/atomik/internal/domain"
 	network "github.com/k18labs/atomik/internal/network"
 	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 )
 
 func testRequest() network.InstallRequest {
@@ -25,7 +31,7 @@ func testRequest() network.InstallRequest {
 	local := network.Endpoint{Identity: identity, Service: service, NodeID: "node-a", OverlayAddress: netip.MustParseAddr("10.40.0.2")}
 	key := base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))
 	peer := network.NodePeer{NodeID: "node-b", UnderlayAddress: netip.MustParseAddr("203.0.113.3"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.50.0.0/24"), PublicKey: key}
-	return network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "api", Namespace: "shop", Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443, 8443}}}}}, Identity: identity, NodeID: "node-a", LocalEndpoint: local, DestinationEndpoints: []network.Endpoint{destination}, Peers: []network.NodePeer{peer}, ViewVersion: 11}
+	return network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "api", Namespace: "shop", Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443, 8443}}}}}, Identity: identity, NodeID: "node-a", LocalEndpoint: local, DestinationEndpoints: []network.Endpoint{destination}, Peers: []network.NodePeer{peer}, ViewVersion: 11, ViewValidUntil: time.Now().UTC().Add(2 * time.Minute)}
 }
 
 func reserveTestRequest(t *testing.T, p *Provider) network.InstallRequest {
@@ -43,9 +49,12 @@ func TestInstallRollsBackOnlyOwnedObjectsOnFailure(t *testing.T) {
 	for _, phase := range []string{"wireguard", "namespace", "firewall", "dns", "verify"} {
 		t.Run(phase, func(t *testing.T) {
 			ops := newFakeKernelOps()
-			ops.failAt = phase
 			store := NewMemoryStateStore()
 			provider := newTestProvider(t, ops, store)
+			if err := provider.UpdatePeers(context.Background(), testRequest().Peers, 1); err != nil {
+				t.Fatal(err)
+			}
+			ops.failAt = phase
 			request := reserveTestRequest(t, provider)
 			prepared, err := provider.Prepare(context.Background(), request)
 			if err != nil {
@@ -69,6 +78,9 @@ func TestInstallRollsBackOnlyOwnedObjectsOnFailure(t *testing.T) {
 
 func TestPreparedLaunchIsUnavailableUntilInstallVerification(t *testing.T) {
 	provider := newTestProvider(t, newFakeKernelOps(), NewMemoryStateStore())
+	if err := provider.UpdatePeers(context.Background(), testRequest().Peers, 1); err != nil {
+		t.Fatal(err)
+	}
 	request := reserveTestRequest(t, provider)
 	prepared, err := provider.Prepare(context.Background(), request)
 	if err != nil {
@@ -129,6 +141,231 @@ func TestPolicyConversionUsesExactEndpointsAndDefaultDeny(t *testing.T) {
 	}
 }
 
+func TestPolicyConversionCarriesExactDestinationScopedIngress(t *testing.T) {
+	request := testRequest()
+	request.ViewValidUntil = time.Now().UTC().Add(2 * time.Minute)
+	sourceID := network.AssignmentIdentity{AtomID: "client", Generation: 3, Replica: 2, AssignmentID: "assign-client", FencingEpoch: 9}
+	source := network.Endpoint{Identity: sourceID, Service: domain.ServiceIdentity{Namespace: "shop", Name: "client"}, NodeID: "node-b", OverlayAddress: netip.MustParseAddr("10.50.0.7")}
+	request.IngressRules = []network.IngressRule{{Source: source, Protocol: domain.BondUDP, Ports: []uint16{9000, 9001}, ValidUntil: time.Now().UTC().Add(time.Minute)}}
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.IngressRules) != 1 {
+		t.Fatalf("ingress plan=%+v", plan.IngressRules)
+	}
+	rule := plan.IngressRules[0]
+	if rule.Source != source || rule.Protocol != domain.BondUDP || len(rule.Ports) != 2 || rule.Ports[0] != 9000 || rule.Ports[1] != 9001 || !rule.ValidUntil.Equal(request.IngressRules[0].ValidUntil) {
+		t.Fatalf("lost exact ingress selectors: %+v", rule)
+	}
+}
+
+func TestFirewallInputRulesConstrainFamilySourceDestinationProtocolAndPort(t *testing.T) {
+	request := testRequest()
+	request.ViewValidUntil = time.Now().UTC().Add(2 * time.Minute)
+	source := network.Endpoint{Identity: network.AssignmentIdentity{AtomID: "client", Generation: 1, Replica: 0, AssignmentID: "client-a", FencingEpoch: 2}, Service: domain.ServiceIdentity{Namespace: "shop", Name: "client"}, NodeID: "node-b", OverlayAddress: netip.MustParseAddr("10.50.0.7")}
+	request.IngressRules = []network.IngressRule{{Source: source, Protocol: domain.BondUDP, Ports: []uint16{9000}, ValidUntil: time.Now().UTC().Add(time.Minute)}}
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.DNSGateway = netip.MustParseAddr("10.40.0.1")
+	table := &nftables.Table{Name: "test", Family: nftables.TableFamilyINet}
+	chain := &nftables.Chain{Name: "input", Table: table}
+	sets, err := firewallPermitSets(table, plan, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := inputFirewallRules(table, chain, plan, sets)
+	if len(rules) != 2 {
+		t.Fatalf("input rules=%d, want return rule + one exact ingress rule", len(rules))
+	}
+	stateCmp, ok := rules[0].Exprs[7].(*expr.Cmp)
+	if !ok || stateCmp.Op != expr.CmpOpNeq || string(stateCmp.Data) != "\x00\x00\x00\x00" {
+		t.Fatalf("return rule does not accept ESTABLISHED OR RELATED: %#v", rules[0].Exprs)
+	}
+	exprs := rules[1].Exprs
+	if len(exprs) != 11 {
+		t.Fatalf("ingress expression count=%d: %#v", len(exprs), exprs)
+	}
+	familyCmp, ok := exprs[4].(*expr.Cmp)
+	if !ok || len(familyCmp.Data) != 1 || familyCmp.Data[0] != unix.NFPROTO_IPV4 {
+		t.Fatalf("missing explicit IPv4 family guard: %#v", exprs[:2])
+	}
+	sourcePayload, ok := exprs[5].(*expr.Payload)
+	if !ok || sourcePayload.Offset != 12 || sourcePayload.Len != 4 || sourcePayload.DestRegister != uint32(unix.NFT_REG_1) {
+		t.Fatalf("wrong IPv4 source selector: %#v", exprs[5])
+	}
+	destPayload, ok := exprs[6].(*expr.Payload)
+	if !ok || destPayload.Offset != 16 || destPayload.Len != 4 || destPayload.DestRegister != uint32(unix.NFT_REG32_01) {
+		t.Fatalf("wrong IPv4 destination selector: %#v", exprs[6])
+	}
+	protocolMeta, ok := exprs[7].(*expr.Meta)
+	if !ok || protocolMeta.Key != expr.MetaKeyL4PROTO || protocolMeta.Register != uint32(unix.NFT_REG32_02) {
+		t.Fatalf("missing protocol tuple selector: %#v", exprs[7])
+	}
+	portPayload, ok := exprs[8].(*expr.Payload)
+	if !ok || portPayload.Base != expr.PayloadBaseTransportHeader || portPayload.Offset != 2 || portPayload.Len != 2 || portPayload.DestRegister != uint32(unix.NFT_REG32_03) {
+		t.Fatalf("missing destination port tuple selector: %#v", exprs[8])
+	}
+	lookup, ok := exprs[9].(*expr.Lookup)
+	if !ok || lookup.SetID != 2 || lookup.SetName != "in" || lookup.SourceRegister != uint32(unix.NFT_REG_1) {
+		t.Fatalf("ingress rule does not use the deadline set: %#v", exprs[9])
+	}
+	if _, ok := exprs[10].(*expr.Verdict); !ok {
+		t.Fatalf("ingress rule has no accept verdict: %#v", exprs[10])
+	}
+	if !hasAbsoluteDeadlineGuard(exprs, plan.IngressRules[0].ValidUntil) {
+		t.Fatalf("ingress rule lacks absolute deadline guard at %s: %#v", plan.IngressRules[0].ValidUntil, exprs[:2])
+	}
+	element := sets[1].Elements[0]
+	expectedKey := append([]byte(nil), source.OverlayAddress.AsSlice()...)
+	expectedKey = append(expectedKey, plan.Source.AsSlice()...)
+	expectedKey = append(expectedKey, unix.IPPROTO_UDP, 0, 0, 0, byte(9000>>8), byte(9000&0xff), 0, 0)
+	if string(element.Key) != string(expectedKey) || element.Timeout <= 0 || element.Timeout > time.Until(request.IngressRules[0].ValidUntil) {
+		t.Fatalf("deadline set element mismatch: %+v", element)
+	}
+	if !canonicalRuleSet(rules, inputFirewallRules(table, chain, plan, sets)) {
+		t.Fatal("canonical readback accepted matching rules as different")
+	}
+	changed := inputFirewallRules(table, chain, plan, sets)
+	lookup = changed[1].Exprs[9].(*expr.Lookup)
+	lookup.SetName = "foreign"
+	if canonicalRuleSet(changed, inputFirewallRules(table, chain, plan, sets)) {
+		t.Fatal("canonical readback accepted a wrong set selector")
+	}
+}
+
+func TestOutputConntrackReplyUsesIngressAuthorizationDeadline(t *testing.T) {
+	request := testRequest()
+	request.ViewValidUntil = time.Now().UTC().Add(3 * time.Minute)
+	request.Spec.Network.Bonds = nil
+	request.DestinationEndpoints = nil
+	ingressDeadline := time.Now().UTC().Add(time.Minute)
+	source := network.Endpoint{Identity: network.AssignmentIdentity{AtomID: "client", Generation: 1, AssignmentID: "client-a", FencingEpoch: 2}, Service: domain.ServiceIdentity{Namespace: "shop", Name: "client"}, NodeID: "node-b", OverlayAddress: netip.MustParseAddr("10.50.0.7")}
+	request.IngressRules = []network.IngressRule{{Source: source, Protocol: domain.BondTCP, Ports: []uint16{443}, ValidUntil: ingressDeadline}}
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := &nftables.Table{Name: "test", Family: nftables.TableFamilyINet}
+	chain := &nftables.Chain{Name: "output", Table: table}
+	sets := []firewallSet{{Set: &nftables.Set{ID: 1, Name: "out"}}, {Set: &nftables.Set{ID: 2, Name: "in"}}}
+	rules := outputFirewallRules(table, chain, plan, sets)
+	if len(rules) != 2 || !hasAbsoluteDeadlineGuard(rules[0].Exprs, ingressDeadline) {
+		t.Fatalf("output conntrack reply lacks ingress deadline: %#v", rules)
+	}
+	if !hasAbsoluteDeadlineGuard(rules[1].Exprs, plan.ViewValidUntil) {
+		t.Fatalf("outbound tuple lacks view deadline: %#v", rules)
+	}
+}
+
+func TestIngressDeadlineUsesShortestOfViewAndIngressRules(t *testing.T) {
+	plan := Plan{ViewValidUntil: time.Now().Add(3 * time.Minute), IngressRules: []network.IngressRule{{ValidUntil: time.Now().Add(2 * time.Minute)}, {ValidUntil: time.Now().Add(time.Minute)}}}
+	if got := ingressDeadline(plan); !got.Equal(plan.IngressRules[1].ValidUntil) {
+		t.Fatalf("ingress deadline=%s, want earliest rule %s", got, plan.IngressRules[1].ValidUntil)
+	}
+}
+
+func TestTupleLookupUsesPackedConcatenationRegisters(t *testing.T) {
+	set := &nftables.Set{ID: 7, Name: "out"}
+	table := &nftables.Table{Name: "test", Family: nftables.TableFamilyINet}
+	chain := &nftables.Chain{Name: "output", Table: table}
+	deadline := time.Now().UTC().Add(time.Minute)
+	rule := tupleLookupRule(table, chain, set, deadline)
+	if !hasAbsoluteDeadlineGuard(rule.Exprs, deadline) {
+		t.Fatalf("tuple lookup lacks absolute deadline guard: %#v", rule.Exprs[:2])
+	}
+	if got := rule.Exprs[5].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG_1) {
+		t.Fatalf("source register=%d", got)
+	}
+	if got := rule.Exprs[6].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_01) {
+		t.Fatalf("destination register=%d", got)
+	}
+	if got := rule.Exprs[7].(*expr.Meta).Register; got != uint32(unix.NFT_REG32_02) {
+		t.Fatalf("protocol register=%d", got)
+	}
+	if got := rule.Exprs[8].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_03) {
+		t.Fatalf("port register=%d", got)
+	}
+}
+
+func hasAbsoluteDeadlineGuard(expressions []expr.Any, deadline time.Time) bool {
+	for i := 0; i+1 < len(expressions); i++ {
+		meta, ok := expressions[i].(*expr.Meta)
+		if !ok || meta.Key != nftMetaTimeNS || meta.Register != uint32(unix.NFT_REG_1) {
+			continue
+		}
+		if i+2 >= len(expressions) {
+			return false
+		}
+		byteorder, ok := expressions[i+1].(*expr.Byteorder)
+		cmp, cmpOK := expressions[i+2].(*expr.Cmp)
+		return ok && cmpOK && byteorder.Op == expr.ByteorderHton && byteorder.SourceRegister == uint32(unix.NFT_REG_1) && byteorder.DestRegister == uint32(unix.NFT_REG_1) && byteorder.Len == 8 && byteorder.Size == 8 && cmp.Op == expr.CmpOpLt && len(cmp.Data) == 8 && binary.BigEndian.Uint64(cmp.Data) == uint64(deadline.UnixNano())
+	}
+	return false
+}
+
+func TestFirewallTimeoutTupleUsesNftConcatenationPadding(t *testing.T) {
+	request := testRequest()
+	request.ViewValidUntil = time.Now().UTC().Add(time.Minute)
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.DNSGateway = netip.MustParseAddr("10.40.0.1")
+	sets, err := firewallPermitSets(&nftables.Table{Name: "test", Family: nftables.TableFamilyINet}, plan, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sets) != 2 || len(sets[0].Elements) == 0 {
+		t.Fatalf("firewall sets = %+v", sets)
+	}
+	key := sets[0].Elements[0].Key
+	if len(key) != 16 {
+		t.Fatalf("nft concatenation key length = %d, want 16: %x", len(key), key)
+	}
+	if !bytes.Equal(key[:4], plan.Source.AsSlice()) || !bytes.Equal(key[4:8], plan.Rules[0].Destinations[0].AsSlice()) {
+		t.Fatalf("tuple addresses mismatch: %x", key)
+	}
+	if key[8] != unix.IPPROTO_TCP || !bytes.Equal(key[9:12], []byte{0, 0, 0}) || !bytes.Equal(key[12:14], []byte{1, 187}) || !bytes.Equal(key[14:], []byte{0, 0}) {
+		t.Fatalf("tuple protocol/port padding mismatch: %x", key)
+	}
+}
+
+func TestFirewallTimeoutShortensPolicyBoundaryAndExpiresCleanly(t *testing.T) {
+	request := testRequest()
+	deadline := time.Now().UTC().Add(firewallExpiryMargin + time.Second)
+	request.ViewValidUntil = deadline
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.DNSGateway = netip.MustParseAddr("10.40.0.1")
+	sets, err := firewallPermitSets(&nftables.Table{Name: "test", Family: nftables.TableFamilyINet}, plan, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sets[0].Elements) == 0 || sets[0].Elements[0].Timeout > time.Second {
+		t.Fatalf("permit timeout was not conservatively shortened: %+v", sets[0].Elements)
+	}
+	sets, err = firewallPermitSets(&nftables.Table{Name: "test", Family: nftables.TableFamilyINet}, plan, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sets[0].Elements) != 0 || len(sets[1].Elements) != 0 {
+		t.Fatalf("expired view retained firewall permits: outbound=%d inbound=%d", len(sets[0].Elements), len(sets[1].Elements))
+	}
+}
+
+func TestBuildPlanRejectsIPv6UntilNDPPolicyExists(t *testing.T) {
+	request := testRequest()
+	request.LocalEndpoint.OverlayAddress = netip.MustParseAddr("fd00::2")
+	if _, err := BuildPlan(request); !errors.Is(err, network.ErrInvalid) {
+		t.Fatalf("IPv6 workload plan error=%v", err)
+	}
+}
+
 func TestPolicyConversionNormalizesProtocolBeforeEndpointMapping(t *testing.T) {
 	request := testRequest()
 	request.Spec.Network.Bonds[0].Protocol = "TCP"
@@ -174,6 +411,9 @@ func TestSharedPeerRemainsUntilLastAssignmentReferenceIsRemoved(t *testing.T) {
 	store := NewMemoryStateStore()
 	provider := newTestProvider(t, ops, store)
 	first := reserveTestRequest(t, provider)
+	if err := provider.UpdatePeers(ctx, first.Peers, 11); err != nil {
+		t.Fatal(err)
+	}
 	prepared1, err := provider.Prepare(ctx, first)
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +432,9 @@ func TestSharedPeerRemainsUntilLastAssignmentReferenceIsRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	second.LocalEndpoint.OverlayAddress = addr
+	if err := provider.UpdatePeers(ctx, second.Peers, 11); err != nil {
+		t.Fatal(err)
+	}
 	prepared2, err := provider.Prepare(ctx, second)
 	if err != nil {
 		t.Fatal(err)
@@ -220,8 +463,38 @@ func TestSharedPeerRemainsUntilLastAssignmentReferenceIsRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	wg = ops.objects["wireguardakwg0"]
-	if got := len(wg.Payload.(peerConfig).Peers); got != 0 {
-		t.Fatalf("last reference removed, peer count=%d", got)
+	if got := len(wg.Payload.(peerConfig).Peers); got != 1 {
+		t.Fatalf("workload removal changed authoritative node peer roster, peer count=%d", got)
+	}
+}
+
+func TestPeerSnapshotReplacesRotatedAndRemovedNodeKeys(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStateStore()
+	provider := newTestProvider(t, newFakeKernelOps(), store)
+	first := testRequest().Peers[0]
+	if err := provider.UpdatePeers(ctx, []network.NodePeer{first}, 3); err != nil {
+		t.Fatal(err)
+	}
+	rotated := first
+	rotated.PublicKey = base64.StdEncoding.EncodeToString([]byte("11234567890123456789012345678901"))
+	if err := provider.UpdatePeers(ctx, []network.NodePeer{rotated}, 4); err != nil {
+		t.Fatal(err)
+	}
+	obj, ok := provider.ops.(*fakeKernelOps).objects["wireguardakwg0"]
+	if !ok || len(obj.Payload.(peerConfig).Peers) != 1 || obj.Payload.(peerConfig).Peers[0] != rotated {
+		t.Fatalf("rotated snapshot not installed: %+v", obj.Payload)
+	}
+	if err := provider.UpdatePeers(ctx, nil, 5); err != nil {
+		t.Fatal(err)
+	}
+	obj = provider.ops.(*fakeKernelOps).objects["wireguardakwg0"]
+	if len(obj.Payload.(peerConfig).Peers) != 0 {
+		t.Fatalf("removed peer remains installed: %+v", obj.Payload.(peerConfig).Peers)
+	}
+	peers, version, err := store.PeerSnapshot(ctx)
+	if err != nil || version != 5 || len(peers) != 0 {
+		t.Fatalf("persisted peer snapshot=(%+v,%d), err=%v", peers, version, err)
 	}
 }
 
@@ -262,12 +535,13 @@ func TestDNSListenerAnswersOnlyAuthorizedNamesAndWritesResolverConfig(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	plan.Source = netip.MustParseAddr("127.0.0.1")
 	dir, err := os.MkdirTemp("/dev/shm", "atomik-dns-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := r.Identity
-	cfg := DNSConfig{Identity: id, Owner: ownerToken(id), Plan: plan, Gateway: netip.MustParseAddr("127.0.0.1"), ResolverPath: filepath.Join(dir, "resolvers", "assignment.conf"), ListenAddress: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 0)}
+	cfg := DNSConfig{Identity: id, Owner: ownerToken(id), Plan: plan, Gateway: netip.MustParseAddr("127.0.0.1"), ResolverPath: filepath.Join(dir, "resolvers", "assignment.conf"), ListenAddress: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 0), InterfaceName: "lo"}
 	object := KernelObject{Kind: "dns", Name: OpaqueName("dns", id), Identity: id, Owner: cfg.Owner, Payload: cfg}
 	if err := installDNSAuthorization(object); err != nil {
 		t.Fatal(err)
@@ -278,7 +552,11 @@ func TestDNSListenerAnswersOnlyAuthorizedNamesAndWritesResolverConfig(t *testing
 		t.Fatal("DNS listener not registered")
 	}
 	for _, transport := range []string{"udp", "tcp"} {
-		client := &dns.Client{Net: transport, Timeout: time.Second}
+		var localAddr net.Addr = &net.UDPAddr{IP: net.ParseIP("127.0.0.1")}
+		if transport == "tcp" {
+			localAddr = &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}
+		}
+		client := &dns.Client{Net: transport, Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: localAddr}}
 		query := new(dns.Msg)
 		query.SetQuestion("db.shop.svc.atomik.", dns.TypeA)
 		reply, _, err := client.Exchange(query, address.String())
@@ -296,6 +574,18 @@ func TestDNSListenerAnswersOnlyAuthorizedNamesAndWritesResolverConfig(t *testing
 		if reply.Rcode != dns.RcodeNameError || len(reply.Answer) != 0 {
 			t.Fatalf("unauthorized DNS response=%+v", reply)
 		}
+		var unauthorizedLocal net.Addr = &net.UDPAddr{IP: net.ParseIP("127.0.0.2")}
+		if transport == "tcp" {
+			unauthorizedLocal = &net.TCPAddr{IP: net.ParseIP("127.0.0.2")}
+		}
+		unauthorized := &dns.Client{Net: transport, Timeout: time.Second, Dialer: &net.Dialer{LocalAddr: unauthorizedLocal}}
+		reply, _, err = unauthorized.Exchange(query, address.String())
+		if err != nil {
+			t.Fatalf("%s unauthorized source query: %v", transport, err)
+		}
+		if reply.Rcode != dns.RcodeRefused || len(reply.Answer) != 0 {
+			t.Fatalf("%s unauthorized source response=%+v", transport, reply)
+		}
 	}
 	contents, err := os.ReadFile(cfg.ResolverPath)
 	if err != nil {
@@ -306,10 +596,42 @@ func TestDNSListenerAnswersOnlyAuthorizedNamesAndWritesResolverConfig(t *testing
 	}
 }
 
+func TestDNSResolverReturnsNoRecordsAfterViewExpiry(t *testing.T) {
+	resolver := NewDNSResolver()
+	resolver.ReplaceUntil(map[string][]netip.Addr{"db.shop.svc.atomik.": {netip.MustParseAddr("10.50.0.3")}}, time.Now().Add(-time.Second))
+	request := new(dns.Msg)
+	request.SetQuestion("db.shop.svc.atomik.", dns.TypeA)
+	writer := &dnsTestResponseWriter{}
+	resolver.ServeDNS(writer, request)
+	if writer.msg == nil || writer.msg.Rcode != dns.RcodeNameError || len(writer.msg.Answer) != 0 {
+		t.Fatalf("expired DNS answer leaked records: %#v", writer.msg)
+	}
+}
+
+type dnsTestResponseWriter struct{ msg *dns.Msg }
+
+func (w *dnsTestResponseWriter) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53}
+}
+func (w *dnsTestResponseWriter) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53000}
+}
+func (w *dnsTestResponseWriter) WriteMsg(msg *dns.Msg) error { w.msg = msg.Copy(); return nil }
+func (w *dnsTestResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("unexpected raw DNS write")
+}
+func (w *dnsTestResponseWriter) Close() error        { return nil }
+func (w *dnsTestResponseWriter) TsigStatus() error   { return nil }
+func (w *dnsTestResponseWriter) TsigTimersOnly(bool) {}
+func (w *dnsTestResponseWriter) Hijack()             {}
+
 func TestReconcileRequiresMonotonicLiveViewAndRetainsExactAssignment(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStateStore()
 	provider := newTestProvider(t, newFakeKernelOps(), store)
+	if err := provider.UpdatePeers(ctx, testRequest().Peers, 1); err != nil {
+		t.Fatal(err)
+	}
 	request := reserveTestRequest(t, provider)
 	prepared, err := provider.Prepare(ctx, request)
 	if err != nil {
@@ -334,6 +656,13 @@ func TestReconcileRequiresMonotonicLiveViewAndRetainsExactAssignment(t *testing.
 	if _, err := provider.Verify(ctx, next, current); err != nil {
 		t.Fatalf("verify reconciled policy: %v", err)
 	}
+	renewed := next
+	renewed.ViewValidUntil = time.Now().UTC().Add(2 * time.Minute)
+	refreshed, err := provider.Reconcile(ctx, renewed, current)
+	if err != nil || refreshed.PolicyDigest != current.PolicyDigest || !refreshed.VerifiedAt.After(current.VerifiedAt) {
+		t.Fatalf("same-version deadline refresh failed: evidence=%+v err=%v", refreshed, err)
+	}
+	current = refreshed
 	stale := next
 	stale.ViewVersion--
 	if _, err := provider.Reconcile(ctx, stale, current); err == nil {
@@ -344,6 +673,28 @@ func TestReconcileRequiresMonotonicLiveViewAndRetainsExactAssignment(t *testing.
 	expired.ViewValidUntil = time.Now().UTC().Add(-time.Second)
 	if _, err := provider.Reconcile(ctx, expired, current); err == nil {
 		t.Fatal("expired view was accepted")
+	}
+}
+
+func TestCheckHealthRunsInVerifiedWorkloadNamespace(t *testing.T) {
+	if reason := integrationPrerequisite(); reason != "" {
+		t.Skip(reason)
+	}
+	provider := newTestProvider(t, newFakeKernelOps(), NewMemoryStateStore())
+	request := reserveTestRequest(t, provider)
+	prepared, err := provider.Prepare(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Install(context.Background(), prepared); err != nil {
+		t.Fatal(err)
+	}
+	check := domain.HealthCheck{Kind: "process", Interval: time.Second, Timeout: 100 * time.Millisecond}
+	if err := provider.CheckHealth(context.Background(), request.Identity, check, true, nil); err != nil {
+		t.Fatalf("process probe: %v", err)
+	}
+	if err := provider.CheckHealth(context.Background(), request.Identity, check, false, nil); err == nil {
+		t.Fatal("non-running workload passed process health probe")
 	}
 }
 

@@ -314,7 +314,7 @@ func TestParseMarksUnenforcedOptionalBondsReadinessBlocked(t *testing.T) {
 }
 func TestValidateAgentNetworkOptions(t *testing.T) {
 	dir := t.TempDir()
-	valid := AgentNetworkOptions{Enabled: true, UnderlayAddress: "192.0.2.5", ListenPort: 51820, OverlayCIDR: "10.18.0.0/24", StateDir: dir}
+	valid := AgentNetworkOptions{Enabled: true, UnderlayAddress: "192.0.2.5", ListenPort: 51820, OverlayCIDR: "10.18.0.0/24", StateDir: dir, WorkloadUID: 10001, WorkloadGID: 10001}
 	cfg, err := valid.Validate()
 	if err != nil || cfg.UnderlayAddress.String() != "192.0.2.5" || cfg.ListenPort != 51820 || cfg.OverlayCIDR.String() != "10.18.0.0/24" || cfg.StateDir != dir {
 		t.Fatalf("valid options produced config=%+v err=%v", cfg, err)

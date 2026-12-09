@@ -45,18 +45,16 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	nodeAUnderlay, nodeBUnderlay := "192.0.2.21", "192.0.2.22"
 	nodeAOverlay, nodeBOverlay, remoteWorkload := "10.240.1.0/24", "10.240.2.0/24", "10.240.2.2"
 	nodeBNS, underlayVeth, underlayPeer := "akb"+suffix, "aku"+suffix, "akv"+suffix
-	nodeBWG, remoteNS, remoteHostVeth, remotePeerVeth := "akw"+suffix, "akr"+suffix, "akh"+suffix, "akp"+suffix
 	remoteOwner := "atomik-test:" + suffix
 
 	t.Cleanup(func() { deleteTestLink(underlayVeth, remoteOwner); _ = netns.DeleteNamed(nodeBNS) })
 	if err := createNodeBUnderlay(nodeBNS, underlayVeth, underlayPeer, remoteOwner, nodeAUnderlay, nodeBUnderlay); err != nil {
 		t.Fatal(err)
 	}
-
-	keyB, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		t.Fatal(err)
+	if err := withNamedNamespace(nodeBNS, func() error { return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0) }); err != nil {
+		t.Fatalf("enable forwarding only inside disposable node-B namespace: %v", err)
 	}
+
 	portA, portB := 40000+os.Getpid()%10000*2, 40001+os.Getpid()%10000*2
 
 	stateDir, err := os.MkdirTemp("/dev/shm", "atomik-network-integration-")
@@ -83,20 +81,27 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := createTestWireGuard(nodeBNS, nodeBWG, remoteOwner, keyB, portB, nodeAUnderlay, portA, publicA, nodeAOverlay); err != nil {
+	nodeBStateDir := filepath.Join(stateDir, "node-b")
+	if err := os.Mkdir(nodeBStateDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = netns.DeleteNamed(remoteNS) })
-	if err := createRemoteWorkload(nodeBNS, remoteNS, remoteHostVeth, remotePeerVeth, remoteOwner, remoteWorkload); err != nil {
+	nodeBStore, err := NewFileStateStore(filepath.Join(nodeBStateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeBNSPath := filepath.Join("/var/run/netns", nodeBNS)
+	providerB, err := NewLinuxProvider(Config{NodeID: nodeBID, UnderlayAddress: netip.MustParseAddr(nodeBUnderlay), ListenPort: uint16(portB), OverlayCIDR: netip.MustParsePrefix(nodeBOverlay), StateDir: nodeBStateDir, NetworkNamespacePath: nodeBNSPath}, nodeBStore, NewKernelOps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicB, err := providerB.PublicKey()
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	request := integrationRequest()
 	request.Identity.AssignmentID += "-" + suffix
 	request.LocalEndpoint.Identity = request.Identity
-	request.Peers = []network.NodePeer{{NodeID: nodeBID, UnderlayAddress: netip.MustParseAddr(nodeBUnderlay), ListenPort: uint16(portB), OverlayCIDR: netip.MustParsePrefix(nodeBOverlay), PublicKey: keyB.PublicKey().String()}}
-	request.DestinationEndpoints[0].Identity.AssignmentID += "-" + suffix
-	request.DestinationEndpoints[0].OverlayAddress = netip.MustParseAddr(remoteWorkload)
 	request.NodeID = nodeAID
 	request.LocalEndpoint.NodeID = request.NodeID
 	address, err := provider.ReserveEndpoint(ctx, request.Identity)
@@ -104,6 +109,46 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.LocalEndpoint.OverlayAddress = address
+	viewValidUntil := time.Now().UTC().Add(5 * time.Minute)
+	request.ViewValidUntil = viewValidUntil
+	request.Peers = []network.NodePeer{{NodeID: nodeBID, UnderlayAddress: netip.MustParseAddr(nodeBUnderlay), ListenPort: uint16(portB), OverlayCIDR: netip.MustParsePrefix(nodeBOverlay), PublicKey: publicB}}
+
+	destinationIdentity := network.AssignmentIdentity{AtomID: "db", Generation: 1, Replica: 0, AssignmentID: "integration-db-" + suffix, FencingEpoch: 1}
+	destination := network.Endpoint{Identity: destinationIdentity, Service: domain.ServiceIdentity{Namespace: "shop", Name: "db"}, NodeID: nodeBID}
+	destination.OverlayAddress, err = providerB.ReserveEndpoint(ctx, destinationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.DestinationEndpoints = []network.Endpoint{destination}
+	request.ViewVersion = 1
+	request.DestinationEndpoints[0].Identity.AssignmentID = destinationIdentity.AssignmentID
+	remoteWorkload = destination.OverlayAddress.String()
+
+	nodeBEndpoint := network.Endpoint{Identity: destinationIdentity, Service: destination.Service, NodeID: nodeBID, OverlayAddress: destination.OverlayAddress}
+	nodeBRequest := network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "db", Namespace: "shop"}, Identity: destinationIdentity, NodeID: nodeBID, LocalEndpoint: nodeBEndpoint, ViewVersion: 1, ViewValidUntil: viewValidUntil, Peers: []network.NodePeer{{NodeID: nodeAID, UnderlayAddress: netip.MustParseAddr(nodeAUnderlay), ListenPort: uint16(portA), OverlayCIDR: netip.MustParsePrefix(nodeAOverlay), PublicKey: publicA}}}
+	for _, protocol := range []domain.BondProtocol{domain.BondTCP, domain.BondUDP} {
+		nodeBRequest.IngressRules = append(nodeBRequest.IngressRules, network.IngressRule{Source: request.LocalEndpoint, Protocol: protocol, Ports: []uint16{443}, ValidUntil: viewValidUntil})
+	}
+	preparedB, err := providerB.Prepare(ctx, nodeBRequest)
+	if err != nil {
+		t.Fatalf("prepare provider-managed destination: %v", err)
+	}
+	evidenceB, err := providerB.Install(ctx, preparedB)
+	if err != nil {
+		t.Fatalf("install provider-managed destination: %v", err)
+	}
+	removedB := false
+	t.Cleanup(func() {
+		if !removedB {
+			_ = providerB.Remove(ctx, destinationIdentity, evidenceB)
+		}
+		_ = withNetworkNamespace(nodeBNSPath, func() error {
+			if link, err := netlink.LinkByName("akwg0"); err == nil && link.Attrs().Alias == "atomik-node:"+nodeBID {
+				return netlink.LinkDel(link)
+			}
+			return nil
+		})
+	})
 	prepared, err := provider.Prepare(ctx, request)
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +164,7 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		}
 	})
 
-	stopServers, err := serveIntegrationPorts(remoteNS, remoteWorkload)
+	stopServers, err := serveIntegrationPorts(OpaqueName("ns", destinationIdentity), remoteWorkload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,11 +243,19 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("real endpoint DNS query failed: %v", err)
 	}
 
+	if err := providerB.Remove(ctx, destinationIdentity, evidenceB); err != nil {
+		t.Fatalf("remove exact destination assignment: %v", err)
+	}
+	removedB = true
 	if err := provider.Remove(ctx, request.Identity, evidence); err != nil {
 		t.Fatalf("remove exact assignment: %v", err)
 	}
 	removed = true
-	for _, object := range installationObjects(provider.config, Reservation{Identity: request.Identity, Name: OpaqueName("ns", request.Identity), Address: address, Gateway: mustGateway(t, store, request.Identity), Request: request}, mustPlan(request)) {
+	gateway, err := store.Gateway(request.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range installationObjects(provider.config, Reservation{Identity: request.Identity, Name: OpaqueName("ns", request.Identity), Address: address, Gateway: gateway, Request: request}, mustPlan(request)) {
 		if object.Kind == "wireguard" || object.Kind == "route" {
 			continue
 		}
@@ -266,7 +319,7 @@ func integrationRequest() network.InstallRequest {
 	service := domain.ServiceIdentity{Namespace: "shop", Name: "api"}
 	dest := network.Endpoint{Identity: network.AssignmentIdentity{AtomID: "db", Generation: 1, Replica: 0, AssignmentID: "integration-db", FencingEpoch: 1}, Service: domain.ServiceIdentity{Namespace: "shop", Name: "db"}, NodeID: "integration-b", OverlayAddress: netip.MustParseAddr("10.240.2.2")}
 	local := network.Endpoint{Identity: id, Service: service, NodeID: "integration-a", OverlayAddress: netip.MustParseAddr("10.240.1.2")}
-	return network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "api", Namespace: "shop", Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443}}, {Source: "shop/api", Destination: "shop/db", Protocol: "udp", Ports: []uint16{443}}}}}, Identity: id, NodeID: "integration-a", LocalEndpoint: local, DestinationEndpoints: []network.Endpoint{dest}, ViewVersion: 1}
+	return network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "api", Namespace: "shop", Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443}}, {Source: "shop/api", Destination: "shop/db", Protocol: "udp", Ports: []uint16{443}}}}}, Identity: id, NodeID: "integration-a", LocalEndpoint: local, DestinationEndpoints: []network.Endpoint{dest}, ViewVersion: 1, ViewValidUntil: time.Now().UTC().Add(5 * time.Minute)}
 }
 
 func createNodeBUnderlay(namespace, hostName, peerName, owner, addressA, addressB string) error {

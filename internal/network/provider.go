@@ -30,6 +30,7 @@ var (
 )
 
 type Config struct {
+	NodeID          string
 	UnderlayAddress netip.Addr
 	ListenPort      uint16
 	OverlayCIDR     netip.Prefix
@@ -127,7 +128,7 @@ type NodePeer struct {
 
 func (p NodePeer) Validate(localNodeID string, localAddress netip.Addr) error {
 	decoded, err := base64.StdEncoding.DecodeString(p.PublicKey)
-	if err != nil || len(decoded) != 32 || allZero(decoded) {
+	if err != nil || len(decoded) != 32 || allZero(decoded) || base64.StdEncoding.EncodeToString(decoded) != p.PublicKey {
 		return fmt.Errorf("%w: invalid WireGuard peer public key", ErrInvalid)
 	}
 	if !idPattern.MatchString(p.NodeID) || p.NodeID == localNodeID || !validAddress(p.UnderlayAddress) || p.ListenPort == 0 {
@@ -398,6 +399,7 @@ type PreparedNetwork struct {
 type Provider interface {
 	Capabilities(context.Context) (ProviderCapabilities, error)
 	PublicKey() (string, error)
+	CheckHealth(context.Context, AssignmentIdentity, domain.HealthCheck, bool, []string) error
 	ReserveEndpoint(context.Context, AssignmentIdentity) (netip.Addr, error)
 	Prepare(context.Context, InstallRequest) (PreparedNetwork, error)
 	Install(context.Context, PreparedNetwork) (Evidence, error)

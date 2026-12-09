@@ -22,9 +22,11 @@ var ErrAddressInUse = errors.New("overlay address is already reserved")
 // MemoryStateStore is intended for tests. Production callers must supply a
 // durable StateStore implementation before enabling the provider.
 type MemoryStateStore struct {
-	mu      sync.Mutex
-	entries map[string]Reservation
-	guard   chan struct{}
+	mu       sync.Mutex
+	entries  map[string]Reservation
+	guard    chan struct{}
+	peers    []network.NodePeer
+	peerView int64
 }
 
 // FileStateStore durably journals assignment intent and exact fencing epochs.
@@ -32,6 +34,12 @@ type MemoryStateStore struct {
 type FileStateStore struct {
 	mu   sync.Mutex
 	path string
+}
+
+type stateJournal struct {
+	Reservations map[string]Reservation `json:"reservations"`
+	Peers        []network.NodePeer     `json:"peers,omitempty"`
+	PeerView     int64                  `json:"peer_view,omitempty"`
 }
 
 func (s *FileStateStore) Lock(ctx context.Context) (func(), error) {
@@ -88,14 +96,49 @@ func (s *FileStateStore) load() (map[string]Reservation, error) {
 	if err != nil {
 		return nil, err
 	}
-	var records map[string]Reservation
-	if err := json.Unmarshal(raw, &records); err != nil {
+	var journal stateJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
 		return nil, err
 	}
-	return records, nil
+	if journal.Reservations != nil {
+		return journal.Reservations, nil
+	}
+	var legacy map[string]Reservation
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, err
+	}
+	return legacy, nil
 }
 func (s *FileStateStore) save(records map[string]Reservation) error {
-	raw, err := json.Marshal(records)
+	j, err := s.loadJournal()
+	if err != nil {
+		return err
+	}
+	j.Reservations = records
+	return s.saveJournal(j)
+}
+func (s *FileStateStore) loadJournal() (stateJournal, error) {
+	raw, err := os.ReadFile(s.path)
+	if os.IsNotExist(err) {
+		return stateJournal{Reservations: map[string]Reservation{}}, nil
+	}
+	if err != nil {
+		return stateJournal{}, err
+	}
+	var journal stateJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return stateJournal{}, err
+	}
+	if journal.Reservations == nil {
+		journal.Reservations = make(map[string]Reservation)
+		if err := json.Unmarshal(raw, &journal.Reservations); err != nil {
+			return stateJournal{}, err
+		}
+	}
+	return journal, nil
+}
+func (s *FileStateStore) saveJournal(journal stateJournal) error {
+	raw, err := json.Marshal(journal)
 	if err != nil {
 		return err
 	}
@@ -129,6 +172,68 @@ func (s *FileStateStore) save(records map[string]Reservation) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+func (s *FileStateStore) PeerSnapshot(ctx context.Context) ([]network.NodePeer, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	j, err := s.loadJournal()
+	return append([]network.NodePeer(nil), j.Peers...), j.PeerView, err
+}
+func (s *FileStateStore) SavePeerSnapshot(ctx context.Context, peers []network.NodePeer, view int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	j, err := s.loadJournal()
+	if err != nil {
+		return err
+	}
+	if view < j.PeerView || view < 1 {
+		return network.ErrIdentityMismatch
+	}
+	if view == j.PeerView && !equalNodePeers(peers, j.Peers) {
+		return network.ErrIdentityMismatch
+	}
+	j.Peers = append([]network.NodePeer(nil), peers...)
+	j.PeerView = view
+	return s.saveJournal(j)
+}
+
+func (s *MemoryStateStore) PeerSnapshot(ctx context.Context) ([]network.NodePeer, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	return append([]network.NodePeer(nil), s.peers...), s.peerView, nil
+}
+func (s *MemoryStateStore) SavePeerSnapshot(ctx context.Context, peers []network.NodePeer, view int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if view < s.peerView || view < 1 || view == s.peerView && !equalNodePeers(peers, s.peers) {
+		return network.ErrIdentityMismatch
+	}
+	s.peers = append([]network.NodePeer(nil), peers...)
+	s.peerView = view
+	return nil
+}
+func equalNodePeers(a, b []network.NodePeer) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 func (s *FileStateStore) Reserve(ctx context.Context, r Reservation) error {
 	s.mu.Lock()
@@ -279,7 +384,7 @@ func (s *FileStateStore) Update(ctx context.Context, next Reservation, expectedV
 	if !ok {
 		return ErrNotFound
 	}
-	if !old.Installed || old.Identity.FencingEpoch != next.Identity.FencingEpoch || old.Request.ViewVersion != expectedView || old.Address != next.Address || next.Request.ViewVersion <= expectedView {
+	if !old.Installed || old.Identity.FencingEpoch != next.Identity.FencingEpoch || old.Request.ViewVersion != expectedView || old.Address != next.Address || next.Request.ViewVersion < expectedView {
 		return network.ErrIdentityMismatch
 	}
 	records[key] = next
@@ -437,7 +542,7 @@ func (s *MemoryStateStore) Update(ctx context.Context, next Reservation, expecte
 	if !ok {
 		return ErrNotFound
 	}
-	if current.Identity.FencingEpoch != next.Identity.FencingEpoch || !current.Installed || current.Request.ViewVersion != expectedView || current.Address != next.Address || next.Request.ViewVersion <= expectedView {
+	if current.Identity.FencingEpoch != next.Identity.FencingEpoch || !current.Installed || current.Request.ViewVersion != expectedView || current.Address != next.Address || next.Request.ViewVersion < expectedView {
 		return network.ErrIdentityMismatch
 	}
 	s.entries[key] = next
@@ -462,6 +567,7 @@ func (f *fakeKernelOps) Apply(_ context.Context, o KernelObject) error {
 		cfg := o.Payload.(DNSConfig)
 		cfg.Gateway = netip.MustParseAddr("127.0.0.1")
 		cfg.ListenAddress = netip.AddrPortFrom(cfg.Gateway, 0)
+		cfg.InterfaceName = "lo"
 		o.Payload = cfg
 		if err := installDNSAuthorization(o); err != nil {
 			return err
@@ -477,7 +583,15 @@ func (f *fakeKernelOps) Inspect(_ context.Context, o KernelObject) (KernelObject
 		v.Owner = "foreign-owner"
 	}
 	if ok && o.Kind == "namespace" {
-		v.Payload = uint64(777)
+		info, err := os.Stat(os.DevNull)
+		if err != nil {
+			return KernelObject{}, false, err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return KernelObject{}, false, errors.New("fake namespace inode is unavailable")
+		}
+		v.Payload = uint64(stat.Ino)
 	}
 	return v, ok, nil
 }

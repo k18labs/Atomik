@@ -52,7 +52,7 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := network.AssignmentIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch}
-	if _, err := store.PublishNodeOverlay(ctx, node.ID, node.CertificateFingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.30"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}); err != nil {
+	if _, err := store.PublishNodeOverlay(ctx, node.ID, node.CertificateFingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.30"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}); err != nil {
 		t.Fatalf("publish snapshot node overlay: %v", err)
 	}
 	publishedEndpoint, err := store.PublishAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, 0, EndpointRecord{Ready: true, Endpoint: network.Endpoint{Identity: identity, Service: atom.Spec.ServiceIdentity(), NodeID: node.ID, OverlayAddress: netip.MustParseAddr("10.240.0.1")}})

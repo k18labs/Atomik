@@ -25,6 +25,130 @@ import (
 // BondNetworkView is a versioned, lease-bounded control-plane snapshot.
 type BondNetworkView = state.BondNetworkView
 
+var ErrBondNodeOverlayNotFound = errors.New("Bond node overlay not found")
+
+// PublishNodeOverlay registers only public WireGuard peer information over
+// the authenticated node channel. The key remains local to the provider.
+func (c *Client) PublishNodeOverlay(ctx context.Context, nodeID string, expectedVersion int64, overlay state.NodeOverlay) (state.NodeOverlay, error) {
+	if err := c.validateNodeID(nodeID); err != nil || expectedVersion < 0 || overlay.NodeID != nodeID || !overlay.UnderlayAddress.IsGlobalUnicast() || overlay.ListenPort == 0 || network.ValidateOverlayPrefix(overlay.OverlayCIDR) != nil {
+		return state.NodeOverlay{}, errors.New("invalid Bond node overlay")
+	}
+	key, err := base64.StdEncoding.DecodeString(overlay.PublicKey)
+	if err != nil || len(key) != 32 || bytes.Equal(key, make([]byte, 32)) || base64.StdEncoding.EncodeToString(key) != overlay.PublicKey {
+		return state.NodeOverlay{}, errors.New("invalid Bond node public key")
+	}
+	body, err := json.Marshal(struct {
+		ExpectedVersion int64             `json:"expected_version"`
+		Overlay         state.NodeOverlay `json:"overlay"`
+	}{ExpectedVersion: expectedVersion, Overlay: overlay})
+	if err != nil || len(body) > maxBondPublicationBody {
+		return state.NodeOverlay{}, errors.New("invalid Bond node overlay")
+	}
+	u := *c.serverURL
+	u.Path, u.RawPath, u.RawQuery = "/v1/agent/bond-node-overlay", "", url.Values{"node_id": []string{nodeID}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return state.NodeOverlay{}, errors.New("unable to create Bond node overlay request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return state.NodeOverlay{}, errors.New("Bond node overlay request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return state.NodeOverlay{}, fmt.Errorf("Bond node overlay request returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	var published state.NodeOverlay
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err != nil || len(data) >= 16<<10 || dec.Decode(&published) != nil || published.NodeID != nodeID || published.UnderlayAddress != overlay.UnderlayAddress || published.ListenPort != overlay.ListenPort || published.OverlayCIDR != overlay.OverlayCIDR || published.PublicKey != overlay.PublicKey || published.Version < expectedVersion {
+		return state.NodeOverlay{}, errors.New("invalid Bond node overlay response")
+	}
+	return published, nil
+}
+
+func (c *Client) BondNodeOverlay(ctx context.Context, nodeID string) (state.NodeOverlay, error) {
+	if err := c.validateNodeID(nodeID); err != nil {
+		return state.NodeOverlay{}, err
+	}
+	u := *c.serverURL
+	u.Path, u.RawPath, u.RawQuery = "/v1/agent/bond-node-overlay", "", url.Values{"node_id": []string{nodeID}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return state.NodeOverlay{}, errors.New("unable to create Bond node overlay request")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return state.NodeOverlay{}, errors.New("Bond node overlay request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusNotFound {
+			return state.NodeOverlay{}, ErrBondNodeOverlayNotFound
+		}
+		return state.NodeOverlay{}, fmt.Errorf("Bond node overlay request returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	var overlay state.NodeOverlay
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err != nil || len(data) >= 16<<10 || dec.Decode(&overlay) != nil || overlay.NodeID != nodeID || overlay.Version < 1 || !overlay.UnderlayAddress.IsGlobalUnicast() || overlay.ListenPort == 0 || network.ValidateOverlayPrefix(overlay.OverlayCIDR) != nil {
+		return state.NodeOverlay{}, errors.New("invalid Bond node overlay response")
+	}
+	key, err := base64.StdEncoding.DecodeString(overlay.PublicKey)
+	if err != nil || len(key) != 32 || bytes.Equal(key, make([]byte, 32)) || base64.StdEncoding.EncodeToString(key) != overlay.PublicKey {
+		return state.NodeOverlay{}, errors.New("invalid Bond node overlay response")
+	}
+	return overlay, nil
+}
+
+func (c *Client) BondNodeOverlays(ctx context.Context, nodeID string) ([]state.NodeOverlay, int64, error) {
+	if err := c.validateNodeID(nodeID); err != nil {
+		return nil, 0, err
+	}
+	u := *c.serverURL
+	u.Path, u.RawPath, u.RawQuery = "/v1/agent/bond-node-overlays", "", url.Values{"node_id": []string{nodeID}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, 0, errors.New("unable to create Bond node overlays request")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, errors.New("Bond node overlays request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("Bond node overlays request returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var response struct {
+		Version  int64               `json:"version"`
+		Overlays []state.NodeOverlay `json:"overlays"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err != nil || len(data) >= 1<<20 || dec.Decode(&response) != nil || response.Version < 1 || response.Overlays == nil || len(response.Overlays) > 4096 {
+		return nil, 0, errors.New("invalid Bond node overlays response")
+	}
+	seen := make(map[string]struct{}, len(response.Overlays))
+	for _, overlay := range response.Overlays {
+		if overlay.NodeID == "" || overlay.Version < 1 || !overlay.UnderlayAddress.IsGlobalUnicast() || overlay.ListenPort == 0 || network.ValidateOverlayPrefix(overlay.OverlayCIDR) != nil {
+			return nil, 0, errors.New("invalid Bond node overlays response")
+		}
+		key, err := base64.StdEncoding.DecodeString(overlay.PublicKey)
+		if err != nil || len(key) != 32 || bytes.Equal(key, make([]byte, 32)) || base64.StdEncoding.EncodeToString(key) != overlay.PublicKey {
+			return nil, 0, errors.New("invalid Bond node overlays response")
+		}
+		if _, ok := seen[overlay.NodeID]; ok {
+			return nil, 0, errors.New("duplicate Bond node overlays response")
+		}
+		seen[overlay.NodeID] = struct{}{}
+	}
+	return response.Overlays, response.Version, nil
+}
+
 type bondViewCursor struct {
 	version    int64
 	digest     [32]byte
@@ -286,7 +410,7 @@ func ResolveBondService(spec domain.AtomSpec, view BondNetworkView, queryName st
 	addresses := make([]netip.Addr, 0)
 	seen := make(map[netip.Addr]struct{})
 	for _, endpoint := range view.Endpoints {
-		if !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
+		if endpoint.State != state.EndpointReady || !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
 			continue
 		}
 		if endpoint.Evidence != nil && (endpoint.ValidUntil.IsZero() || !time.Now().UTC().Before(endpoint.ValidUntil)) {

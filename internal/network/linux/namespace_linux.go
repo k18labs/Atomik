@@ -24,6 +24,71 @@ import (
 
 type kernelOps struct{}
 
+type namespaceKernelOps struct {
+	path  string
+	inner KernelOps
+}
+
+func (k *namespaceKernelOps) Apply(ctx context.Context, object KernelObject) error {
+	return withNetworkNamespace(k.path, func() error { return k.inner.Apply(ctx, object) })
+}
+
+func (k *namespaceKernelOps) Inspect(ctx context.Context, object KernelObject) (KernelObject, bool, error) {
+	var actual KernelObject
+	var exists bool
+	err := withNetworkNamespace(k.path, func() error {
+		var err error
+		actual, exists, err = k.inner.Inspect(ctx, object)
+		return err
+	})
+	return actual, exists, err
+}
+
+func (k *namespaceKernelOps) Delete(ctx context.Context, object KernelObject) error {
+	return withNetworkNamespace(k.path, func() error { return k.inner.Delete(ctx, object) })
+}
+
+func (k *namespaceKernelOps) OpenNamespace(ctx context.Context, identity network.AssignmentIdentity) (*os.File, error) {
+	return k.inner.OpenNamespace(ctx, identity)
+}
+
+func withNetworkNamespace(path string, operation func() error) error {
+	if path == "" {
+		return operation()
+	}
+	type result struct{ err error }
+	done := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		original, err := netns.Get()
+		if err != nil {
+			runtime.UnlockOSThread()
+			done <- result{err: err}
+			return
+		}
+		target, targetErr := netns.GetFromPath(path)
+		if targetErr == nil {
+			targetErr = netns.Set(target)
+			_ = target.Close()
+		}
+		var operationErr error
+		if targetErr == nil {
+			operationErr = operation()
+		}
+		restoreErr := netns.Set(original)
+		_ = original.Close()
+		if restoreErr != nil {
+			// Exiting this locked goroutine discards its OS thread, avoiding a
+			// return to the scheduler with the wrong network namespace.
+			done <- result{err: errors.Join(targetErr, operationErr, fmt.Errorf("restore network namespace: %w", restoreErr))}
+			return
+		}
+		runtime.UnlockOSThread()
+		done <- result{err: errors.Join(targetErr, operationErr)}
+	}()
+	return (<-done).err
+}
+
 func NewKernelOps() KernelOps { return &kernelOps{} }
 
 func (k *kernelOps) Apply(ctx context.Context, o KernelObject) error {
@@ -71,6 +136,18 @@ func (k *kernelOps) applyWireGuard(o KernelObject) error {
 	} else if link.Attrs().Alias != o.Owner {
 		return errors.New("refusing to adopt unowned WireGuard interface")
 	}
+	for _, peer := range cfg.Peers {
+		route := netlink.Route{Dst: prefixIPNet(peer.OverlayCIDR)}
+		existing, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &route, netlink.RT_FILTER_DST)
+		if err != nil {
+			return err
+		}
+		for _, current := range existing {
+			if current.LinkIndex != link.Attrs().Index {
+				return fmt.Errorf("refusing to replace peer route owned by link %d", current.LinkIndex)
+			}
+		}
+	}
 	key, err := LoadPrivateKey(cfg.PrivateKeyPath)
 	if err != nil {
 		return err
@@ -90,7 +167,9 @@ func (k *kernelOps) applyWireGuard(o KernelObject) error {
 	}
 	defer client.Close()
 	port := int(cfg.Port)
-	if err := client.ConfigureDevice(o.Name, wgtypes.Config{PrivateKey: &key, ListenPort: &port, ReplacePeers: true, Peers: peers}); err != nil {
+	if err := withNetworkNamespace(cfg.NetworkNamespacePath, func() error {
+		return client.ConfigureDevice(o.Name, wgtypes.Config{PrivateKey: &key, ListenPort: &port, ReplacePeers: true, Peers: peers})
+	}); err != nil {
 		return err
 	}
 	link, err = netlink.LinkByName(o.Name)
@@ -104,7 +183,8 @@ func (k *kernelOps) applyWireGuard(o KernelObject) error {
 	for _, peer := range cfg.Peers {
 		prefix := prefixIPNet(peer.OverlayCIDR)
 		allowed[prefix.String()] = struct{}{}
-		if err := netlink.RouteReplace(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefix}); err != nil {
+		route := netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefix}
+		if err := netlink.RouteReplace(&route); err != nil {
 			return err
 		}
 	}
@@ -117,7 +197,12 @@ func (k *kernelOps) applyWireGuard(o KernelObject) error {
 			continue
 		}
 		if _, ok := allowed[routes[i].Dst.String()]; !ok {
-			_ = netlink.RouteDel(&routes[i])
+			if routes[i].LinkIndex != link.Attrs().Index {
+				return fmt.Errorf("refusing to remove route owned by link %d", routes[i].LinkIndex)
+			}
+			if err := netlink.RouteDel(&routes[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 	}
 	return nil
@@ -238,7 +323,7 @@ func (k *kernelOps) applyVeth(o KernelObject) error {
 		if err := netlink.LinkSetNsFd(peerInHost, int(ns)); err != nil {
 			return err
 		}
-	} else if !os.IsNotExist(peerErr) {
+	} else if !isLinkNotFound(peerErr) {
 		return peerErr
 	}
 	if err := netlink.AddrReplace(host, &netlink.Addr{IPNet: hostIPNet(reservation.Gateway)}); err != nil {
@@ -278,7 +363,21 @@ func (k *kernelOps) applyVeth(o KernelObject) error {
 		return err
 	}
 	hostRoute := &netlink.Route{LinkIndex: host.Attrs().Index, Dst: prefixIPNet(netip.PrefixFrom(reservation.Address, reservation.Address.BitLen()))}
+	existing, err := netlink.RouteListFiltered(netlink.FAMILY_V4, hostRoute, netlink.RT_FILTER_DST)
+	if err != nil {
+		return err
+	}
+	for _, current := range existing {
+		if current.LinkIndex != host.Attrs().Index {
+			return fmt.Errorf("refusing to replace workload route owned by link %d", current.LinkIndex)
+		}
+	}
 	return netlink.RouteReplace(hostRoute)
+}
+
+func isLinkNotFound(err error) bool {
+	var missing netlink.LinkNotFoundError
+	return errors.As(err, &missing)
 }
 
 func workloadDefaultRoutePrefix(address netip.Addr) netip.Prefix {
@@ -305,7 +404,9 @@ func (k *kernelOps) Inspect(ctx context.Context, o KernelObject) (KernelObject, 
 			return KernelObject{}, false, err
 		}
 	case "veth":
-		if err := inspectVeth(o); err != nil {
+		if err := inspectVeth(o); isLinkNotFound(err) {
+			return o, false, nil
+		} else if err != nil {
 			return KernelObject{}, false, err
 		}
 	case "namespace":
@@ -351,9 +452,11 @@ func (k *kernelOps) Delete(ctx context.Context, o KernelObject) error {
 	switch o.Kind {
 	case "wireguard":
 		return errors.New("node WireGuard device is shared and cannot be removed per assignment")
+	case "firewall":
+		return removeWorkloadFirewall(o)
 	case "veth":
 		link, err := netlink.LinkByName(o.Name)
-		if os.IsNotExist(err) {
+		if isLinkNotFound(err) || os.IsNotExist(err) {
 			return nil
 		}
 		if err != nil {
@@ -362,7 +465,11 @@ func (k *kernelOps) Delete(ctx context.Context, o KernelObject) error {
 		if link.Attrs().Alias != o.Owner {
 			return network.ErrIdentityMismatch
 		}
-		return netlink.LinkDel(link)
+		err = netlink.LinkDel(link)
+		if isLinkNotFound(err) {
+			return nil
+		}
+		return err
 	case "namespace":
 		raw, err := os.ReadFile(namespaceMarker(o.Name))
 		if os.IsNotExist(err) {
@@ -380,8 +487,6 @@ func (k *kernelOps) Delete(ctx context.Context, o KernelObject) error {
 		return os.Remove(namespaceMarker(o.Name))
 	case "route":
 		return nil
-	case "firewall":
-		return removeWorkloadFirewall(o)
 	case "dns":
 		return removeDNSAuthorization(o)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
@@ -42,6 +44,32 @@ type AssignmentRuntime interface {
 	Cleanup(context.Context, native.Handle) error
 }
 
+type BondAssignmentRuntime interface {
+	PrepareInNetwork(context.Context, domain.AtomSpec) (native.Prepared, error)
+	StartOwnedInNetwork(context.Context, native.Prepared, native.WorkloadIdentity, native.NetworkLaunch) (native.Handle, error)
+	UpdateNetworkEvidence(context.Context, native.Handle, network.Evidence) error
+	CheckHealth(context.Context, network.AssignmentIdentity, domain.HealthCheck, bool, []string) error
+}
+
+type BondAssignmentControl interface {
+	GetBondNetworkViewForAssignment(context.Context, string, network.AssignmentIdentity, ...int64) (BondNetworkView, error)
+	ClaimBondEndpoint(context.Context, string, BondEndpointClaimRequest) (state.EndpointRecord, error)
+	PublishBondEndpoint(context.Context, string, BondEndpointPublicationRequest) (state.EndpointRecord, error)
+}
+
+type BondNodeOverlayControl interface {
+	BondNodeOverlay(context.Context, string) (state.NodeOverlay, error)
+	PublishNodeOverlay(context.Context, string, int64, state.NodeOverlay) (state.NodeOverlay, error)
+}
+
+type BondPeerSync interface {
+	UpdatePeers(context.Context, []network.NodePeer, int64) error
+}
+
+type BondPeerDirectory interface {
+	BondNodeOverlays(context.Context, string) ([]state.NodeOverlay, int64, error)
+}
+
 type AssignmentArtifacts interface {
 	OpenDigest(string) (*os.File, error)
 }
@@ -57,6 +85,15 @@ type managedAssignment struct {
 	recoveryDecision          string
 	recoveryReason            string
 	recoveryDecisionPersisted bool
+	bondRequest               network.InstallRequest
+	bondEvidence              network.Evidence
+	bondPrepared              network.PreparedNetwork
+	bondEndpointVersion       int64
+	bondClaimed               bool
+	bondReady                 bool
+	bondWithdrawn             bool
+	nextHealthCheck           time.Time
+	healthFailures            int
 }
 
 type pendingRecoveryDecision struct {
@@ -83,10 +120,30 @@ type AssignmentWorker struct {
 	blocked         map[string]struct{}
 	pendingRecovery map[string]pendingRecoveryDecision
 	stopJournal     *stopConfirmationJournal
+	networkProvider network.Provider
+	bondControl     BondAssignmentControl
+	workloadUID     uint32
+	workloadGID     uint32
 }
 
 func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
 	return newAssignmentWorker(ctx, nodeID, control, runtime, artifacts, "", resolvers...)
+}
+
+// ConfigureBonds enables network-aware assignment lifecycle after provider
+// construction and before the worker starts reconciling.
+func (w *AssignmentWorker) ConfigureBonds(provider network.Provider, control BondAssignmentControl, workloadUID, workloadGID uint32) error {
+	if provider == nil || control == nil || workloadUID == 0 || workloadGID == 0 || workloadUID == ^uint32(0) || workloadGID == ^uint32(0) {
+		return errors.New("Bond worker requires a provider, authenticated network control and dedicated workload UID/GID")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.recovered || len(w.processes) != 0 || w.networkProvider != nil {
+		return errors.New("Bond worker must be configured before reconciliation")
+	}
+	w.networkProvider, w.bondControl = provider, control
+	w.workloadUID, w.workloadGID = workloadUID, workloadGID
+	return nil
 }
 
 // NewAssignmentWorkerWithStopJournal creates a worker whose confirmed local
@@ -137,6 +194,26 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 	}
 	var errs []error
 	errs = append(errs, w.flushPendingRecoveryDecisions(ctx)...)
+	if w.networkProvider != nil && w.bondControl != nil {
+		if syncer, ok := w.networkProvider.(BondPeerSync); ok {
+			if directory, ok := w.bondControl.(BondPeerDirectory); ok {
+				overlays, version, err := directory.BondNodeOverlays(ctx, w.nodeID)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("refresh authenticated Bond node roster: %w", err))
+				} else {
+					peers := make([]network.NodePeer, 0, len(overlays))
+					for _, peer := range overlays {
+						if peer.NodeID != w.nodeID {
+							peers = append(peers, network.NodePeer{NodeID: peer.NodeID, UnderlayAddress: peer.UnderlayAddress, ListenPort: peer.ListenPort, OverlayCIDR: peer.OverlayCIDR, PublicKey: peer.PublicKey})
+						}
+					}
+					if err := syncer.UpdatePeers(ctx, peers, version); err != nil {
+						errs = append(errs, fmt.Errorf("apply authenticated Bond node roster: %w", err))
+					}
+				}
+			}
+		}
+	}
 	if !w.recovered {
 		recovered, err := w.runtime.Recover(ctx)
 		if err != nil {
@@ -158,15 +235,25 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 				// ambiguous runtime identity must never be adopted, but a usable
 				// handle still lets us stop the process and confirm it exited.
 				if process.Handle.ID != "" {
-					w.processes[key] = &managedAssignment{
+					blockedProcess := &managedAssignment{
 						assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch,
 						handle: process.Handle, lastRenewal: time.Now().UTC(), recovered: true,
 						recoveryDecision: state.AgentRecoveryDecisionBlocked, recoveryReason: reason,
 					}
+					if process.NetworkEvidence != nil {
+						blockedProcess.bondEvidence = *process.NetworkEvidence
+						blockedProcess.bondClaimed = true
+					}
+					w.processes[key] = blockedProcess
 				}
 				continue
 			}
-			w.processes[key] = &managedAssignment{assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch, handle: process.Handle, lastRenewal: time.Now().UTC(), recovered: true}
+			managed := &managedAssignment{assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch, handle: process.Handle, lastRenewal: time.Now().UTC(), recovered: true}
+			if process.NetworkEvidence != nil {
+				managed.bondEvidence = *process.NetworkEvidence
+				managed.bondClaimed = true
+			}
+			w.processes[key] = managed
 		}
 		w.recovered = true
 	}
@@ -257,6 +344,15 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			}
 			continue
 		}
+		if process.bondEvidence.Identity.AssignmentID != "" && process.bondRequest.Identity.AssignmentID == "" {
+			if err := w.recoverManagedBond(ctx, process, item); err != nil {
+				errs = append(errs, fmt.Errorf("recover Bond provider state for %s: %w", item.Assignment.ID, err))
+				if stopErr := w.withdrawManagedBond(ctx, process); stopErr != nil {
+					errs = append(errs, stopErr)
+				}
+				continue
+			}
+		}
 		process.leaseExpires = item.Assignment.LeaseExpiresAt
 		status, inspectErr := w.runtime.Inspect(ctx, process.handle)
 		if inspectErr != nil {
@@ -275,6 +371,14 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 				continue
 			}
 			item.Assignment.State = state.AssignmentRunning
+		}
+		if process.bondEvidence.Identity.AssignmentID != "" && item.Spec != nil {
+			if err := w.reconcileBond(ctx, process, item.Spec); err != nil {
+				errs = append(errs, fmt.Errorf("reconcile Bond policy/health for %s: %w", item.Assignment.ID, err))
+				if stopErr := w.withdrawManagedBond(ctx, process); stopErr != nil {
+					errs = append(errs, stopErr)
+				}
+			}
 		}
 		if time.Since(process.lastRenewal) >= assignmentRenewalInterval {
 			renewStarted := time.Now().UTC()
@@ -328,11 +432,11 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			continue
 		}
 		alreadyAcknowledged := assignment.State != state.AssignmentProposed
-		if err := w.startProposal(ctx, assignment, *item.Spec, alreadyAcknowledged); err != nil {
+		if err := w.startProposal(ctx, assignment, *item.Spec, alreadyAcknowledged, item.BondNetworkViewVersion); err != nil {
 			errs = append(errs, fmt.Errorf("start assignment %s: %w", assignment.ID, err))
 			_, alreadyManaged := w.processes[key]
 			_, ambiguous := w.blocked[key]
-			if !alreadyManaged && !ambiguous {
+			if !alreadyManaged && !ambiguous && !errors.Is(err, native.ErrLaunchUnconfirmed) {
 				if confirmErr := w.confirmUnlaunchedProposal(ctx, key, assignment); confirmErr != nil {
 					errs = append(errs, confirmErr)
 				}
@@ -340,6 +444,47 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (w *AssignmentWorker) recoverManagedBond(ctx context.Context, process *managedAssignment, item AssignmentEnvelope) error {
+	if w.networkProvider == nil || w.bondControl == nil || item.Spec == nil || item.Spec.Network.Bonds == nil {
+		return network.ErrUnavailable
+	}
+	runtime, ok := w.runtime.(BondAssignmentRuntime)
+	if !ok {
+		return network.ErrUnavailable
+	}
+	view, err := w.bondControl.GetBondNetworkViewForAssignment(ctx, w.nodeID, process.bondEvidence.Identity, process.bondEvidence.ViewVersion)
+	if err != nil {
+		return err
+	}
+	local := network.Endpoint{Identity: process.bondEvidence.Identity, Service: item.Spec.ServiceIdentity(), NodeID: w.nodeID, OverlayAddress: process.bondEvidence.OverlayAddress}
+	request := bondInstallRequest(*item.Spec, process.bondEvidence.Identity, w.nodeID, local, view)
+	prepared, evidence, err := w.networkProvider.Recover(ctx, request, process.bondEvidence)
+	if err != nil {
+		return err
+	}
+	if err := runtime.UpdateNetworkEvidence(ctx, process.handle, evidence); err != nil {
+		return err
+	}
+	claim, claimed := findBondEndpoint(view, process.bondEvidence.Identity)
+	if !claimed || claim.State == state.EndpointWithdrawn {
+		return state.ErrConflict
+	}
+	process.bondRequest, process.bondPrepared, process.bondEvidence = request, prepared, evidence
+	process.bondEndpointVersion = claim.Version
+	process.bondClaimed = true
+	process.bondReady = claim.State == state.EndpointReady && claim.Ready
+	return nil
+}
+
+func findBondEndpoint(view BondNetworkView, identity network.AssignmentIdentity) (state.EndpointRecord, bool) {
+	for _, endpoint := range view.Endpoints {
+		if endpoint.Endpoint.Identity == identity {
+			return endpoint, true
+		}
+	}
+	return state.EndpointRecord{}, false
 }
 
 func (w *AssignmentWorker) recordRecoveryDecision(ctx context.Context, assignmentID string, fencingEpoch int64, decision, reasonCode string) error {
@@ -463,19 +608,80 @@ func (w *AssignmentWorker) flushStopConfirmations(ctx context.Context) []error {
 	return errs
 }
 
-func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
+func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool, minimumViewVersion int64) error {
 	if len(spec.Volumes) > 0 {
 		return errors.New("distributed agent assignments cannot use local volumes until durable owner-node pinning and mount support are available")
+	}
+	usesBonds := len(spec.Network.Bonds) != 0
+	if usesBonds && (w.networkProvider == nil || w.bondControl == nil) {
+		return fmt.Errorf("required Bond provider/control integration is unavailable: %w", network.ErrUnavailable)
+	}
+	var bondRequest network.InstallRequest
+	var bondPrepared network.PreparedNetwork
+	var bondEvidence network.Evidence
+	var bondEndpointVersion int64
+	if usesBonds {
+		if syncer, ok := w.networkProvider.(BondPeerSync); ok {
+			directory, directoryOK := w.bondControl.(BondPeerDirectory)
+			if !directoryOK {
+				return network.ErrUnavailable
+			}
+			overlays, peerVersion, peerErr := directory.BondNodeOverlays(ctx, w.nodeID)
+			if peerErr != nil {
+				return peerErr
+			}
+			peers := make([]network.NodePeer, 0, len(overlays))
+			for _, peer := range overlays {
+				if peer.NodeID != w.nodeID {
+					peers = append(peers, network.NodePeer{NodeID: peer.NodeID, UnderlayAddress: peer.UnderlayAddress, ListenPort: peer.ListenPort, OverlayCIDR: peer.OverlayCIDR, PublicKey: peer.PublicKey})
+				}
+			}
+			if err := syncer.UpdatePeers(ctx, peers, peerVersion); err != nil {
+				return err
+			}
+		}
+		request, prepared, err := w.prepareBondNetwork(ctx, assignment, spec, minimumViewVersion)
+		if err != nil {
+			return err
+		}
+		bondRequest, bondPrepared = request, prepared
+		bondEvidence, err = w.networkProvider.Install(ctx, bondPrepared)
+		if err != nil {
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			return fmt.Errorf("install Bond network before process launch: %w", err)
+		}
+		claim, err := w.claimBondEndpoint(ctx, bondRequest, bondEvidence)
+		if err != nil {
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			return err
+		}
+		bondEndpointVersion = claim.Version
+		// Claims advance the shared view. Refresh and install that exact view
+		// before readiness evidence can be published against it.
+		bondRequest, bondPrepared, bondEvidence, err = w.refreshClaimedBond(ctx, bondRequest, bondEvidence)
+		if err != nil {
+			_ = w.withdrawBondEndpoint(context.Background(), bondRequest, bondEvidence, bondEndpointVersion)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			return fmt.Errorf("refresh claimed Bond view before launch: %w", err)
+		}
 	}
 	needsSecretRedaction := len(spec.SecretRefs) > 0
 	file, err := w.artifacts.OpenDigest(spec.Digest)
 	if err != nil {
+		if usesBonds {
+			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		return fmt.Errorf("open verified artifact: %w", err)
 	}
 	defer file.Close()
 	spec.Artifact = file.Name()
 	if needsSecretRedaction {
 		if w.secretResolver == nil {
+			if usesBonds {
+				_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+				_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			}
 			return errors.New("protected secret store is unavailable on this agent")
 		}
 		keys := make([]string, 0, len(spec.SecretRefs))
@@ -489,6 +695,10 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		for _, key := range keys {
 			value, resolveErr := w.secretResolver.Resolve(ctx, spec.SecretRefs[key])
 			if resolveErr != nil {
+				if usesBonds {
+					_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+					_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+				}
 				return errors.New("a protected secret reference could not be resolved on this agent")
 			}
 			spec.Environment[key] = value
@@ -496,37 +706,86 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		spec.SecretEnvKeys = keys
 		spec.SecretRefs = nil
 	}
-	prepared, err := w.runtime.Prepare(ctx, spec)
+	var prepared native.Prepared
+	if usesBonds {
+		runtime, ok := w.runtime.(BondAssignmentRuntime)
+		if !ok {
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			return fmt.Errorf("native runtime lacks Bond launch integration: %w", network.ErrUnavailable)
+		}
+		prepared, err = runtime.PrepareInNetwork(ctx, spec)
+	} else {
+		prepared, err = w.runtime.Prepare(ctx, spec)
+	}
 	if err != nil {
+		if usesBonds {
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		if needsSecretRedaction {
 			return errors.New("runtime preparation failed for an assignment with protected secret references")
 		}
 		return fmt.Errorf("prepare trusted native workload: %w", err)
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
+		if usesBonds {
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		return errors.New("assignment lease expired or reconcile was cancelled before acknowledgement")
 	}
 	if !alreadyAcknowledged {
 		if err := w.control.AcknowledgeAssignment(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
+			if usesBonds {
+				_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+				_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			}
 			return fmt.Errorf("acknowledge assignment: %w", err)
 		}
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
+		if usesBonds {
+			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		return errors.New("assignment lease expired or reconcile was cancelled after acknowledgement")
 	}
 	if err := w.control.MarkAssignmentStarting(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
+		if usesBonds {
+			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		return fmt.Errorf("claim assignment launch: %w", err)
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
+		if usesBonds {
+			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+		}
 		return errors.New("assignment lease expired or reconcile was cancelled after launch claim")
 	}
-	handle, err := w.runtime.StartOwned(ctx, prepared, native.WorkloadIdentity{
+	owner := native.WorkloadIdentity{
 		AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica,
 		AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch,
-	})
+	}
+	var handle native.Handle
+	if usesBonds {
+		runtime := w.runtime.(BondAssignmentRuntime)
+		handle, err = runtime.StartOwnedInNetwork(ctx, prepared, owner, native.NetworkLaunch{Target: bondPrepared.Launch, Evidence: bondEvidence, UID: w.workloadUID, GID: w.workloadGID})
+	} else {
+		handle, err = w.runtime.StartOwned(ctx, prepared, owner)
+	}
 	if err != nil {
+		if usesBonds && errors.Is(err, native.ErrLaunchUnconfirmed) {
+			key := assignmentKey(assignment.ID, assignment.FencingEpoch)
+			w.blocked[key] = struct{}{}
+			w.processes[key] = &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, handle: handle, leaseExpires: assignment.LeaseExpiresAt, bondRequest: bondRequest, bondEvidence: bondEvidence, bondPrepared: bondPrepared, bondClaimed: true, bondEndpointVersion: bondEndpointVersion}
+			return err
+		}
 		if needsSecretRedaction {
 			err = errors.New("runtime start failed for an assignment with protected secret references")
+		}
+		if usesBonds {
+			_ = w.withdrawBondEndpoint(context.Background(), bondRequest, bondEvidence, bondEndpointVersion)
+			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
 		}
 		if handle.ID != "" {
 			w.blocked[assignmentKey(assignment.ID, assignment.FencingEpoch)] = struct{}{}
@@ -535,11 +794,210 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		return fmt.Errorf("start durable native process: %w", err)
 	}
 	key := assignmentKey(assignment.ID, assignment.FencingEpoch)
-	w.processes[key] = &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, handle: handle, lastRenewal: time.Now().UTC(), leaseExpires: assignment.LeaseExpiresAt}
+	process := &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, handle: handle, lastRenewal: time.Now().UTC(), leaseExpires: assignment.LeaseExpiresAt, bondRequest: bondRequest, bondEvidence: bondEvidence, bondPrepared: bondPrepared, bondClaimed: usesBonds, bondEndpointVersion: bondEndpointVersion, nextHealthCheck: time.Now().UTC()}
+	w.processes[key] = process
+	if usesBonds {
+		if err := w.checkAndPublishBondReady(ctx, process, spec, true); err != nil {
+			return fmt.Errorf("Bond workload health/readiness: %w", err)
+		}
+	}
 	if err := w.control.MarkAssignmentStarted(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
 		return fmt.Errorf("record running assignment: %w", err)
 	}
 	return nil
+}
+
+func singleNodeQuery(raw string) (string, error) {
+	query, err := url.ParseQuery(raw)
+	if err != nil || len(query) != 1 || len(query["node_id"]) != 1 || !validToken(query["node_id"][0], 128, false) {
+		return "", errors.New("invalid node query")
+	}
+	return query["node_id"][0], nil
+}
+
+func (w *AssignmentWorker) refreshClaimedBond(ctx context.Context, request network.InstallRequest, evidence network.Evidence) (network.InstallRequest, network.PreparedNetwork, network.Evidence, error) {
+	view, err := w.bondControl.GetBondNetworkViewForAssignment(ctx, w.nodeID, request.Identity, evidence.ViewVersion)
+	if err != nil {
+		return request, network.PreparedNetwork{}, evidence, err
+	}
+	request = bondInstallRequestFromRequest(request, view)
+	updated, err := w.networkProvider.Reconcile(ctx, request, evidence)
+	if err != nil {
+		return request, network.PreparedNetwork{}, evidence, err
+	}
+	prepared, updated, err := w.networkProvider.Recover(ctx, request, updated)
+	return request, prepared, updated, err
+}
+
+func (w *AssignmentWorker) prepareBondNetwork(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, minimumViewVersion int64) (network.InstallRequest, network.PreparedNetwork, error) {
+	identity := network.AssignmentIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch}
+	view, err := w.bondControl.GetBondNetworkViewForAssignment(ctx, w.nodeID, identity, minimumViewVersion)
+	if err != nil {
+		return network.InstallRequest{}, network.PreparedNetwork{}, fmt.Errorf("get authenticated Bond network view: %w", err)
+	}
+	address, err := w.networkProvider.ReserveEndpoint(ctx, identity)
+	if err != nil {
+		return network.InstallRequest{}, network.PreparedNetwork{}, fmt.Errorf("reserve Bond endpoint: %w", err)
+	}
+	endpoint := network.Endpoint{Identity: identity, Service: spec.ServiceIdentity(), NodeID: w.nodeID, OverlayAddress: address}
+	request := bondInstallRequest(spec, identity, w.nodeID, endpoint, view)
+	prepared, err := w.networkProvider.Prepare(ctx, request)
+	if err != nil {
+		return network.InstallRequest{}, network.PreparedNetwork{}, fmt.Errorf("prepare Bond provider policy: %w", err)
+	}
+	return request, prepared, nil
+}
+
+func (w *AssignmentWorker) claimBondEndpoint(ctx context.Context, request network.InstallRequest, evidence network.Evidence) (state.EndpointRecord, error) {
+	endpoint := request.LocalEndpoint
+	record, err := w.bondControl.ClaimBondEndpoint(ctx, w.nodeID, BondEndpointClaimRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence})
+	if err != nil {
+		return state.EndpointRecord{}, fmt.Errorf("claim fenced Bond endpoint: %w", err)
+	}
+	return record, nil
+}
+
+func (w *AssignmentWorker) withdrawBondEndpoint(ctx context.Context, request network.InstallRequest, evidence network.Evidence, version int64) error {
+	if w.bondControl == nil {
+		return nil
+	}
+	healthy := false
+	_, err := w.bondControl.PublishBondEndpoint(ctx, w.nodeID, BondEndpointPublicationRequest{ExpectedVersion: version, Endpoint: request.LocalEndpoint, Evidence: evidence, Healthy: &healthy})
+	return err
+}
+
+func (w *AssignmentWorker) checkAndPublishBondReady(ctx context.Context, process *managedAssignment, spec domain.AtomSpec, initial bool) error {
+	status, err := w.runtime.Inspect(ctx, process.handle)
+	if err != nil || status.State != native.ProcessRunning {
+		return fmt.Errorf("Bond process liveness check failed: %w", errors.Join(err, errors.New("workload process is not running")))
+	}
+	if initial || time.Now().UTC().After(process.nextHealthCheck) {
+		if err := w.checkBondHealth(ctx, process, spec); err != nil {
+			return err
+		}
+	}
+	healthy := true
+	publication := BondEndpointPublicationRequest{ExpectedVersion: process.bondEndpointVersion, Endpoint: process.bondRequest.LocalEndpoint, Evidence: process.bondEvidence, Healthy: &healthy}
+	if _, err := w.bondControl.PublishBondEndpoint(ctx, w.nodeID, publication); err != nil {
+		return fmt.Errorf("publish health-gated Bond endpoint: %w", err)
+	}
+	process.bondEndpointVersion++
+	process.bondReady = true
+	process.bondWithdrawn = false
+	process.nextHealthCheck = time.Now().UTC().Add(spec.Health.Interval)
+	return nil
+}
+
+func (w *AssignmentWorker) checkBondHealth(ctx context.Context, process *managedAssignment, spec domain.AtomSpec) error {
+	if spec.Health.Kind == "" {
+		return nil
+	}
+	if err := w.networkProvider.CheckHealth(ctx, process.bondRequest.Identity, spec.Health, true, explicitWorkerEnvironment(spec.Environment)); err != nil {
+		process.healthFailures++
+		if process.healthFailures >= max(1, spec.Health.FailureThreshold) && process.bondReady {
+			if withdrawErr := w.withdrawBondEndpoint(ctx, process.bondRequest, process.bondEvidence, process.bondEndpointVersion); withdrawErr != nil {
+				return errors.Join(err, withdrawErr)
+			}
+			process.bondEndpointVersion++
+			process.bondReady = false
+		}
+		return err
+	}
+	process.healthFailures = 0
+	return nil
+}
+
+func explicitWorkerEnvironment(environment map[string]string) []string {
+	keys := make([]string, 0, len(environment))
+	for key := range environment {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	values := make([]string, 0, len(keys))
+	for _, key := range keys {
+		values = append(values, key+"="+environment[key])
+	}
+	return values
+}
+
+func (w *AssignmentWorker) reconcileBond(ctx context.Context, process *managedAssignment, spec *domain.AtomSpec) error {
+	if process.bondEvidence.Identity.AssignmentID == "" || w.networkProvider == nil || w.bondControl == nil {
+		return nil
+	}
+	identity := process.bondEvidence.Identity
+	view, err := w.bondControl.GetBondNetworkViewForAssignment(ctx, w.nodeID, identity, process.bondEvidence.ViewVersion)
+	if err != nil {
+		return err
+	}
+	request := bondInstallRequest(*spec, identity, w.nodeID, process.bondRequest.LocalEndpoint, view)
+	// A refreshed view may revoke or alter this workload's authorized peers,
+	// destinations, or ingress. Withdraw discovery before changing the policy;
+	// health must also be checked before republishing readiness.
+	healthDue := time.Now().UTC().After(process.nextHealthCheck)
+	wasReady := process.bondReady
+	if wasReady {
+		if err := w.withdrawBondEndpoint(ctx, process.bondRequest, process.bondEvidence, process.bondEndpointVersion); err != nil {
+			return err
+		}
+		process.bondEndpointVersion++
+		process.bondReady = false
+	}
+	if healthDue && wasReady {
+		if err := w.checkBondHealth(ctx, process, *spec); err != nil {
+			return err
+		}
+	}
+	evidence, err := w.networkProvider.Reconcile(ctx, request, process.bondEvidence)
+	if err != nil {
+		return err
+	}
+	runtime, ok := w.runtime.(BondAssignmentRuntime)
+	if !ok {
+		return network.ErrUnavailable
+	}
+	if err := runtime.UpdateNetworkEvidence(ctx, process.handle, evidence); err != nil {
+		return err
+	}
+	process.bondRequest, process.bondEvidence = request, evidence
+	return w.checkAndPublishBondReady(ctx, process, *spec, false)
+}
+
+func (w *AssignmentWorker) publishBondReady(ctx context.Context, process *managedAssignment) error {
+	healthy := true
+	_, err := w.bondControl.PublishBondEndpoint(ctx, w.nodeID, BondEndpointPublicationRequest{ExpectedVersion: process.bondEndpointVersion, Endpoint: process.bondRequest.LocalEndpoint, Evidence: process.bondEvidence, Healthy: &healthy})
+	if err == nil {
+		process.bondEndpointVersion++
+		process.bondWithdrawn = false
+	}
+	return err
+}
+
+func (w *AssignmentWorker) withdrawManagedBond(ctx context.Context, process *managedAssignment) error {
+	if process.bondEvidence.Identity.AssignmentID == "" || !process.bondClaimed {
+		return nil
+	}
+	if process.bondReady {
+		if err := w.withdrawBondEndpoint(ctx, process.bondRequest, process.bondEvidence, process.bondEndpointVersion); err != nil {
+			return err
+		}
+		process.bondEndpointVersion++
+		process.bondReady = false
+	}
+	if process.bondWithdrawn {
+		return nil
+	}
+	if err := w.networkProvider.Withdraw(ctx, process.bondEvidence.Identity, process.bondEvidence); err != nil {
+		return err
+	}
+	process.bondWithdrawn = true
+	return nil
+}
+
+func (w *AssignmentWorker) removeManagedBond(ctx context.Context, process *managedAssignment) error {
+	if process.bondEvidence.Identity.AssignmentID == "" {
+		return nil
+	}
+	return w.networkProvider.Remove(ctx, process.bondEvidence.Identity, process.bondEvidence)
 }
 
 func (w *AssignmentWorker) stopExpiredLocal(ctx context.Context) error {
@@ -619,6 +1077,9 @@ func (w *AssignmentWorker) confirmUnlaunchedProposal(ctx context.Context, key st
 }
 
 func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process *managedAssignment, remoteExists bool) error {
+	if err := w.withdrawManagedBond(ctx, process); err != nil {
+		return fmt.Errorf("withdraw Bond endpoint before stopping assignment %s: %w", key, err)
+	}
 	if !process.stopped {
 		if err := w.runtime.Stop(ctx, process.handle, assignmentStopGrace); err != nil {
 			return fmt.Errorf("stop assignment process %s: %w", key, err)
@@ -637,6 +1098,9 @@ func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process 
 		}
 		if err := w.runtime.Cleanup(ctx, process.handle); err != nil {
 			return fmt.Errorf("clean up stopped assignment process %s: %w", key, err)
+		}
+		if err := w.removeManagedBond(ctx, process); err != nil {
+			return fmt.Errorf("remove stopped assignment Bond network %s: %w", key, err)
 		}
 		process.stopped = true
 		if remoteExists {
@@ -666,11 +1130,17 @@ func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process 
 }
 
 func (w *AssignmentWorker) cleanupExited(ctx context.Context, key string, process *managedAssignment, assignment state.AssignmentRecord) error {
+	if err := w.withdrawManagedBond(ctx, process); err != nil {
+		return fmt.Errorf("withdraw exited assignment Bond endpoint %s: %w", key, err)
+	}
 	if err := w.persistStopConfirmation(process, false); err != nil {
 		return fmt.Errorf("persist confirmed exit for assignment %s: %w", assignment.ID, err)
 	}
 	if err := w.runtime.Cleanup(ctx, process.handle); err != nil {
 		return fmt.Errorf("clean up exited assignment %s: %w", assignment.ID, err)
+	}
+	if err := w.removeManagedBond(ctx, process); err != nil {
+		return fmt.Errorf("remove exited assignment Bond network %s: %w", key, err)
 	}
 	process.stopped = true
 	if err := w.persistStopConfirmation(process, true); err != nil {

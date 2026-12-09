@@ -40,11 +40,16 @@ type bondAPIRecorder struct {
 	endpoint     state.EndpointRecord
 	expected     int64
 	published    *state.EndpointRecord
+	claimed      *state.EndpointRecord
 	revision     domain.Revision
 }
 
 func (s *bondAPIRecorder) PublishNodeOverlay(context.Context, string, string, int64, state.NodeOverlay) (state.NodeOverlay, error) {
 	return state.NodeOverlay{}, state.ErrInvalid
+}
+
+func (s *bondAPIRecorder) GetBondNodeOverlay(context.Context, string) (state.NodeOverlay, error) {
+	return state.NodeOverlay{}, state.ErrNotFound
 }
 
 func (s *bondAPIRecorder) PublishAssignmentEndpoint(_ context.Context, nodeID, fingerprint string, identity network.AssignmentIdentity, expected int64, endpoint state.EndpointRecord) (state.EndpointRecord, error) {
@@ -75,10 +80,15 @@ func (s *bondAPIRecorder) PublishVerifiedAssignmentEndpoint(ctx context.Context,
 }
 
 func (s *bondAPIRecorder) ClaimAssignmentEndpoint(_ context.Context, nodeID, fingerprint string, identity network.AssignmentIdentity, expected, viewVersion int64, validUntil time.Time, endpoint state.EndpointRecord, evidence network.Evidence) (state.EndpointRecord, error) {
+	if s.claimed != nil && s.claimed.Endpoint == endpoint.Endpoint && s.claimed.Evidence != nil && s.claimed.Evidence.Equal(evidence) && (expected == s.claimed.Version-1 || expected == s.claimed.Version) {
+		return *s.claimed, nil
+	}
 	if nodeID != s.node.ID || fingerprint != s.node.CertificateFingerprint || identity != s.identity && s.identity != (network.AssignmentIdentity{}) || viewVersion != s.view.Version || !time.Now().Before(validUntil) {
 		return state.EndpointRecord{}, state.ErrConflict
 	}
 	endpoint.State, endpoint.Ready, endpoint.Version, endpoint.ValidUntil, endpoint.Evidence = state.EndpointClaimed, false, expected+1, validUntil, &evidence
+	s.claimed = &endpoint
+	s.view.Version++
 	return endpoint, nil
 }
 
@@ -431,6 +441,16 @@ func TestBondEndpointClaimRequiresExactNodeAndPolicyEvidence(t *testing.T) {
 				if err := json.Unmarshal(rr.Body.Bytes(), &record); err != nil || record.State != state.EndpointClaimed || record.Ready || record.Endpoint != endpoint {
 					t.Fatalf("claimed record=%+v err=%v", record, err)
 				}
+				// Simulate a lost first response: the view version has advanced,
+				// but the same authenticated request must receive the durable claim.
+				if tc.name == "successful claim" {
+					retry := httptest.NewRecorder()
+					NewHandler(store).ServeHTTP(retry, assignmentRequest(t, cert, http.MethodPost, tc.path, string(payload), true))
+					var replay state.EndpointRecord
+					if retry.Code != http.StatusOK || json.Unmarshal(retry.Body.Bytes(), &replay) != nil || replay.Version != record.Version || replay.Evidence == nil || !replay.Evidence.Equal(evidence) {
+						t.Fatalf("claim replay status=%d record=%+v body=%s", retry.Code, replay, retry.Body.String())
+					}
+				}
 			}
 		})
 	}
@@ -492,7 +512,7 @@ func TestBondViewClientAllowsSameVersionContentChangeOnlyAfterExpiry(t *testing.
 		if calls > 2 {
 			validUntil = now.Add(time.Minute)
 		}
-		_ = json.NewEncoder(w).Encode(state.BondNetworkView{Version: 9, EvaluatedAt: now, ValidUntil: validUntil, Peers: []state.NodeOverlay{{NodeID: "node-peer", Version: 1, UnderlayAddress: netip.MustParseAddr("203.0.113.2"), ListenPort: port, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}, Endpoints: []state.EndpointRecord{}})
+		_ = json.NewEncoder(w).Encode(state.BondNetworkView{Version: 9, EvaluatedAt: now, ValidUntil: validUntil, Peers: []state.NodeOverlay{{NodeID: "node-peer", Version: 1, UnderlayAddress: netip.MustParseAddr("203.0.113.2"), ListenPort: port, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}, Endpoints: []state.EndpointRecord{}})
 	}))
 	defer server.Close()
 	u, _ := url.Parse(server.URL)
@@ -565,8 +585,17 @@ func TestBondViewDoesNotResolveServiceWithoutMatchingBond(t *testing.T) {
 		t.Fatalf("unbonded DNS lookup returned endpoints %v", got)
 	}
 	spec.Network.Bonds = []domain.Bond{{Source: "default/api", Destination: "payments/ledger", Protocol: "tcp", Ports: []uint16{443}}}
+	view.Endpoints[0].State = state.EndpointClaimed
+	if got := ResolveBondService(spec, view, query); len(got) != 0 {
+		t.Fatalf("claimed endpoint leaked into DNS: %v", got)
+	}
+	view.Endpoints[0].State = state.EndpointReady
 	if got := ResolveBondService(spec, view, query); len(got) != 1 || got[0] != netip.MustParseAddr("10.240.0.9") {
 		t.Fatalf("bonded DNS lookup returned %v", got)
+	}
+	view.IngressRules = []state.BondIngressRule{{Source: view.Endpoints[0].Endpoint, Protocol: domain.BondTCP, Ports: []uint16{443}, ValidUntil: now.Add(2 * time.Minute)}}
+	if err := validateBondNetworkView(view, now); err == nil {
+		t.Fatal("accepted ingress rule that outlives its pinned view")
 	}
 }
 

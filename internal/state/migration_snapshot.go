@@ -770,10 +770,13 @@ func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]
 			return migrationSnapshotCorrupt("duplicate node overlay for %q", row.NodeID)
 		}
 		var overlay NodeOverlay
-		if json.Unmarshal(row.OverlayJSON, &overlay) != nil || validateNodeOverlay(overlay) != nil || overlay.NodeID != row.NodeID || overlay.Version != row.Version || !overlay.UpdatedAt.Equal(mustParseTimestamp(row.UpdatedAt)) {
+		if json.Unmarshal(row.OverlayJSON, &overlay) != nil || validateLegacyNodeOverlay(overlay) != nil || overlay.NodeID != row.NodeID || overlay.Version != row.Version || !overlay.UpdatedAt.Equal(mustParseTimestamp(row.UpdatedAt)) {
 			return migrationSnapshotCorrupt("node overlay %q JSON disagrees with indexed columns", row.NodeID)
 		}
 		for otherID, other := range seenOverlays {
+			if sameWireGuardPublicKey(overlay.PublicKey, other.PublicKey) {
+				return migrationSnapshotCorrupt("node overlays %q and %q share a WireGuard public key", row.NodeID, otherID)
+			}
 			if err := network.ValidateOverlayNonOverlap(overlay.OverlayCIDR, other.OverlayCIDR); err != nil {
 				return migrationSnapshotCorrupt("node overlays %q and %q overlap", row.NodeID, otherID)
 			}

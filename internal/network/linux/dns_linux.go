@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -12,22 +13,35 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	network "github.com/k18labs/atomik/internal/network"
 	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 )
 
 // DNSResolver answers only names in the assignment's authorized endpoint view.
 type DNSResolver struct {
-	mu      sync.RWMutex
-	records map[string][]netip.Addr
+	mu         sync.RWMutex
+	records    map[string][]netip.Addr
+	validUntil time.Time
+	clientIP   netip.Addr
 }
 
 func NewDNSResolver() *DNSResolver { return &DNSResolver{records: map[string][]netip.Addr{}} }
 func (r *DNSResolver) Replace(records map[string][]netip.Addr) {
+	r.ReplaceUntil(records, time.Time{})
+}
+func (r *DNSResolver) ReplaceUntil(records map[string][]netip.Addr, validUntil time.Time) {
+	r.ReplacePolicy(records, validUntil, netip.Addr{})
+}
+func (r *DNSResolver) ReplacePolicy(records map[string][]netip.Addr, validUntil time.Time, clientIP netip.Addr) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.records = make(map[string][]netip.Addr, len(records))
+	r.validUntil = validUntil
+	r.clientIP = clientIP.Unmap()
 	for name, ips := range records {
 		r.records[strings.ToLower(dns.Fqdn(name))] = append([]netip.Addr(nil), ips...)
 	}
@@ -40,7 +54,22 @@ func (r *DNSResolver) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
 		q := request.Question[0]
 		r.mu.RLock()
 		ips := append([]netip.Addr(nil), r.records[strings.ToLower(q.Name)]...)
+		validUntil := r.validUntil
+		clientIP := r.clientIP
 		r.mu.RUnlock()
+		if clientIP.IsValid() {
+			remoteIP, ok := dnsRemoteIP(w.RemoteAddr())
+			if !ok || remoteIP != clientIP {
+				reply.Rcode = dns.RcodeRefused
+				_ = w.WriteMsg(reply)
+				return
+			}
+		}
+		if !validUntil.IsZero() && !time.Now().Before(validUntil) {
+			reply.Rcode = dns.RcodeNameError
+			_ = w.WriteMsg(reply)
+			return
+		}
 		if len(ips) == 0 {
 			reply.Rcode = dns.RcodeNameError
 		}
@@ -56,10 +85,25 @@ func (r *DNSResolver) ServeDNS(w dns.ResponseWriter, request *dns.Msg) {
 	_ = w.WriteMsg(reply)
 }
 
+func dnsRemoteIP(remote net.Addr) (netip.Addr, bool) {
+	switch address := remote.(type) {
+	case *net.UDPAddr:
+		ip, ok := netip.AddrFromSlice(address.IP)
+		return ip.Unmap(), ok
+	case *net.TCPAddr:
+		ip, ok := netip.AddrFromSlice(address.IP)
+		return ip.Unmap(), ok
+	default:
+		return netip.Addr{}, false
+	}
+}
+
 type dnsService struct {
-	resolver *DNSResolver
-	udp, tcp *dns.Server
-	address  net.Addr
+	resolver             *DNSResolver
+	udp, tcp             *dns.Server
+	address              net.Addr
+	interfaceName        string
+	networkNamespacePath string
 }
 
 func (s *dnsService) close() {
@@ -75,7 +119,7 @@ var dnsResolvers sync.Map
 
 func installDNSAuthorization(object KernelObject) error {
 	cfg, ok := object.Payload.(DNSConfig)
-	if !ok {
+	if !ok || cfg.InterfaceName == "" {
 		return errors.New("invalid DNS authorization policy")
 	}
 	records := map[string][]netip.Addr{}
@@ -84,7 +128,7 @@ func installDNSAuthorization(object KernelObject) error {
 		records[name] = append(records[name], rule.Destinations...)
 	}
 	resolver := NewDNSResolver()
-	resolver.Replace(records)
+	resolver.ReplacePolicy(records, cfg.Plan.ViewValidUntil, cfg.Plan.Source)
 	if err := os.MkdirAll(filepath.Dir(cfg.ResolverPath), 0700); err != nil {
 		return err
 	}
@@ -115,11 +159,16 @@ func installDNSAuthorization(object KernelObject) error {
 	}
 	if existing, ok := dnsResolvers.Load(object.Name); ok {
 		if service, ok := existing.(*dnsService); ok {
-			service.resolver.Replace(records)
-			return nil
+			if service.interfaceName != cfg.InterfaceName || service.networkNamespacePath != cfg.NetworkNamespacePath {
+				service.close()
+				dnsResolvers.Delete(object.Name)
+			} else {
+				service.resolver.ReplacePolicy(records, cfg.Plan.ViewValidUntil, cfg.Plan.Source)
+				return nil
+			}
 		}
 	}
-	service, err := startDNSService(resolver, cfg.ListenAddress)
+	service, err := startDNSService(resolver, cfg.ListenAddress, cfg.InterfaceName, cfg.NetworkNamespacePath)
 	if err != nil {
 		return err
 	}
@@ -159,21 +208,39 @@ func DNSAddressForAssignment(id network.AssignmentIdentity) (net.Addr, bool) {
 	}
 	return service.address, true
 }
-func startDNSService(resolver *DNSResolver, addr netip.AddrPort) (*dnsService, error) {
+func startDNSService(resolver *DNSResolver, addr netip.AddrPort, interfaceName, namespacePath string) (*dnsService, error) {
 	host := net.JoinHostPort(addr.Addr().String(), strconv.Itoa(int(addr.Port())))
-	tcp, err := net.Listen("tcp", host)
-	if err != nil {
-		return nil, fmt.Errorf("bind assignment DNS TCP: %w", err)
+	var tcp net.Listener
+	var udp net.PacketConn
+	listen := func() error {
+		listener := net.ListenConfig{Control: func(_, _ string, conn syscall.RawConn) error {
+			var controlErr error
+			if err := conn.Control(func(fd uintptr) {
+				controlErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, interfaceName)
+			}); err != nil {
+				return err
+			}
+			return controlErr
+		}}
+		var err error
+		tcp, err = listener.Listen(context.Background(), "tcp", host)
+		if err != nil {
+			return fmt.Errorf("bind assignment DNS TCP: %w", err)
+		}
+		port := tcp.Addr().(*net.TCPAddr).Port
+		udp, err = listener.ListenPacket(context.Background(), "udp", net.JoinHostPort(addr.Addr().String(), strconv.Itoa(port)))
+		if err != nil {
+			_ = tcp.Close()
+			return fmt.Errorf("bind assignment DNS UDP: %w", err)
+		}
+		return nil
 	}
-	port := tcp.Addr().(*net.TCPAddr).Port
-	udp, err := net.ListenPacket("udp", net.JoinHostPort(addr.Addr().String(), strconv.Itoa(port)))
-	if err != nil {
-		tcp.Close()
-		return nil, fmt.Errorf("bind assignment DNS UDP: %w", err)
+	if err := withNetworkNamespace(namespacePath, listen); err != nil {
+		return nil, err
 	}
 	ts := &dns.Server{Listener: tcp, Handler: resolver}
 	us := &dns.Server{PacketConn: udp, Handler: resolver}
 	go func() { _ = ts.ActivateAndServe() }()
 	go func() { _ = us.ActivateAndServe() }()
-	return &dnsService{resolver: resolver, tcp: ts, udp: us, address: udp.LocalAddr()}, nil
+	return &dnsService{resolver: resolver, tcp: ts, udp: us, address: udp.LocalAddr(), interfaceName: interfaceName, networkNamespacePath: namespacePath}, nil
 }

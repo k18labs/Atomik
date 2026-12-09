@@ -41,6 +41,10 @@ type BondEndpointPublicationRequest struct {
 func NewBondNetworkHandler(store BondNetworkStore) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/agent/bond-node-overlay":
+			NewBondNodeOverlayHandler(store).ServeHTTP(w, r)
+		case "/v1/agent/bond-node-overlays":
+			serveBondNodeOverlays(w, r, store)
 		case "/v1/agent/bond-network-view":
 			serveBondNetworkView(w, r, store)
 		case "/v1/agent/bond-endpoints":
@@ -51,6 +55,140 @@ func NewBondNetworkHandler(store BondNetworkStore) http.Handler {
 			http.NotFound(w, r)
 		}
 	})
+}
+
+func serveBondNodeOverlays(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
+	peer, ok := peerIdentity(r)
+	if !ok {
+		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nodeID, valid := assignmentNodeID(r.URL.RawQuery)
+	if !valid {
+		http.Error(w, "invalid node query", http.StatusBadRequest)
+		return
+	}
+	if approved, err := approvedAssignmentNode(r, store, nodeID, peer.fingerprint); err != nil {
+		writeBondNetworkError(w, err)
+		return
+	} else if !approved {
+		http.Error(w, "node is not authorized", http.StatusForbidden)
+		return
+	}
+	list, ok := store.(interface {
+		ListBondNodeOverlaysVersioned(context.Context, string) ([]state.NodeOverlay, int64, error)
+	})
+	if !ok {
+		http.Error(w, "Bond node overlay list unavailable", http.StatusNotImplemented)
+		return
+	}
+	overlays, version, err := list.ListBondNodeOverlaysVersioned(r.Context(), nodeID)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	if overlays == nil {
+		overlays = []state.NodeOverlay{}
+	}
+	writeBondJSON(w, struct {
+		Version  int64               `json:"version"`
+		Overlays []state.NodeOverlay `json:"overlays"`
+	}{Version: version, Overlays: overlays})
+}
+
+func NewBondNodeOverlayHandler(store BondNetworkStore) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			serveBondNodeOverlayGet(w, r, store)
+			return
+		}
+		serveBondNodeOverlay(w, r, store)
+	})
+}
+
+func serveBondNodeOverlayGet(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
+	peer, ok := peerIdentity(r)
+	if !ok {
+		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
+		return
+	}
+	nodeID, err := singleNodeQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid node query", http.StatusBadRequest)
+		return
+	}
+	if approved, err := approvedAssignmentNode(r, store, nodeID, peer.fingerprint); err != nil {
+		writeBondNetworkError(w, err)
+		return
+	} else if !approved {
+		http.Error(w, "node is not authorized", http.StatusForbidden)
+		return
+	}
+	views, ok := store.(interface {
+		GetBondNodeOverlay(context.Context, string) (state.NodeOverlay, error)
+	})
+	if !ok {
+		http.Error(w, "Bond node overlay lookup unavailable", http.StatusNotImplemented)
+		return
+	}
+	overlay, err := views.GetBondNodeOverlay(r.Context(), nodeID)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	writeBondJSON(w, overlay)
+}
+
+func serveBondNodeOverlay(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	peer, ok := peerIdentity(r)
+	if !ok {
+		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
+		return
+	}
+	nodeID, err := singleNodeQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid node query", http.StatusBadRequest)
+		return
+	}
+	if approved, err := approvedAssignmentNode(r, store, nodeID, peer.fingerprint); err != nil {
+		writeBondNetworkError(w, err)
+		return
+	} else if !approved {
+		http.Error(w, "node is not authorized", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBondPublicationBody)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var request struct {
+		ExpectedVersion int64             `json:"expected_version"`
+		Overlay         state.NodeOverlay `json:"overlay"`
+	}
+	if err := dec.Decode(&request); err != nil || request.ExpectedVersion < 0 || request.Overlay.NodeID != nodeID || request.Overlay.Version != 0 || request.Overlay.UnderlayAddress.Zone() != "" {
+		writeBondDecodeError(w, errors.New("invalid overlay"))
+		return
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		http.Error(w, "invalid Bond node overlay", http.StatusBadRequest)
+		return
+	}
+	overlay, err := store.PublishNodeOverlay(r.Context(), nodeID, peer.fingerprint, request.ExpectedVersion, request.Overlay)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	writeBondJSON(w, overlay)
 }
 
 func serveBondNetworkView(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
@@ -301,8 +439,20 @@ func serveBondEndpointClaim(w http.ResponseWriter, r *http.Request, store BondNe
 		writeBondNetworkError(w, err)
 		return
 	}
-	if err := validateBondNetworkView(view, time.Now().UTC()); err != nil || request.Evidence.ViewVersion != view.Version {
+	if err := validateBondNetworkView(view, time.Now().UTC()); err != nil {
 		http.Error(w, "stale or invalid Bond network view", http.StatusConflict)
+		return
+	}
+	if request.Evidence.ViewVersion != view.Version {
+		// A claim commits a network-view version bump. If its response was lost,
+		// let the state backend acknowledge only an exact replay of that claim;
+		// its durable record compares endpoint content, proof, epoch, and CAS.
+		claimed, replayErr := store.ClaimAssignmentEndpoint(r.Context(), nodeID, peer.fingerprint, identity, request.ExpectedVersion, request.Evidence.ViewVersion, view.ValidUntil, state.EndpointRecord{Endpoint: request.Endpoint}, request.Evidence)
+		if replayErr != nil {
+			http.Error(w, "stale or invalid Bond network view", http.StatusConflict)
+			return
+		}
+		writeBondJSON(w, claimed)
 		return
 	}
 	revision, err := store.GetRevision(r.Context(), identity.AtomID, identity.Generation)
@@ -331,6 +481,19 @@ func serveBondEndpointClaim(w http.ResponseWriter, r *http.Request, store BondNe
 
 func bondInstallRequest(spec domain.AtomSpec, identity network.AssignmentIdentity, nodeID string, local network.Endpoint, view state.BondNetworkView) network.InstallRequest {
 	install := network.InstallRequest{Spec: spec, Identity: identity, NodeID: nodeID, LocalEndpoint: local, ViewVersion: view.Version, ViewValidUntil: view.ValidUntil}
+	return addBondView(install, nodeID, view)
+}
+
+func bondInstallRequestFromRequest(previous network.InstallRequest, view state.BondNetworkView) network.InstallRequest {
+	previous.ViewVersion = view.Version
+	previous.ViewValidUntil = view.ValidUntil
+	return addBondView(previous, previous.NodeID, view)
+}
+
+func addBondView(install network.InstallRequest, nodeID string, view state.BondNetworkView) network.InstallRequest {
+	install.DestinationEndpoints = nil
+	install.Peers = nil
+	install.IngressRules = nil
 	for _, record := range view.Endpoints {
 		if record.Ready && record.State == state.EndpointReady {
 			install.DestinationEndpoints = append(install.DestinationEndpoints, record.Endpoint)
@@ -379,7 +542,7 @@ func validateBondNetworkView(view state.BondNetworkView, now time.Time) error {
 		}
 	}
 	for _, rule := range view.IngressRules {
-		if rule.Source.Validate() != nil || (rule.Protocol != domain.BondTCP && rule.Protocol != domain.BondUDP) || len(rule.Ports) == 0 || rule.ValidUntil.IsZero() || !rule.ValidUntil.After(view.EvaluatedAt) {
+		if rule.Source.Validate() != nil || (rule.Protocol != domain.BondTCP && rule.Protocol != domain.BondUDP) || len(rule.Ports) == 0 || rule.ValidUntil.IsZero() || !rule.ValidUntil.After(view.EvaluatedAt) || rule.ValidUntil.After(view.ValidUntil) {
 			return fmt.Errorf("invalid ingress rule")
 		}
 	}

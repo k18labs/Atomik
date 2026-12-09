@@ -11,6 +11,7 @@ import (
 
 	"github.com/k18labs/atomik/internal/artifact"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -171,6 +172,19 @@ func (r *workerRuntime) Stop(context.Context, native.Handle, time.Duration) erro
 }
 func (r *workerRuntime) Cleanup(context.Context, native.Handle) error {
 	r.cleanupCall++
+	return nil
+}
+
+func (r *workerRuntime) PrepareInNetwork(ctx context.Context, spec domain.AtomSpec) (native.Prepared, error) {
+	return r.Prepare(ctx, spec)
+}
+func (r *workerRuntime) StartOwnedInNetwork(ctx context.Context, prepared native.Prepared, owner native.WorkloadIdentity, _ native.NetworkLaunch) (native.Handle, error) {
+	return r.StartOwned(ctx, prepared, owner)
+}
+func (r *workerRuntime) UpdateNetworkEvidence(context.Context, native.Handle, network.Evidence) error {
+	return nil
+}
+func (r *workerRuntime) CheckHealth(context.Context, network.AssignmentIdentity, domain.HealthCheck, bool, []string) error {
 	return nil
 }
 

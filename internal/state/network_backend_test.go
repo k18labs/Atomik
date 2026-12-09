@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +36,7 @@ func runBondOverlayBackendConformance(t *testing.T, backend bondOverlayBackend, 
 			t.Fatalf("RegisterNode(%s): %v", node.ID, err)
 		}
 	}
-	publicKey := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	publicKey := testWireGuardPublicKey(1)
 	base := testPrivatePrefix(prefix, 0)
 	first := NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.10"), ListenPort: 51820, OverlayCIDR: base, PublicKey: publicKey}
 	got, err := backend.PublishNodeOverlay(ctx, nodeA, fpA, 0, first)
@@ -62,8 +63,8 @@ func runBondOverlayBackendConformance(t *testing.T, backend bondOverlayBackend, 
 		}
 	}
 	secondPrefix := testPrivatePrefix(prefix, 1)
-	second := NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.11"), ListenPort: 51820, OverlayCIDR: secondPrefix, PublicKey: publicKey}
-	third := NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.12"), ListenPort: 51820, OverlayCIDR: netip.PrefixFrom(secondPrefix.Addr().Next(), secondPrefix.Bits()+1).Masked(), PublicKey: publicKey}
+	second := NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.11"), ListenPort: 51820, OverlayCIDR: secondPrefix, PublicKey: testWireGuardPublicKey(2)}
+	third := NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.12"), ListenPort: 51820, OverlayCIDR: netip.PrefixFrom(secondPrefix.Addr().Next(), secondPrefix.Bits()+1).Masked(), PublicKey: testWireGuardPublicKey(3)}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
@@ -98,9 +99,15 @@ func runBondOverlayBackendConformance(t *testing.T, backend bondOverlayBackend, 
 	if succeeded != 1 || conflicted != 1 {
 		t.Fatalf("overlapping concurrent publishes: success=%d rejected=%d; want 1 each", succeeded, conflicted)
 	}
+	if _, err := backend.PublishNodeOverlay(ctx, nodeB, fpB, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.13"), ListenPort: 51820, OverlayCIDR: testPrivatePrefix(prefix+"-duplicate-key", 1), PublicKey: publicKey}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate WireGuard public key error = %v, want ErrConflict", err)
+	}
 
 	if _, err := backend.PublishNodeOverlay(ctx, nodeB, fpB, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.13"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("128.0.0.0/1"), PublicKey: publicKey}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("broad non-private overlay error = %v, want ErrInvalid", err)
+	}
+	if _, err := backend.PublishNodeOverlay(ctx, nodeB, fpB, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.13"), ListenPort: 51820, OverlayCIDR: testPrivatePrefix(prefix+"-zero", 1), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero WireGuard public key error = %v, want ErrInvalid", err)
 	}
 	if err := network.ValidateOverlayNonOverlap(base, netip.PrefixFrom(base.Addr().Next(), base.Bits()+1).Masked()); !errors.Is(err, network.ErrOverlayOverlap) {
 		t.Fatalf("overlap primitive error = %v, want ErrOverlayOverlap", err)
@@ -112,6 +119,26 @@ func testPrivatePrefix(seed string, index int) netip.Prefix {
 	second := int(digest[0]%240) + 10
 	third := int(digest[1]%240) + index
 	return netip.MustParsePrefix(fmt.Sprintf("10.%d.%d.0/24", second, third%250))
+}
+
+func testWireGuardPublicKey(id byte) string {
+	key := make([]byte, 32)
+	key[0] = id
+	return base64.StdEncoding.EncodeToString(key)
+}
+
+func TestLegacyWireGuardKeyNormalizationAndDecodedEquality(t *testing.T) {
+	key := testWireGuardPublicKey(7)
+	legacy := key[:12] + "\n" + key[12:]
+	if !sameWireGuardPublicKey(key, legacy) {
+		t.Fatal("legacy line-wrapped key was not recognized as the same WireGuard key")
+	}
+	if got := canonicalWireGuardPublicKey(legacy); got != key {
+		t.Fatalf("canonical legacy key=%q, want %q", got, key)
+	}
+	if err := validateNodeOverlay(NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.20"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.88.0.0/24"), PublicKey: legacy}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("noncanonical key validation error=%v, want ErrInvalid", err)
+	}
 }
 
 type bondNetworkBackend interface {
@@ -160,6 +187,40 @@ func TestSQLiteBondEndpointBackendConformance(t *testing.T) {
 		}
 		_, err = store.db.ExecContext(ctx, `CREATE TRIGGER revisions_no_update BEFORE UPDATE ON revisions BEGIN SELECT RAISE(ABORT, 'revision history is immutable'); END`)
 		return err
+	}, func(ctx context.Context, endpointAssignment, sourceAssignment AssignmentRecord) error {
+		var raw []byte
+		if err := store.db.QueryRowContext(ctx, `SELECT endpoint_json FROM bond_assignment_endpoints WHERE assignment_id=?`, endpointAssignment.ID).Scan(&raw); err != nil {
+			return err
+		}
+		var legacy EndpointRecord
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			return err
+		}
+		legacy.State = ""
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			return err
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE bond_assignment_endpoints SET endpoint_json=? WHERE assignment_id=?`, raw, endpointAssignment.ID); err != nil {
+			return err
+		}
+		view, err := store.ListBondNetworkView(ctx, sourceAssignment.NodeID, sourceAssignment.AtomID, sourceAssignment.Generation)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, record := range view.Endpoints {
+			if record.Endpoint.Identity.AssignmentID == endpointAssignment.ID {
+				found = true
+				if record.State != EndpointReady {
+					return fmt.Errorf("legacy ready endpoint state = %q, want normalized ready", record.State)
+				}
+			}
+		}
+		if !found {
+			return errors.New("legacy ready endpoint was not present in the authorized outbound view")
+		}
+		return nil
 	})
 }
 
@@ -194,7 +255,22 @@ func TestBondEvidenceEqualitySurvivesJSONTimeRoundTrip(t *testing.T) {
 	}
 }
 
-func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend, prefix string, seedBonds func(context.Context, string, []domain.Bond) error) {
+func TestBondIngressRuleDeadlinesAreCappedIndependentOfSourceOrder(t *testing.T) {
+	now := time.Now().UTC()
+	boundary := now.Add(time.Minute)
+	rules := []BondIngressRule{{ValidUntil: now.Add(3 * time.Minute)}, {ValidUntil: now.Add(2 * time.Minute)}}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		ordered := []BondIngressRule{rules[order[0]], rules[order[1]]}
+		capBondIngressRules(ordered, boundary)
+		for _, rule := range ordered {
+			if rule.ValidUntil.After(boundary) {
+				t.Fatalf("ingress deadline %s exceeds final view boundary %s", rule.ValidUntil, boundary)
+			}
+		}
+	}
+}
+
+func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend, prefix string, seedBonds func(context.Context, string, []domain.Bond) error, normalizeLegacy func(context.Context, AssignmentRecord, AssignmentRecord) error) {
 	t.Helper()
 	ctx := context.Background()
 	ids := []string{prefix + "-src", prefix + "-dst", prefix + "-hidden"}
@@ -208,7 +284,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 			t.Fatalf("heartbeat %s: %v", nodeID, err)
 		}
 		allocation := testPrivatePrefix(prefix+"-endpoints", i)
-		if _, err := backend.PublishNodeOverlay(ctx, nodeID, fingerprints[i], 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr([]string{"198.51.100.21", "198.51.100.22", "198.51.100.23"}[i]), ListenPort: 51820, OverlayCIDR: allocation, PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}); err != nil {
+		if _, err := backend.PublishNodeOverlay(ctx, nodeID, fingerprints[i], 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr([]string{"198.51.100.21", "198.51.100.22", "198.51.100.23"}[i]), ListenPort: 51820, OverlayCIDR: allocation, PublicKey: testWireGuardPublicKey(byte(i + 1))}); err != nil {
 			t.Fatalf("publish overlay %s: %v", nodeID, err)
 		}
 	}
@@ -274,6 +350,11 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil || published.Version != 1 {
 		t.Fatalf("publish web endpoint=%#v err=%v", published, err)
 	}
+	if normalizeLegacy != nil {
+		if err := normalizeLegacy(ctx, assignments[1], assignments[0]); err != nil {
+			t.Fatalf("normalize imported legacy endpoint: %v", err)
+		}
+	}
 	// A claimed source address is reserved and visible only as an exact
 	// destination ingress rule; it is not advertised as a ready destination.
 	sourceIdentity := toIdentity(assignments[0])
@@ -286,6 +367,9 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	claim, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[0], sourceIdentity, 0, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof)
 	if err != nil || claim.State != EndpointClaimed || claim.Ready {
 		t.Fatalf("claim=%+v err=%v", claim, err)
+	}
+	if replay, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[0], sourceIdentity, 0, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof); err != nil || replay.Version != claim.Version || replay.State != EndpointClaimed {
+		t.Fatalf("lost-response claim replay=%+v err=%v", replay, err)
 	}
 	if _, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[1], sourceIdentity, claim.Version, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof); !errors.Is(err, ErrNodeUnauthorized) {
 		t.Fatalf("wrong claim certificate error=%v", err)
@@ -379,7 +463,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	// A view can be current when read and stale by the time the provider
 	// publishes. Mutating a peer overlay between those steps must fence the
 	// ready write even though the endpoint CAS version still matches.
-	changedOverlay := NodeOverlay{NodeID: ids[2], Version: 2, UnderlayAddress: netip.MustParseAddr("198.51.100.23"), ListenPort: 51821, OverlayCIDR: testPrivatePrefix(prefix+"-endpoints", 2), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+	changedOverlay := NodeOverlay{NodeID: ids[2], Version: 2, UnderlayAddress: netip.MustParseAddr("198.51.100.23"), ListenPort: 51821, OverlayCIDR: testPrivatePrefix(prefix+"-endpoints", 2), PublicKey: testWireGuardPublicKey(3)}
 	if _, err := backend.PublishNodeOverlay(ctx, ids[2], fingerprints[2], 1, changedOverlay); err != nil {
 		t.Fatalf("mutate peer overlay after view read: %v", err)
 	}
@@ -585,7 +669,17 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	}
 	proofValidUntil := time.Now().UTC().Add(min(100*time.Millisecond, remainingLease/2))
 	proofEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: toIdentity(leaseAssignment), NamespaceInode: 22, WorkloadAddress: netip.MustParseAddr("10.20.0.22"), OverlayAddress: leaseEndpoint.Endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: leaseView.Version, VerifiedAt: time.Now().UTC()}
-	verified, err := backend.PublishVerifiedAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 1, leaseView.Version, proofValidUntil, leaseEndpoint, proofEvidence)
+	claimed, err := backend.ClaimAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 1, leaseView.Version, proofValidUntil, leaseEndpoint, proofEvidence)
+	if err != nil || claimed.State != EndpointClaimed {
+		t.Fatalf("claim lease-boundary endpoint: %+v err=%v", claimed, err)
+	}
+	promotionView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(leaseAssignment))
+	if err != nil {
+		t.Fatalf("read promotion view: %v", err)
+	}
+	proofEvidence.ViewVersion = promotionView.Version
+	proofEvidence.VerifiedAt = time.Now().UTC()
+	verified, err := backend.PublishVerifiedAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), claimed.Version, promotionView.Version, proofValidUntil, leaseEndpoint, proofEvidence)
 	if err != nil {
 		t.Fatalf("publish verified endpoint with bounded proof: %v", err)
 	}

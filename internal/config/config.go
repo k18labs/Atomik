@@ -23,6 +23,8 @@ type AgentNetworkOptions struct {
 	ListenPort      int
 	OverlayCIDR     string
 	StateDir        string
+	WorkloadUID     uint
+	WorkloadGID     uint
 }
 
 func (options AgentNetworkOptions) Validate() (network.Config, error) {
@@ -31,6 +33,9 @@ func (options AgentNetworkOptions) Validate() (network.Config, error) {
 			return network.Config{}, fmt.Errorf("Bonds settings require --enable-bonds")
 		}
 		return network.Config{}, nil
+	}
+	if options.WorkloadUID == 0 || options.WorkloadGID == 0 || options.WorkloadUID >= uint(^uint32(0)) || options.WorkloadGID >= uint(^uint32(0)) {
+		return network.Config{}, fmt.Errorf("--bond-workload-uid and --bond-workload-gid must be dedicated nonzero Linux IDs")
 	}
 	address, err := netip.ParseAddr(options.UnderlayAddress)
 	if err != nil || !address.IsGlobalUnicast() || address.Is4In6() || address.Zone() != "" {
@@ -50,6 +55,7 @@ func (options AgentNetworkOptions) Validate() (network.Config, error) {
 		return network.Config{}, fmt.Errorf("--bond-state-dir must be an absolute path to a private directory")
 	}
 	return network.Config{
+		NodeID:          "",
 		UnderlayAddress: address,
 		ListenPort:      uint16(options.ListenPort),
 		OverlayCIDR:     prefix,

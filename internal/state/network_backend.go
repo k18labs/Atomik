@@ -75,6 +75,7 @@ type BondNetworkView struct {
 // the distributed Bond control plane.
 type BondNetworkBackend interface {
 	PublishNodeOverlay(context.Context, string, string, int64, NodeOverlay) (NodeOverlay, error)
+	GetBondNodeOverlay(context.Context, string) (NodeOverlay, error)
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
 	PublishVerifiedAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
 	ClaimAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
@@ -82,6 +83,70 @@ type BondNetworkBackend interface {
 	WithdrawAssignmentEndpointVersion(context.Context, string, string, network.AssignmentIdentity, int64) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
 	ListBondNetworkViewForAssignment(context.Context, string, network.AssignmentIdentity) (BondNetworkView, error)
+}
+
+func (b *EtcdAtomBackend) GetBondNodeOverlay(ctx context.Context, nodeID string) (NodeOverlay, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return NodeOverlay{}, err
+	}
+	items, err := listEtcdBondRecords[NodeOverlay](ctx, b.store, "bond-node-overlays", "bond_node_overlay")
+	if err != nil {
+		return NodeOverlay{}, err
+	}
+	for _, overlay := range items {
+		if overlay.NodeID == nodeID {
+			overlay = canonicalizeNodeOverlayKey(overlay)
+			return overlay, nil
+		}
+	}
+	return NodeOverlay{}, ErrNotFound
+}
+
+func (b *EtcdAtomBackend) ListBondNodeOverlays(ctx context.Context, nodeID string) ([]NodeOverlay, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return nil, err
+	}
+	if _, err := b.GetBondNodeOverlay(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	overlays, err := listEtcdBondRecords[NodeOverlay](ctx, b.store, "bond-node-overlays", "bond_node_overlay")
+	if err != nil {
+		return nil, err
+	}
+	return filterApprovedBondOverlays(ctx, b.store, overlays)
+}
+
+func (b *EtcdAtomBackend) ListBondNodeOverlaysVersioned(ctx context.Context, nodeID string) ([]NodeOverlay, int64, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return nil, 0, err
+	}
+	overlays, revision, err := listEtcdBondRecordsAtRevision[NodeOverlay](ctx, b.store, "bond-node-overlays", "bond_node_overlay", 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", revision)
+	if err != nil {
+		return nil, 0, err
+	}
+	eligible := false
+	approved := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		approved[n.ID] = n.Status == NodeStatusApproved
+		if n.ID == nodeID && n.Status == NodeStatusApproved {
+			eligible = true
+		}
+	}
+	if !eligible {
+		return nil, 0, ErrNodeUnauthorized
+	}
+	result := make([]NodeOverlay, 0, len(overlays))
+	for _, overlay := range overlays {
+		if approved[overlay.NodeID] {
+			overlay = canonicalizeNodeOverlayKey(overlay)
+			result = append(result, overlay)
+		}
+	}
+	return result, revision, nil
 }
 
 var _ BondNetworkBackend = (*Store)(nil)
@@ -259,6 +324,9 @@ func (b *EtcdAtomBackend) PublishNodeOverlay(ctx context.Context, nodeID, certif
 			if other.NodeID == nodeID {
 				continue
 			}
+			if sameWireGuardPublicKey(overlay.PublicKey, other.PublicKey) {
+				return NodeOverlay{}, fmt.Errorf("%w: WireGuard public key is already registered to node %s", ErrConflict, other.NodeID)
+			}
 			if err := network.ValidateOverlayNonOverlap(overlay.OverlayCIDR, other.OverlayCIDR); err != nil {
 				return NodeOverlay{}, fmt.Errorf("%w: %w: %s and %s: %v", ErrConflict, ErrBondOverlayOverlap, nodeID, other.NodeID, err)
 			}
@@ -406,9 +474,16 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 			if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 				return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 			}
-			if old.Ready && endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+			oldState := normalizedEndpointState(old)
+			if endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (oldState == EndpointReady || oldState == EndpointClaimed) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) && (claim || oldState == EndpointReady) {
 				return old, nil
 			}
+			if evidence != nil && !claim && oldState != EndpointClaimed && oldState != EndpointReady {
+				return EndpointRecord{}, fmt.Errorf("%w: endpoint must be claimed before readiness publication", ErrConflict)
+			}
+		}
+		if evidence != nil && !oldExists && !claim {
+			return EndpointRecord{}, fmt.Errorf("%w: endpoint must be claimed before readiness publication", ErrConflict)
 		}
 		if evidence != nil {
 			markerKV, markerExists := values[viewMarkerKey]
@@ -632,6 +707,10 @@ func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID
 }
 
 func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomID string, generation int64) (BondNetworkView, error) {
+	return b.listBondNetworkViewAtRevision(ctx, nodeID, atomID, generation, 0, time.Now().UTC())
+}
+
+func (b *EtcdAtomBackend) listBondNetworkViewAtRevision(ctx context.Context, nodeID, atomID string, generation, pinnedRevision int64, evaluatedAt time.Time) (BondNetworkView, error) {
 	if ctx == nil || generation <= 0 {
 		return BondNetworkView{}, fmt.Errorf("%w: context and positive generation are required", ErrInvalid)
 	}
@@ -641,8 +720,7 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	if err := validateNodeID(atomID); err != nil {
 		return BondNetworkView{}, err
 	}
-	evaluatedAt := time.Now().UTC()
-	endpoints, revision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", 0)
+	endpoints, revision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", pinnedRevision)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
@@ -679,7 +757,7 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 		nodeByID[node.ID] = node
 	}
 	for _, overlay := range overlays {
-		overlayByID[overlay.NodeID] = overlay
+		overlayByID[overlay.NodeID] = canonicalizeNodeOverlayKey(overlay)
 	}
 	for _, assignment := range assignments {
 		assignmentByID[assignment.ID] = assignment
@@ -763,6 +841,7 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 		if !ok || !addressInOverlay(overlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
 			continue
 		}
+		endpoint.State = EndpointReady
 		view.Endpoints = append(view.Endpoints, endpoint)
 		view.ValidUntil = earlierBoundary(view.ValidUntil, assignment.LeaseExpiresAt)
 		if !endpoint.ValidUntil.IsZero() {
@@ -793,19 +872,53 @@ func (b *EtcdAtomBackend) ListBondNetworkViewForAssignment(ctx context.Context, 
 	if err := identity.Validate(); err != nil {
 		return BondNetworkView{}, err
 	}
-	view, err := b.ListBondNetworkView(ctx, nodeID, identity.AtomID, identity.Generation)
+	_, preflightRevision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", 0)
 	if err != nil {
+		return BondNetworkView{}, err
+	}
+	assignments, _, err := listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, b.store, "assignments", "assignment", preflightRevision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", preflightRevision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	var preflightTarget *AssignmentRecord
+	for i := range assignments {
+		if assignments[i].ID == identity.AssignmentID {
+			preflightTarget = &assignments[i]
+			break
+		}
+	}
+	approvedNode := false
+	for _, node := range nodes {
+		if node.ID == nodeID && node.Status == NodeStatusApproved {
+			approvedNode = true
+			break
+		}
+	}
+	now := time.Now().UTC()
+	if preflightTarget == nil || !approvedNode || preflightTarget.AtomID != identity.AtomID || preflightTarget.Generation != identity.Generation || preflightTarget.Replica != identity.Replica || preflightTarget.FencingEpoch != identity.FencingEpoch || preflightTarget.NodeID != nodeID || (preflightTarget.State != AssignmentStarting && preflightTarget.State != AssignmentRunning) || preflightTarget.StopRequestedAt != nil || !now.Before(preflightTarget.LeaseExpiresAt) {
+		return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	if err := ensureEtcdBondViewMarker(ctx, b.store); err != nil {
 		return BondNetworkView{}, err
 	}
 	endpoints, revision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", 0)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
-	assignments, _, err := listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, b.store, "assignments", "assignment", revision)
+	now = time.Now().UTC()
+	view, err := b.listBondNetworkViewAtRevision(ctx, nodeID, identity.AtomID, identity.Generation, revision, now)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
-	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", revision)
+	assignments, _, err = listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, b.store, "assignments", "assignment", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	nodes, _, err = listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", revision)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
@@ -828,13 +941,12 @@ func (b *EtcdAtomBackend) ListBondNetworkViewForAssignment(ctx context.Context, 
 		nodeByID[value.ID] = value
 	}
 	for _, value := range overlays {
-		overlayByID[value.NodeID] = value
+		overlayByID[value.NodeID] = canonicalizeNodeOverlayKey(value)
 	}
 	for _, value := range revisions {
 		revisionByID[bondRevisionKey(value.AtomID, value.Number)] = value
 	}
 	target, ok := assignmentByID[identity.AssignmentID]
-	now := time.Now().UTC()
 	if !ok || target.AtomID != identity.AtomID || target.Generation != identity.Generation || target.Replica != identity.Replica || target.FencingEpoch != identity.FencingEpoch || target.NodeID != nodeID || (target.State != AssignmentStarting && target.State != AssignmentRunning) || target.StopRequestedAt != nil || !now.Before(target.LeaseExpiresAt) {
 		return BondNetworkView{}, ErrNodeUnauthorized
 	}
@@ -910,6 +1022,7 @@ func (b *EtcdAtomBackend) ListBondNetworkViewForAssignment(ctx context.Context, 
 		rule.Ports = compactBondPorts(rule.Ports)
 		view.IngressRules = append(view.IngressRules, rule)
 	}
+	capBondIngressRules(view.IngressRules, view.ValidUntil)
 	view.Peers = view.Peers[:0]
 	for _, peer := range peerByID {
 		view.Peers = append(view.Peers, peer)
@@ -952,10 +1065,47 @@ func validateNodeOverlay(overlay NodeOverlay) error {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	key, err := base64.StdEncoding.DecodeString(overlay.PublicKey)
-	if err != nil || len(key) != 32 {
+	if err != nil || len(key) != 32 || allZeroBytes(key) || base64.StdEncoding.EncodeToString(key) != overlay.PublicKey {
 		return fmt.Errorf("%w: WireGuard public key must be 32 bytes in standard base64", ErrInvalid)
 	}
 	return nil
+}
+
+func validateLegacyNodeOverlay(overlay NodeOverlay) error {
+	decoded, err := base64.StdEncoding.DecodeString(overlay.PublicKey)
+	if err != nil || len(decoded) != 32 || allZeroBytes(decoded) {
+		return fmt.Errorf("%w: invalid legacy WireGuard public key", ErrInvalid)
+	}
+	overlay.PublicKey = base64.StdEncoding.EncodeToString(decoded)
+	return validateNodeOverlay(overlay)
+}
+
+func allZeroBytes(value []byte) bool {
+	for _, b := range value {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func sameWireGuardPublicKey(a, b string) bool {
+	decodedA, errA := base64.StdEncoding.DecodeString(a)
+	decodedB, errB := base64.StdEncoding.DecodeString(b)
+	return errA == nil && errB == nil && len(decodedA) == 32 && len(decodedB) == 32 && string(decodedA) == string(decodedB)
+}
+
+func canonicalWireGuardPublicKey(value string) string {
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(decoded) != 32 {
+		return value
+	}
+	return base64.StdEncoding.EncodeToString(decoded)
+}
+
+func canonicalizeNodeOverlayKey(overlay NodeOverlay) NodeOverlay {
+	overlay.PublicKey = canonicalWireGuardPublicKey(overlay.PublicKey)
+	return overlay
 }
 
 func overlayContentEqual(a, b NodeOverlay) bool {
@@ -999,6 +1149,12 @@ func earlierBoundary(current, candidate time.Time) time.Time {
 		return candidate
 	}
 	return current
+}
+
+func capBondIngressRules(rules []BondIngressRule, boundary time.Time) {
+	for index := range rules {
+		rules[index].ValidUntil = earlierBoundary(rules[index].ValidUntil, boundary)
+	}
 }
 
 func atomSpecAtRevision(ctx context.Context, tx *sql.Tx, atomID string, generation int64) (domain.AtomSpec, error) {
@@ -1101,6 +1257,10 @@ func (s *Store) PublishNodeOverlay(ctx context.Context, nodeID, certificateFinge
 			_ = rows.Close()
 			return NodeOverlay{}, fmt.Errorf("decode overlay allocation for %s: %w", otherID, err)
 		}
+		if sameWireGuardPublicKey(overlay.PublicKey, other.PublicKey) {
+			_ = rows.Close()
+			return NodeOverlay{}, fmt.Errorf("%w: WireGuard public key is already registered to node %s", ErrConflict, otherID)
+		}
 		if err := network.ValidateOverlayNonOverlap(overlay.OverlayCIDR, other.OverlayCIDR); err != nil {
 			_ = rows.Close()
 			return NodeOverlay{}, fmt.Errorf("%w: %w: %s and %s: %v", ErrConflict, ErrBondOverlayOverlap, nodeID, otherID, err)
@@ -1133,6 +1293,160 @@ func (s *Store) PublishNodeOverlay(ctx context.Context, nodeID, certificateFinge
 	return result, nil
 }
 
+func (s *Store) GetBondNodeOverlay(ctx context.Context, nodeID string) (NodeOverlay, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return NodeOverlay{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return NodeOverlay{}, err
+	}
+	defer tx.Rollback()
+	overlay, exists, err := getNodeOverlayTx(ctx, tx, nodeID)
+	if err != nil {
+		return NodeOverlay{}, err
+	}
+	if !exists {
+		return NodeOverlay{}, ErrNotFound
+	}
+	overlay.PublicKey = canonicalWireGuardPublicKey(overlay.PublicKey)
+	return overlay, tx.Commit()
+}
+
+func (s *Store) ListBondNodeOverlays(ctx context.Context, nodeID string) ([]NodeOverlay, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return nil, err
+	}
+	if _, err := s.GetBondNodeOverlay(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT overlay_json FROM bond_node_overlays ORDER BY node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var overlays []NodeOverlay
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var overlay NodeOverlay
+		if err := json.Unmarshal(raw, &overlay); err != nil {
+			return nil, err
+		}
+		overlays = append(overlays, overlay)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return filterApprovedSQLiteBondOverlays(ctx, s.db, overlays)
+}
+
+func (s *Store) ListBondNodeOverlaysVersioned(ctx context.Context, nodeID string) ([]NodeOverlay, int64, error) {
+	if err := validateNodeID(nodeID); err != nil {
+		return nil, 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	var version int64
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM bond_network_meta WHERE id=1`).Scan(&version); err != nil {
+		return nil, 0, err
+	}
+	var requesterStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM enrolled_nodes WHERE id=?`, nodeID).Scan(&requesterStatus); err != nil {
+		return nil, 0, err
+	}
+	if requesterStatus != NodeStatusApproved {
+		return nil, 0, ErrNodeUnauthorized
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT o.overlay_json FROM bond_node_overlays o JOIN enrolled_nodes n ON n.id=o.node_id WHERE n.status=? ORDER BY o.node_id`, NodeStatusApproved)
+	if err != nil {
+		return nil, 0, err
+	}
+	var overlays []NodeOverlay
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		var overlay NodeOverlay
+		if err := json.Unmarshal(raw, &overlay); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		overlays = append(overlays, overlay)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return overlays, version, nil
+}
+
+func filterApprovedBondOverlays(ctx context.Context, store *EtcdStore, overlays []NodeOverlay) ([]NodeOverlay, error) {
+	nodes, err := listEtcdBondRecords[NodeRecord](ctx, store, "nodes", "node")
+	if err != nil {
+		return nil, err
+	}
+	approved := make(map[string]bool, len(nodes))
+	for _, node := range nodes {
+		approved[node.ID] = node.Status == NodeStatusApproved
+	}
+	result := make([]NodeOverlay, 0, len(overlays))
+	for _, overlay := range overlays {
+		if approved[overlay.NodeID] {
+			overlay = canonicalizeNodeOverlayKey(overlay)
+			result = append(result, overlay)
+		}
+	}
+	return result, nil
+}
+
+func filterApprovedSQLiteBondOverlays(ctx context.Context, db *sql.DB, overlays []NodeOverlay) ([]NodeOverlay, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id FROM enrolled_nodes WHERE status=? ORDER BY id`, NodeStatusApproved)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	approved := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		approved[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	result := make([]NodeOverlay, 0, len(overlays))
+	for _, overlay := range overlays {
+		if approved[overlay.NodeID] {
+			overlay = canonicalizeNodeOverlayKey(overlay)
+			result = append(result, overlay)
+		}
+	}
+	return result, nil
+}
+
 func authorizeNodeTx(ctx context.Context, tx *sql.Tx, nodeID, fingerprint string) error {
 	var status, enrolledFingerprint string
 	err := tx.QueryRowContext(ctx, `SELECT status,certificate_fingerprint FROM enrolled_nodes WHERE id=?`, nodeID).Scan(&status, &enrolledFingerprint)
@@ -1158,7 +1472,7 @@ func getNodeOverlayTx(ctx context.Context, tx *sql.Tx, nodeID string) (NodeOverl
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return NodeOverlay{}, false, fmt.Errorf("decode node overlay: %w", err)
 	}
-	return result, true, nil
+	return canonicalizeNodeOverlayKey(result), true, nil
 }
 
 func bumpBondNetworkVersion(ctx context.Context, tx *sql.Tx) error {
@@ -1269,9 +1583,16 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 		if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 		}
-		if old.Ready && endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+		oldState := normalizedEndpointState(old)
+		if endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (oldState == EndpointReady || oldState == EndpointClaimed) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) && (claim || oldState == EndpointReady) {
 			return old, nil
 		}
+		if evidence != nil && !claim && oldState != EndpointClaimed && oldState != EndpointReady {
+			return EndpointRecord{}, fmt.Errorf("%w: endpoint must be claimed before readiness publication", ErrConflict)
+		}
+	}
+	if evidence != nil && !exists && !claim {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint must be claimed before readiness publication", ErrConflict)
 	}
 	if evidence != nil {
 		var currentViewVersion int64
@@ -1434,12 +1755,19 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 	if err := validateNodeID(atomID); err != nil {
 		return BondNetworkView{}, err
 	}
-	evaluatedAt := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return BondNetworkView{}, err
 	}
 	defer tx.Rollback()
+	view, err := s.listBondNetworkViewTx(ctx, tx, nodeID, atomID, generation, time.Now().UTC())
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	return view, tx.Commit()
+}
+
+func (s *Store) listBondNetworkViewTx(ctx context.Context, tx *sql.Tx, nodeID, atomID string, generation int64, evaluatedAt time.Time) (BondNetworkView, error) {
 	var status string
 	if err := tx.QueryRowContext(ctx, `SELECT status FROM enrolled_nodes WHERE id=?`, nodeID).Scan(&status); errors.Is(err, sql.ErrNoRows) || err == nil && status != NodeStatusApproved {
 		return BondNetworkView{}, ErrNodeUnauthorized
@@ -1472,7 +1800,7 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 		destinations[destination] = struct{}{}
 	}
 	if len(destinations) == 0 {
-		return view, tx.Commit()
+		return view, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.assignment_id,e.endpoint_json,e.node_id,e.atom_id,e.generation,e.replica_index,e.fencing_epoch,a.id,a.atom_id,a.generation,a.replica_index,a.fencing_epoch,a.target_node_id,a.lease_expires_at FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id JOIN enrolled_nodes n ON n.id=e.node_id WHERE e.ready=1 AND a.state='running' AND a.stop_requested_at='' AND n.status='approved' ORDER BY e.atom_id,e.replica_index`)
 	if err != nil {
@@ -1535,6 +1863,7 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 		if !endpointPublicationProofLive(record, evaluatedAt) {
 			continue
 		}
+		record.State = EndpointReady
 		view.Endpoints = append(view.Endpoints, record)
 		view.ValidUntil = earlierBoundary(view.ValidUntil, assignmentLease)
 		if !record.ValidUntil.IsZero() {
@@ -1567,7 +1896,7 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 		}
 		return left.Identity.AssignmentID < right.Identity.AssignmentID
 	})
-	return view, tx.Commit()
+	return view, nil
 }
 
 func (s *Store) ListBondNetworkViewForAssignment(ctx context.Context, nodeID string, identity network.AssignmentIdentity) (BondNetworkView, error) {
@@ -1591,19 +1920,11 @@ func (s *Store) ListBondNetworkViewForAssignment(ctx context.Context, nodeID str
 	if err != nil {
 		return BondNetworkView{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return BondNetworkView{}, err
-	}
-	view, err := s.ListBondNetworkView(ctx, nodeID, identity.AtomID, identity.Generation)
+	view, err := s.listBondNetworkViewTx(ctx, tx, nodeID, identity.AtomID, identity.Generation, now)
 	if err != nil {
 		return BondNetworkView{}, err
 	}
 	view.ValidUntil = earlierBoundary(view.ValidUntil, lease)
-	tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return BondNetworkView{}, err
-	}
-	defer tx.Rollback()
 	targetSpec, err := atomSpecAtRevision(ctx, tx, identity.AtomID, identity.Generation)
 	if err != nil {
 		return BondNetworkView{}, err
@@ -1708,6 +2029,7 @@ func (s *Store) ListBondNetworkViewForAssignment(ctx context.Context, nodeID str
 		rule.Ports = compactBondPorts(rule.Ports)
 		view.IngressRules = append(view.IngressRules, rule)
 	}
+	capBondIngressRules(view.IngressRules, view.ValidUntil)
 	view.Peers = view.Peers[:0]
 	for _, peer := range peerByID {
 		view.Peers = append(view.Peers, peer)
@@ -1720,5 +2042,5 @@ func (s *Store) ListBondNetworkViewForAssignment(ctx context.Context, nodeID str
 		}
 		return a.Protocol < b.Protocol
 	})
-	return view, nil
+	return view, tx.Commit()
 }
