@@ -96,3 +96,18 @@ workload RSS p50 was 1.70 MiB (1.69–1.71 MiB); RSS p95 was 1.71 MiB
 VM and include durable recovery-record writes in startup. They do not measure
 peak RSS, idle Atomik memory, CPU, concurrency, recovery, or production capacity.
 The broader performance targets in DESIGN.md §20 remain unmeasured.
+
+Five 100-sample ARM64 lifecycle reports from commit `b3a39a1` are recorded as
+`linux-arm64-docker-emulated-b3a39a1d8336c6a7e13abf69c193feddb1c0dd9c-native-lifecycle-run1.json`
+through the corresponding `run5.json`. They ran
+an ARM64 Go toolchain and workload under Docker's ARM64 emulation on the same
+x86-64 Docker Desktop VM, so QEMU translation is part of every measurement.
+Across the five reports, median per-run durable start p50 was 7.47 ms
+(7.24–8.42 ms) and p95 was 13.40 ms (12.72–24.28 ms). Stop and cleanup p50
+was 3.14 ms (3.06–3.28 ms), and p95 was 4.94 ms (3.83–7.15 ms). One-time
+observed workload RSS p50 was 10.97 MiB (10.97–10.97 MiB), and p95 was
+11.27 MiB (11.17–11.33 MiB). This checks the ARM64 binary and process fixture
+under emulation only; it is not native ARM64 performance evidence, and its
+latencies and memory use must not be compared with native AMD64 results as
+architecture overhead. A native Linux ARM64 host is still required to close
+the ARM64 measurement gap.
