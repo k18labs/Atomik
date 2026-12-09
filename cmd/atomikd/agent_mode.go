@@ -17,6 +17,8 @@ import (
 
 	agentruntime "github.com/k18labs/atomik/internal/agent"
 	"github.com/k18labs/atomik/internal/artifact"
+	"github.com/k18labs/atomik/internal/config"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/sealverify"
@@ -35,6 +37,12 @@ func runAgent(args []string) error {
 	signatureTrustDir := flags.String("signature-trust-dir", "", "optional operator-managed directory of trusted OpenSSH Ed25519 .pub keys for Seal signatures")
 	interval := flags.Duration("heartbeat-interval", 10*time.Second, "node heartbeat interval (1s-5m)")
 	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
+	var networkOptions config.AgentNetworkOptions
+	flags.BoolVar(&networkOptions.Enabled, "enable-bonds", false, "enable the node-local Bonds network provider")
+	flags.StringVar(&networkOptions.UnderlayAddress, "bond-underlay-address", "", "reachable IP address for the WireGuard tunnel")
+	flags.IntVar(&networkOptions.ListenPort, "bond-listen-port", 0, "WireGuard UDP listen port")
+	flags.StringVar(&networkOptions.OverlayCIDR, "bond-overlay-cidr", "", "overlay CIDR allocated to this node")
+	flags.StringVar(&networkOptions.StateDir, "bond-state-dir", "", "absolute path to private Bonds provider state")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -46,6 +54,17 @@ func runAgent(args []string) error {
 	}
 	if !validAgentLabel(*nodeID, 128) {
 		return errors.New("node-id must contain 1..128 lowercase letters, digits, '.', '_' or '-'")
+	}
+	networkConfig, err := networkOptions.Validate()
+	if err != nil {
+		return err
+	}
+	if networkOptions.Enabled {
+		if _, err := resolveAgentDataDir(networkConfig.StateDir, *nodeID); err != nil {
+			return fmt.Errorf("--bond-state-dir: %w", err)
+		}
+		// Provider initialization belongs here once the Linux provider is available.
+		return network.ErrUnavailable
 	}
 	if err := validateAgentListenerOptions("configured", *clientCert, *clientKey, *serverCA); err != nil {
 		return err

@@ -311,7 +311,7 @@ func TestValidateReportsOptionalProviderDegradation(t *testing.T) {
 func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
 	spec := nativeSpec()
 	spec.Network.Provider = "vnet"
-	spec.Network.Bonds = []domain.Bond{{Source: "backend", Destination: "database", Protocol: "tcp", Ports: []uint16{5432}}}
+	spec.Network.Bonds = []domain.Bond{{Source: "default/backend", Destination: "default/database", Protocol: "tcp", Ports: []uint16{5432}}}
 	result, err := Validate(spec, NativeCapabilities())
 	if err != nil {
 		t.Fatal(err)
@@ -329,8 +329,8 @@ func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.ReadinessBlocked {
-		t.Fatalf("advertised supported and enforced Bond should not block readiness: %#v", result.Conditions)
+	if !result.ReadinessBlocked {
+		t.Fatalf("advertised Bond capability without assignment evidence must block readiness: %#v", result.Conditions)
 	}
 
 	spec.Network.Required = true
@@ -349,10 +349,10 @@ func TestValidateRejectsInvalidBondAndResourceFields(t *testing.T) {
 		{"zero cpu", func(s *domain.AtomSpec) { s.Resources.CPUMilli = 0 }, "resources.cpu_millicores"},
 		{"oversized memory", func(s *domain.AtomSpec) { s.Resources.MemoryBytes = maxMemoryRequest + 1 }, "resources.memory_bytes"},
 		{"unsupported bond protocol", func(s *domain.AtomSpec) {
-			s.Network.Bonds = []domain.Bond{{Source: "frontend", Destination: "backend", Protocol: "icmp", Ports: []uint16{1}}}
+			s.Network.Bonds = []domain.Bond{{Source: "default/backend", Destination: "default/frontend", Protocol: "icmp", Ports: []uint16{1}}}
 		}, "network.bonds[0].protocol"},
 		{"zero bond port", func(s *domain.AtomSpec) {
-			s.Network.Bonds = []domain.Bond{{Source: "frontend", Destination: "backend", Protocol: "tcp", Ports: []uint16{0}}}
+			s.Network.Bonds = []domain.Bond{{Source: "default/backend", Destination: "default/frontend", Protocol: "tcp", Ports: []uint16{0}}}
 		}, "network.bonds[0].ports"},
 		{"bad artifact digest", func(s *domain.AtomSpec) { s.Digest = "sha256:bad" }, "digest"},
 		{"missing signature digest", func(s *domain.AtomSpec) { s.Security.VerifySignature = true }, "digest"},
@@ -431,5 +431,30 @@ func TestValidatePlacementConstraints(t *testing.T) {
 	}
 	if !maps.Equal(result.Spec.Placement.NodeSelector, spec.Placement.NodeSelector) {
 		t.Fatalf("selector changed: %#v", result.Spec.Placement.NodeSelector)
+	}
+}
+func TestValidateRequiresBondServiceIdentities(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, destination, protocol, field string
+		port                                       uint16
+	}{
+		{"wrong source atom", "default/frontend", "storage/db", "tcp", "source", 80},
+		{"wrong source namespace", "apps/backend", "storage/db", "tcp", "source", 80},
+		{"unqualified source", "backend", "storage/db", "tcp", "source", 80},
+		{"unqualified destination", "default/backend", "db", "tcp", "destination", 80},
+		{"extra destination segment", "default/backend", "storage/db/extra", "tcp", "destination", 80},
+		{"uppercase destination", "default/backend", "Storage/db", "tcp", "destination", 80},
+		{"unsupported protocol", "default/backend", "storage/db", "icmp", "protocol", 80},
+		{"zero port", "default/backend", "storage/db", "udp", "ports", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			spec.Network.Bonds = []domain.Bond{{Source: tc.source, Destination: tc.destination, Protocol: tc.protocol, Ports: []uint16{tc.port}}}
+			_, err := Validate(spec, NativeCapabilities())
+			var admissionErr *Error
+			if !errors.As(err, &admissionErr) || admissionErr.Code != CodeInvalidSpec || admissionErr.Field != "network.bonds[0]."+tc.field {
+				t.Fatalf("Validate() error = %#v, want invalid spec on Bond %s", err, tc.field)
+			}
+		})
 	}
 }

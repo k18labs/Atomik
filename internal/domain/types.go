@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -140,11 +142,87 @@ type NetworkRequirement struct {
 	Bonds    []Bond `json:"bonds,omitempty"`
 }
 
+// ServiceIdentity is the stable namespace/name identity used in Bond policy.
+type ServiceIdentity struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+var serviceNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func ValidServiceName(value string) bool {
+	return serviceNamePattern.MatchString(value)
+}
+
+func ParseServiceIdentity(value string) (ServiceIdentity, error) {
+	namespace, name, qualified := strings.Cut(value, "/")
+	if !qualified || !ValidServiceName(namespace) || !ValidServiceName(name) {
+		return ServiceIdentity{}, fmt.Errorf("must be a lowercase namespace/name service identity")
+	}
+	return ServiceIdentity{Namespace: namespace, Name: name}, nil
+}
+
+func (id ServiceIdentity) String() string {
+	return id.Namespace + "/" + id.Name
+}
+
+func (spec AtomSpec) ServiceIdentity() ServiceIdentity {
+	namespace := spec.Namespace
+	if namespace == "" {
+		namespace = "default"
+	}
+	return ServiceIdentity{Namespace: namespace, Name: spec.Name}
+}
+
+type BondProtocol string
+
+const (
+	BondTCP BondProtocol = "tcp"
+	BondUDP BondProtocol = "udp"
+)
+
 type Bond struct {
 	Source      string   `json:"source"`
 	Destination string   `json:"destination"`
 	Protocol    string   `json:"protocol"`
 	Ports       []uint16 `json:"ports"`
+}
+
+// BondValidationError identifies the field shared by admission and provider validation.
+type BondValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *BondValidationError) Error() string { return e.Field + ": " + e.Message }
+
+// ValidateFor checks the declared source and returns the validated destination
+// and protocol. Port order and duplicates do not affect the meaning of a Bond.
+func (b Bond) ValidateFor(source ServiceIdentity) (ServiceIdentity, BondProtocol, *BondValidationError) {
+	declaredSource, err := ParseServiceIdentity(b.Source)
+	if err != nil {
+		return ServiceIdentity{}, "", &BondValidationError{Field: "source", Message: err.Error()}
+	}
+	if declaredSource != source {
+		return ServiceIdentity{}, "", &BondValidationError{Field: "source", Message: "must identify the declaring Atom as " + source.String()}
+	}
+	destination, err := ParseServiceIdentity(b.Destination)
+	if err != nil {
+		return ServiceIdentity{}, "", &BondValidationError{Field: "destination", Message: err.Error()}
+	}
+	protocol := BondProtocol(strings.ToLower(b.Protocol))
+	if protocol != BondTCP && protocol != BondUDP {
+		return ServiceIdentity{}, "", &BondValidationError{Field: "protocol", Message: "must be tcp or udp"}
+	}
+	if len(b.Ports) == 0 {
+		return ServiceIdentity{}, "", &BondValidationError{Field: "ports", Message: "must contain at least one port"}
+	}
+	for _, port := range b.Ports {
+		if port == 0 {
+			return ServiceIdentity{}, "", &BondValidationError{Field: "ports", Message: "port 0 is not valid"}
+		}
+	}
+	return destination, protocol, nil
 }
 
 type DeploymentPolicy struct {

@@ -1,17 +1,59 @@
-// Package config loads and validates Atomik workload manifests.
+// Package config validates Atomik workload manifests and agent settings.
 package config
 
 import (
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 )
+
+// AgentNetworkOptions holds operator settings for the node-local Bonds provider.
+type AgentNetworkOptions struct {
+	Enabled         bool
+	UnderlayAddress string
+	ListenPort      int
+	OverlayCIDR     string
+	StateDir        string
+}
+
+func (options AgentNetworkOptions) Validate() (network.Config, error) {
+	if !options.Enabled {
+		if options != (AgentNetworkOptions{}) {
+			return network.Config{}, fmt.Errorf("Bonds settings require --enable-bonds")
+		}
+		return network.Config{}, nil
+	}
+	address, err := netip.ParseAddr(options.UnderlayAddress)
+	if err != nil || !address.IsGlobalUnicast() || address.Is4In6() || address.Zone() != "" {
+		return network.Config{}, fmt.Errorf("--bond-underlay-address must be an explicit unicast IP address")
+	}
+	if options.ListenPort < 1 || options.ListenPort > 65535 {
+		return network.Config{}, fmt.Errorf("--bond-listen-port must be between 1 and 65535")
+	}
+	prefix, err := netip.ParsePrefix(options.OverlayCIDR)
+	if err != nil || prefix != prefix.Masked() || !prefix.Addr().IsGlobalUnicast() ||
+		prefix.Addr().Is4In6() || prefix.Addr().BitLen()-prefix.Bits() < 2 {
+		return network.Config{}, fmt.Errorf("--bond-overlay-cidr must be a canonical unicast CIDR with at least two host bits")
+	}
+	if !filepath.IsAbs(options.StateDir) {
+		return network.Config{}, fmt.Errorf("--bond-state-dir must be an absolute path to a private directory")
+	}
+	return network.Config{
+		UnderlayAddress: address,
+		ListenPort:      uint16(options.ListenPort),
+		OverlayCIDR:     prefix,
+		StateDir:        filepath.Clean(options.StateDir),
+	}, nil
+}
 
 // Result contains the validated desired specification and optional integrations
 // which are configured but unavailable in this build. Degraded integrations

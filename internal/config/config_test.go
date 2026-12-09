@@ -303,12 +303,70 @@ timeout = "2s"
 }
 
 func TestParseMarksUnenforcedOptionalBondsReadinessBlocked(t *testing.T) {
-	manifest := validManifest + "\n[[network.bonds]]\nsource = \"frontend\"\ndestination = \"backend\"\nprotocol = \"tcp\"\nports = [8080]\n"
+	manifest := validManifest + "\n[[network.bonds]]\nsource = \"default/backend\"\ndestination = \"default/frontend\"\nprotocol = \"tcp\"\nports = [8080]\n"
 	result, err := Parse(strings.NewReader(manifest))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !result.ReadinessBlocked {
 		t.Fatalf("expected readiness block for unenforced Bonds policy: %#v", result)
+	}
+}
+func TestValidateAgentNetworkOptions(t *testing.T) {
+	dir := t.TempDir()
+	valid := AgentNetworkOptions{Enabled: true, UnderlayAddress: "192.0.2.5", ListenPort: 51820, OverlayCIDR: "10.18.0.0/24", StateDir: dir}
+	cfg, err := valid.Validate()
+	if err != nil || cfg.UnderlayAddress.String() != "192.0.2.5" || cfg.ListenPort != 51820 || cfg.OverlayCIDR.String() != "10.18.0.0/24" || cfg.StateDir != dir {
+		t.Fatalf("valid options produced config=%+v err=%v", cfg, err)
+	}
+	if _, err := (AgentNetworkOptions{}).Validate(); err != nil {
+		t.Fatalf("disabled networking: %v", err)
+	}
+	for _, tc := range []struct {
+		name, field string
+		change      func(*AgentNetworkOptions)
+	}{
+		{"missing address", "underlay", func(o *AgentNetworkOptions) { o.UnderlayAddress = "" }},
+		{"hostname", "underlay", func(o *AgentNetworkOptions) { o.UnderlayAddress = "atomik.local" }},
+		{"address with port", "underlay", func(o *AgentNetworkOptions) { o.UnderlayAddress = "192.0.2.5:51820" }},
+		{"loopback", "underlay", func(o *AgentNetworkOptions) { o.UnderlayAddress = "127.0.0.1" }},
+		{"link local", "underlay", func(o *AgentNetworkOptions) { o.UnderlayAddress = "fe80::1%eth0" }},
+		{"zero port", "listen-port", func(o *AgentNetworkOptions) { o.ListenPort = 0 }},
+		{"oversized port", "listen-port", func(o *AgentNetworkOptions) { o.ListenPort = 65536 }},
+		{"missing prefix", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "" }},
+		{"malformed prefix", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.0/33" }},
+		{"host bits set", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.7/24" }},
+		{"no workload addresses", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.0/31" }},
+		{"missing state dir", "state-dir", func(o *AgentNetworkOptions) { o.StateDir = "" }},
+		{"relative state dir", "state-dir", func(o *AgentNetworkOptions) { o.StateDir = "relative" }},
+		{"settings while disabled", "enable-bonds", func(o *AgentNetworkOptions) { o.Enabled = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := valid
+			tc.change(&opts)
+			if _, err := opts.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("error = %v, want %s validation error", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestParseBondUsesQualifiedServiceIdentities(t *testing.T) {
+	input := strings.Replace(validManifest, "name = \"backend\"", "name = \"backend\"\nnamespace = \"apps\"", 1)
+	input += "\n[[network.bonds]]\nsource = \"apps/backend\"\ndestination = \"storage/database\"\nprotocol = \"UDP\"\nports = [53]\n"
+	result, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bonds := result.Spec.Network.Bonds
+	if len(bonds) != 1 || bonds[0].Source != "apps/backend" || bonds[0].Destination != "storage/database" || bonds[0].Protocol != "udp" || !result.ReadinessBlocked {
+		t.Fatalf("unexpected Bond result: %#v", result)
+	}
+}
+
+func TestParseRejectsAgentNetworkSettingsInWorkloadManifest(t *testing.T) {
+	input := strings.Replace(validManifest, "[network]", "[network]\nunderlay_address = \"192.0.2.5\"", 1)
+	if _, err := Parse(strings.NewReader(input)); err == nil || !strings.Contains(err.Error(), "unknown manifest field") {
+		t.Fatalf("Parse() error = %v, want unknown operator field", err)
 	}
 }

@@ -1320,7 +1320,7 @@ func TestCreatePersistsAdmissionDegradationAndBlocksReadinessForUnenforcedBonds(
 	spec := validSpec()
 	spec.Security.MemoryProvider = "memguard"
 	spec.Network.Provider = "vnet"
-	spec.Network.Bonds = []domain.Bond{{Source: "api", Destination: "database", Protocol: "tcp", Ports: []uint16{5432}}}
+	spec.Network.Bonds = []domain.Bond{{Source: "default/api", Destination: "default/database", Protocol: "tcp", Ports: []uint16{5432}}}
 	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
 	if err != nil {
 		t.Fatal(err)

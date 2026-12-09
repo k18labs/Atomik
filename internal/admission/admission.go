@@ -100,7 +100,6 @@ type Result struct {
 }
 
 var (
-	namePattern            = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	providerNamePattern    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	digestPattern          = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	selectorNamePattern    = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
@@ -495,30 +494,16 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	for index, bond := range spec.Network.Bonds {
 		field := fmt.Sprintf("network.bonds[%d]", index)
-		if !validName(bond.Source) || !validName(bond.Destination) {
-			return Result{}, invalid(field, "source and destination must be lowercase DNS-style names")
+		_, protocol, validationErr := bond.ValidateFor(spec.ServiceIdentity())
+		if validationErr != nil {
+			return Result{}, invalid(field+"."+validationErr.Field, "%s", validationErr.Message)
 		}
-		protocol := strings.ToLower(bond.Protocol)
-		if protocol != "tcp" && protocol != "udp" {
-			return Result{}, invalid(field+".protocol", "must be tcp or udp")
+		if (spec.Network.Required || spec.Security.NetworkRequired) && providerAvailable && (!providerCaps.EnforcesBonds || !providerCaps.Protocols[string(protocol)]) {
+			return Result{}, unsupported(field, "required provider %q cannot enforce %s Bonds", networkProvider, protocol)
 		}
-		if len(bond.Ports) == 0 {
-			return Result{}, invalid(field+".ports", "must contain at least one port")
-		}
-		for _, port := range bond.Ports {
-			if port == 0 {
-				return Result{}, invalid(field+".ports", "port 0 is not valid")
-			}
-		}
-		if !providerAvailable || !providerCaps.EnforcesBonds || !providerCaps.Protocols[protocol] {
-			result.ReadinessBlocked = true
-			reason := "BondPolicyNotEnforced"
-			message := fmt.Sprintf("Bond %d is stored as intent; provider %q does not advertise enforceable %s policy", index, networkProvider, protocol)
-			result.Conditions = append(result.Conditions, condition("NetworkPolicyEnforced", "False", reason, message, now))
-			if (spec.Network.Required || spec.Security.NetworkRequired) && providerAvailable {
-				return Result{}, unsupported(field, "required provider %q cannot enforce %s Bonds", networkProvider, protocol)
-			}
-		}
+		result.ReadinessBlocked = true
+		message := fmt.Sprintf("Bond %d requires verified assignment network policy before readiness", index)
+		result.Conditions = append(result.Conditions, condition("NetworkPolicyEnforced", "False", "BondPolicyNotEnforced", message, now))
 	}
 
 	// The resource fields in AtomSpec are requests for placement. They are not
@@ -564,7 +549,7 @@ func condition(kind, status, reason, message string, at time.Time) domain.Condit
 	return domain.Condition{Type: kind, Status: status, Reason: reason, Message: message, LastTransitionTime: at}
 }
 
-func validName(value string) bool { return namePattern.MatchString(value) }
+func validName(value string) bool { return domain.ValidServiceName(value) }
 func validEnvName(value string) bool {
 	if value == "" {
 		return false

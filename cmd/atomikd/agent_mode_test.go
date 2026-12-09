@@ -112,3 +112,36 @@ func TestBuildLocalAgentHeartbeatRejectsUnsupportedAndInvalidCapacity(t *testing
 		})
 	}
 }
+func TestRunAgentRequiresBondsSettingsBeforeConnecting(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		flags       []string
+	}{
+		{"no settings", "underlay-address", nil},
+		{"no listen port", "listen-port", []string{"--bond-underlay-address", "192.0.2.5"}},
+		{"no allocation", "overlay-cidr", []string{"--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820"}},
+		{"no state directory", "state-dir", []string{"--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820", "--bond-overlay-cidr", "10.18.0.0/24"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runAgent(append([]string{"--node-id", "node-a", "--enable-bonds"}, tc.flags...))
+			if err == nil || !strings.Contains(err.Error(), "--bond-"+tc.field) {
+				t.Fatalf("runAgent() error = %v, want missing %s", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestRunAgentDoesNotStartWithoutBondsProvider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "network")
+	err := runAgent([]string{"--node-id", "node-a", "--enable-bonds", "--bond-underlay-address", "192.0.2.5", "--bond-listen-port", "51820", "--bond-overlay-cidr", "10.18.0.0/24", "--bond-state-dir", path})
+	if err == nil || !strings.Contains(err.Error(), "network provider unavailable") {
+		t.Fatalf("runAgent() error = %v, want unavailable provider", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("private state directory was not prepared: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("Bonds state directory permissions = %04o", info.Mode().Perm())
+	}
+}

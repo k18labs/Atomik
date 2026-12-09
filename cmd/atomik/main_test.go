@@ -228,7 +228,7 @@ isolation = "trusted"
 
 func TestPlanReportsReadinessBlockForUnenforcedBonds(t *testing.T) {
 	manifest := filepath.Join(t.TempDir(), "bonds.toml")
-	contents := cliManifest + "\n[network]\n[[network.bonds]]\nsource = \"frontend\"\ndestination = \"backend\"\nprotocol = \"tcp\"\nports = [8080]\n"
+	contents := cliManifest + "\n[network]\n[[network.bonds]]\nsource = \"default/backend\"\ndestination = \"default/frontend\"\nprotocol = \"tcp\"\nports = [8080]\n"
 	if err := os.WriteFile(manifest, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
