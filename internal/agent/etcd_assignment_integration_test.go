@@ -128,6 +128,18 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	if err != nil || current.State != state.AssignmentRunning || current.FencingEpoch != assignments[0].FencingEpoch {
 		t.Fatalf("stale transition changed Etcd assignment=%#v err=%v", current, err)
 	}
+	// Repeated delivery of the same assignment must be idempotent: the worker
+	// renews the lease without starting a second process for the same fencing key.
+	if err := worker.Reconcile(ctx); err != nil {
+		t.Fatalf("reconcile duplicate Etcd assignment delivery: %v", err)
+	}
+	current, err = backend.GetAssignment(ctx, assignments[0].ID)
+	if err != nil || current.State != state.AssignmentRunning || current.FencingEpoch != assignments[0].FencingEpoch {
+		t.Fatalf("duplicate delivery changed Etcd assignment=%#v err=%v", current, err)
+	}
+	if runtime.startCalls() != 1 {
+		t.Fatalf("duplicate assignment delivery started runtime %d times; want exactly once", runtime.startCalls())
+	}
 
 	// Once the local lease expires, the agent must stop and clean up its process,
 	// but keep the Etcd reservation until stop confirmation reaches the control
