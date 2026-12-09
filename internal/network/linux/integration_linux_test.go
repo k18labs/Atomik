@@ -270,7 +270,7 @@ func integrationRequest() network.InstallRequest {
 }
 
 func createNodeBUnderlay(namespace, hostName, peerName, owner, addressA, addressB string) error {
-	ns, err := netns.NewNamed(namespace)
+	ns, err := newNamedNamespace(namespace)
 	if err != nil {
 		return err
 	}
@@ -369,7 +369,7 @@ func createTestWireGuard(namespace, name, owner string, key wgtypes.Key, port in
 }
 
 func createRemoteWorkload(nodeNamespace, namespace, hostName, peerName, owner, address string) error {
-	ns, err := netns.NewNamed(namespace)
+	ns, err := newNamedNamespace(namespace)
 	if err != nil {
 		return err
 	}

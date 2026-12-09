@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -134,11 +135,11 @@ func (k *kernelOps) applyNamespace(o KernelObject) error {
 		}
 		return nil
 	}
-	ns, err := netns.NewNamed(o.Name)
+	ns, err := newNamedNamespace(o.Name)
 	if err != nil {
 		return err
 	}
-	ns.Close()
+	defer ns.Close()
 	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		_ = netns.DeleteNamed(o.Name)
@@ -154,6 +155,35 @@ func (k *kernelOps) applyNamespace(o KernelObject) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+// netns.NewNamed unshares the calling OS thread and leaves it in the new
+// namespace. Keep the operation pinned to one thread and restore its original
+// namespace even when NewNamed fails after unshare.
+func newNamedNamespace(name string) (netns.NsHandle, error) {
+	return createNamedNamespaceWith(name, netns.NewNamed, netns.Get, netns.Set, func(h netns.NsHandle) error { return h.Close() })
+}
+
+func createNamedNamespaceWith(name string, create func(string) (netns.NsHandle, error), get func() (netns.NsHandle, error), set func(netns.NsHandle) error, closeHandle func(netns.NsHandle) error) (netns.NsHandle, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	original, err := get()
+	if err != nil {
+		return netns.None(), err
+	}
+	created, createErr := create(name)
+	restoreErr := set(original)
+	_ = closeHandle(original)
+	if restoreErr != nil {
+		if created != netns.None() {
+			_ = closeHandle(created)
+		}
+		return netns.None(), errors.Join(createErr, fmt.Errorf("restore calling thread network namespace: %w", restoreErr))
+	}
+	if createErr != nil {
+		return netns.None(), createErr
+	}
+	return created, nil
 }
 func namespaceMarker(name string) string {
 	return filepath.Join("/var/run/netns", name+".atomik-owner")
@@ -228,15 +258,19 @@ func (k *kernelOps) applyVeth(o KernelObject) error {
 			return err
 		}
 	}
-	route := &netlink.Route{LinkIndex: inside.Attrs().Index, Dst: netlink.NewIPNet(net.IPv4zero), Gw: reservation.Gateway.AsSlice(), Flags: unix.RTNH_F_ONLINK}
-	if reservation.Address.Is6() {
-		route.Dst = netlink.NewIPNet(net.IPv6zero)
-	}
+	route := &netlink.Route{LinkIndex: inside.Attrs().Index, Dst: prefixIPNet(workloadDefaultRoutePrefix(reservation.Address)), Gw: reservation.Gateway.AsSlice(), Flags: unix.RTNH_F_ONLINK}
 	if err := handle.RouteReplace(route); err != nil {
 		return err
 	}
 	hostRoute := &netlink.Route{LinkIndex: host.Attrs().Index, Dst: prefixIPNet(netip.PrefixFrom(reservation.Address, reservation.Address.BitLen()))}
 	return netlink.RouteReplace(hostRoute)
+}
+
+func workloadDefaultRoutePrefix(address netip.Addr) netip.Prefix {
+	if address.Is6() {
+		return netip.PrefixFrom(netip.IPv6Unspecified(), 0)
+	}
+	return netip.PrefixFrom(netip.IPv4Unspecified(), 0)
 }
 
 func (k *kernelOps) Inspect(ctx context.Context, o KernelObject) (KernelObject, bool, error) {
@@ -448,11 +482,11 @@ func inspectVeth(object KernelObject) error {
 		return err
 	}
 	for _, route := range routes {
-		if route.Dst != nil && (route.Dst.String() == "0.0.0.0/0" || route.Dst.String() == "::/0") {
+		if route.Dst != nil && route.LinkIndex == peer.Attrs().Index && route.Dst.String() == prefixIPNet(workloadDefaultRoutePrefix(r.Address)).String() && net.IP(route.Gw).Equal(net.IP(r.Gateway.AsSlice())) && route.Flags&unix.RTNH_F_ONLINK != 0 {
 			return nil
 		}
 	}
-	return errors.New("namespace default route missing")
+	return errors.New("namespace default route differs from assigned family, gateway or veth")
 }
 func containsIP(addresses []netlink.Addr, want netip.Addr) bool {
 	for _, address := range addresses {

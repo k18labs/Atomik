@@ -129,6 +129,18 @@ func TestPolicyConversionUsesExactEndpointsAndDefaultDeny(t *testing.T) {
 	}
 }
 
+func TestPolicyConversionNormalizesProtocolBeforeEndpointMapping(t *testing.T) {
+	request := testRequest()
+	request.Spec.Network.Bonds[0].Protocol = "TCP"
+	plan, err := BuildPlan(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Rules) != 1 || len(plan.Rules[0].Destinations) != 1 || plan.Rules[0].Protocol != "tcp" {
+		t.Fatalf("normalized protocol lost its destination: %+v", plan.Rules)
+	}
+}
+
 func TestRoutePlanSeparatesSameNodeAndCrossNodeDestinations(t *testing.T) {
 	request := testRequest()
 	cross, err := BuildPlan(request)

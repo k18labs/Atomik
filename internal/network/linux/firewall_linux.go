@@ -82,7 +82,8 @@ func BuildPlan(request network.InstallRequest) (Plan, error) {
 		for _, bond := range request.Spec.Network.Bonds {
 			service, _, _ := bond.ValidateFor(request.Spec.ServiceIdentity())
 			if endpoint.Service == service {
-				key := service.String() + "/" + bond.Protocol
+				_, protocol, _ := bond.ValidateFor(request.Spec.ServiceIdentity())
+				key := service.String() + "/" + string(protocol)
 				byRule[key].Destinations = append(byRule[key].Destinations, endpoint.OverlayAddress)
 			}
 		}
