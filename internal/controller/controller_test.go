@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,8 +24,9 @@ import (
 )
 
 type memoryStore struct {
-	mu    sync.Mutex
-	atoms map[string]domain.Atom
+	mu        sync.Mutex
+	atoms     map[string]domain.Atom
+	revisions map[string]map[int64]domain.Revision
 }
 
 func newMemoryStore(atom domain.Atom) *memoryStore {
@@ -40,7 +42,24 @@ func newMemoryStore(atom domain.Atom) *memoryStore {
 	if atom.Status.DesiredReplicas == 0 {
 		atom.Status.DesiredReplicas = atom.Spec.Replicas
 	}
-	return &memoryStore{atoms: map[string]domain.Atom{atom.Metadata.ID: atom}}
+	specBytes, _ := json.Marshal(atom.Spec)
+	digest, _ := domain.DigestSpec(atom.Spec)
+	return &memoryStore{
+		atoms: map[string]domain.Atom{atom.Metadata.ID: atom},
+		revisions: map[string]map[int64]domain.Revision{atom.Metadata.ID: {
+			1: {ID: "revision-1", AtomID: atom.Metadata.ID, Number: 1, Digest: digest, Spec: specBytes},
+		}},
+	}
+}
+
+func (s *memoryStore) GetRevision(_ context.Context, atomID string, number int64) (domain.Revision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	revision, ok := s.revisions[atomID][number]
+	if !ok {
+		return domain.Revision{}, state.ErrNotFound
+	}
+	return revision, nil
 }
 
 func (s *memoryStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
@@ -242,6 +261,104 @@ func TestControllerKeepsWorkloadPendingWhenSecretIsUnavailable(t *testing.T) {
 	}
 	if starts, _, _ := runtime.counts(); starts != 0 {
 		t.Fatalf("runtime started without a resolved secret: %d starts", starts)
+	}
+}
+
+func TestRollingUpdateWaitsForReplacementReadinessBeforeStoppingOldReplica(t *testing.T) {
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	defer probe.Close()
+	atom := testAtom()
+	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: probe.URL, Interval: 50 * time.Millisecond, Timeout: 25 * time.Millisecond, FailureThreshold: 1}
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	old := store.atom()
+	if old.Status.Phase != domain.PhaseReady {
+		t.Fatalf("initial generation did not become ready: %#v", old.Status)
+	}
+
+	old.Spec.Artifact = "/bin/new-backend"
+	old.Spec.Deployment.Strategy = "rolling"
+	old.Metadata.Generation++
+	old.Metadata.ResourceVersion++
+	store.mu.Lock()
+	store.atoms[old.Metadata.ID] = old
+	store.mu.Unlock()
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, _ := runtime.counts()
+	if starts != 2 || stops != 0 {
+		t.Fatalf("old replica was stopped before its replacement passed readiness: starts=%d stops=%d", starts, stops)
+	}
+	first, err := runtime.Inspect(context.Background(), adapter.Handle{Runtime: domain.RuntimeNative, ID: "process-1"})
+	if err != nil || first.State != adapter.ProcessRunning {
+		t.Fatalf("old replica should remain running while replacement is unready: status=%#v err=%v", first, err)
+	}
+	progress := store.atom().Status.Rollout
+	if progress == nil || progress.Phase != "Progressing" || progress.PreviousGeneration != 1 || progress.TargetGeneration != 2 || progress.OldReplicas != 1 || progress.UpdatedReplicas != 1 || progress.ReadyReplicas != 0 {
+		t.Fatalf("rollout progress did not reflect the unready replacement: %#v", progress)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, _ = runtime.counts()
+	if starts != 2 || stops != 1 {
+		t.Fatalf("ready replacement did not trigger old replica drain: starts=%d stops=%d", starts, stops)
+	}
+	finished := store.atom()
+	if finished.Status.Phase != domain.PhaseReady || finished.Status.Rollout == nil || finished.Status.Rollout.Phase != "Complete" || finished.Status.Rollout.OldReplicas != 0 || finished.Status.Rollout.ReadyReplicas != 1 {
+		t.Fatalf("rollout did not complete after confirmed old-process exit: %#v", finished.Status)
+	}
+}
+
+func TestControllerResumesRollingUpdateAfterRestartAndLoadsPriorRevision(t *testing.T) {
+	atom := testAtom()
+	store := newMemoryStore(atom)
+	current := store.atom()
+	current.Spec.Artifact = "/bin/new-backend"
+	current.Spec.Deployment.Strategy = "rolling"
+	current.Metadata.Generation = 2
+	current.Metadata.ResourceVersion = 2
+	current.Status.Phase = domain.PhaseRunning
+	current.Status.ObservedGeneration = 2
+	current.Status.Rollout = &domain.RolloutStatus{PreviousGeneration: 1, TargetGeneration: 2, DesiredReplicas: 1, UpdatedReplicas: 1, OldReplicas: 1, Phase: "Progressing", UpdatedAt: time.Now().UTC()}
+	store.mu.Lock()
+	store.atoms[current.Metadata.ID] = current
+	store.mu.Unlock()
+
+	startedAt := time.Now().Add(-time.Second)
+	oldHandle := adapter.Handle{Runtime: domain.RuntimeNative, ID: "old-generation-process"}
+	newHandle := adapter.Handle{Runtime: domain.RuntimeNative, ID: "new-generation-process"}
+	runtime := &recoveringFakeRuntime{fakeRuntime: newFakeRuntime(), recovered: []adapter.RecoveredProcess{
+		{Runtime: domain.RuntimeNative, Owner: adapter.WorkloadIdentity{AtomID: current.Metadata.ID, Generation: 1, Replica: 0}, Handle: oldHandle, Status: adapter.ProcessStatus{ID: oldHandle.ID, State: adapter.ProcessRunning, StartedAt: startedAt}},
+		{Runtime: domain.RuntimeNative, Owner: adapter.WorkloadIdentity{AtomID: current.Metadata.ID, Generation: 2, Replica: 0}, Handle: newHandle, Status: adapter.ProcessStatus{ID: newHandle.ID, State: adapter.ProcessRunning, StartedAt: startedAt}},
+	}}
+	runtime.processes[oldHandle.ID] = adapter.ProcessStatus{ID: oldHandle.ID, State: adapter.ProcessRunning, StartedAt: startedAt}
+	runtime.processes[newHandle.ID] = adapter.ProcessStatus{ID: newHandle.ID, State: adapter.ProcessRunning, StartedAt: startedAt}
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finished := store.atom()
+	if finished.Status.Rollout == nil || finished.Status.Rollout.Phase != "Complete" || finished.Status.Rollout.OldReplicas != 0 || finished.Status.ReadyReplicas != 1 {
+		t.Fatalf("restart did not complete the recovered rollout: %#v", finished.Status)
+	}
+	starts, stops, cleanups := runtime.counts()
+	if starts != 0 || stops != 1 || cleanups != 1 {
+		t.Fatalf("recovered previous generation was not stopped and cleaned: starts=%d stops=%d cleanups=%d", starts, stops, cleanups)
+	}
+	currentStatus, err := runtime.Inspect(context.Background(), newHandle)
+	if err != nil || currentStatus.State != adapter.ProcessRunning {
+		t.Fatalf("target generation did not remain running: status=%#v err=%v", currentStatus, err)
 	}
 }
 
@@ -573,7 +690,7 @@ func TestStartRetriesAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.mu.Lock()
-		if w := c.workloads["atom-1"]; w != nil {
+		if w := c.workloads["atom-1"][1]; w != nil {
 			delete(w.nextAttempt, 0)
 		}
 		c.mu.Unlock()
@@ -608,7 +725,7 @@ func TestExitedProcessUsesBoundedRestartPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.mu.Lock()
-	delete(c.workloads["atom-1"].nextAttempt, 0)
+	delete(c.workloads["atom-1"][1].nextAttempt, 0)
 	c.mu.Unlock()
 	if err := c.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -670,11 +787,11 @@ func TestHealthProbeControlsReadinessAndRestartsUnhealthyReplica(t *testing.T) {
 	if starts != 1 || stops != 1 || cleanups != 1 {
 		t.Fatalf("health failure lifecycle starts=%d stops=%d cleanups=%d", starts, stops, cleanups)
 	}
-	if len(c.workloads[atom.Metadata.ID].instances) != 0 || c.workloads[atom.Metadata.ID].nextAttempt[0].IsZero() {
+	if len(c.workloads[atom.Metadata.ID][1].instances) != 0 || c.workloads[atom.Metadata.ID][1].nextAttempt[0].IsZero() {
 		t.Fatal("unhealthy process was not removed and placed in restart backoff")
 	}
 	response.Store(http.StatusNoContent)
-	c.workloads[atom.Metadata.ID].nextAttempt[0] = time.Time{}
+	c.workloads[atom.Metadata.ID][1].nextAttempt[0] = time.Time{}
 	if err := c.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -720,7 +837,7 @@ func TestHealthProbeTimeoutRestartsAndCancellationStopsPromptly(t *testing.T) {
 
 	// Remove the backoff to start a fresh process, then prove daemon cancellation
 	// interrupts an in-flight HTTP probe rather than waiting for its full limit.
-	c.workloads[atom.Metadata.ID].nextAttempt[0] = time.Time{}
+	c.workloads[atom.Metadata.ID][1].nextAttempt[0] = time.Time{}
 	if err := c.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
