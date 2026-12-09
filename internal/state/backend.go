@@ -75,6 +75,7 @@ type DaemonBackend interface {
 	ControllerBackend
 	AgentHeartbeatBackend
 	AgentAssignmentBackend
+	BondNetworkBackend
 	Close() error
 }
 

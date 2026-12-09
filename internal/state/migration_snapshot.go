@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 )
 
 const MigrationSnapshotExportVersion = 1
@@ -35,6 +36,9 @@ type MigrationSnapshot struct {
 	Assignments         []MigrationAssignmentRow       `json:"assignments"`
 	AssignmentEvents    []MigrationAssignmentEventRow  `json:"assignment_events"`
 	RecoveryDecisions   []MigrationRecoveryDecisionRow `json:"recovery_decisions"`
+	BondNetworkVersion  int64                          `json:"bond_network_version"`
+	NodeOverlays        []MigrationNodeOverlayRow      `json:"node_overlays"`
+	BondEndpoints       []MigrationBondEndpointRow     `json:"bond_endpoints"`
 	Digest              string                         `json:"digest,omitempty"`
 }
 
@@ -48,6 +52,28 @@ type MigrationSnapshotCounts struct {
 	Assignments       int64 `json:"assignments"`
 	AssignmentEvents  int64 `json:"assignment_events"`
 	RecoveryDecisions int64 `json:"recovery_decisions"`
+	NodeOverlays      int64 `json:"node_overlays"`
+	BondEndpoints     int64 `json:"bond_endpoints"`
+}
+
+type MigrationNodeOverlayRow struct {
+	NodeID      string `json:"node_id"`
+	Version     int64  `json:"version"`
+	OverlayJSON []byte `json:"overlay_json"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type MigrationBondEndpointRow struct {
+	AssignmentID string `json:"assignment_id"`
+	AtomID       string `json:"atom_id"`
+	Generation   int64  `json:"generation"`
+	ReplicaIndex int64  `json:"replica_index"`
+	FencingEpoch int64  `json:"fencing_epoch"`
+	NodeID       string `json:"node_id"`
+	Version      int64  `json:"version"`
+	Ready        int64  `json:"ready"`
+	EndpointJSON []byte `json:"endpoint_json"`
+	PublishedAt  string `json:"published_at"`
 }
 
 type MigrationSequenceHighWater struct {
@@ -178,6 +204,7 @@ func (s *Store) ExportMigrationSnapshot(ctx context.Context) (*MigrationSnapshot
 		Atoms:         []MigrationAtomRow{}, Revisions: []MigrationRevisionRow{}, AuditEvents: []MigrationAuditEventRow{},
 		PolicyDecisions: []MigrationPolicyDecisionRow{}, Nodes: []MigrationNodeRow{}, NodeAdminEvents: []MigrationNodeAdminEventRow{},
 		Assignments: []MigrationAssignmentRow{}, AssignmentEvents: []MigrationAssignmentEventRow{}, RecoveryDecisions: []MigrationRecoveryDecisionRow{},
+		NodeOverlays: []MigrationNodeOverlayRow{}, BondEndpoints: []MigrationBondEndpointRow{},
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&snapshot.SourceSchemaVersion); err != nil {
 		return nil, fmt.Errorf("read migration snapshot schema version: %w", err)
@@ -212,6 +239,9 @@ func (s *Store) ExportMigrationSnapshot(ctx context.Context) (*MigrationSnapshot
 	if err := exportMigrationRecoveryDecisions(ctx, tx, snapshot); err != nil {
 		return nil, err
 	}
+	if err := exportMigrationBondNetwork(ctx, tx, snapshot); err != nil {
+		return nil, err
+	}
 	if err := exportMigrationSequenceHighWater(ctx, tx, snapshot); err != nil {
 		return nil, err
 	}
@@ -228,6 +258,53 @@ func (s *Store) ExportMigrationSnapshot(ctx context.Context) (*MigrationSnapshot
 	}
 	snapshot.Digest = digest
 	return snapshot, nil
+}
+
+func exportMigrationBondNetwork(ctx context.Context, tx *sql.Tx, snapshot *MigrationSnapshot) error {
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM bond_network_meta WHERE id=1`).Scan(&snapshot.BondNetworkVersion); err != nil {
+		return migrationSnapshotQueryError("bond_network_meta", err)
+	}
+	overlayRows, err := tx.QueryContext(ctx, `SELECT node_id,version,overlay_json,updated_at FROM bond_node_overlays ORDER BY node_id`)
+	if err != nil {
+		return migrationSnapshotQueryError("bond_node_overlays", err)
+	}
+	for overlayRows.Next() {
+		var row MigrationNodeOverlayRow
+		if err := overlayRows.Scan(&row.NodeID, &row.Version, &row.OverlayJSON, &row.UpdatedAt); err != nil {
+			_ = overlayRows.Close()
+			return migrationSnapshotQueryError("bond_node_overlays", err)
+		}
+		row.OverlayJSON = copyBytes(row.OverlayJSON)
+		snapshot.NodeOverlays = append(snapshot.NodeOverlays, row)
+	}
+	if err := migrationSnapshotRowsError("bond_node_overlays", overlayRows); err != nil {
+		_ = overlayRows.Close()
+		return err
+	}
+	if err := overlayRows.Close(); err != nil {
+		return migrationSnapshotQueryError("bond_node_overlays", err)
+	}
+	endpointRows, err := tx.QueryContext(ctx, `SELECT assignment_id,atom_id,generation,replica_index,fencing_epoch,node_id,version,ready,endpoint_json,published_at FROM bond_assignment_endpoints ORDER BY assignment_id`)
+	if err != nil {
+		return migrationSnapshotQueryError("bond_assignment_endpoints", err)
+	}
+	for endpointRows.Next() {
+		var row MigrationBondEndpointRow
+		if err := endpointRows.Scan(&row.AssignmentID, &row.AtomID, &row.Generation, &row.ReplicaIndex, &row.FencingEpoch, &row.NodeID, &row.Version, &row.Ready, &row.EndpointJSON, &row.PublishedAt); err != nil {
+			_ = endpointRows.Close()
+			return migrationSnapshotQueryError("bond_assignment_endpoints", err)
+		}
+		row.EndpointJSON = copyBytes(row.EndpointJSON)
+		snapshot.BondEndpoints = append(snapshot.BondEndpoints, row)
+	}
+	if err := migrationSnapshotRowsError("bond_assignment_endpoints", endpointRows); err != nil {
+		_ = endpointRows.Close()
+		return err
+	}
+	if err := endpointRows.Close(); err != nil {
+		return migrationSnapshotQueryError("bond_assignment_endpoints", err)
+	}
+	return nil
 }
 
 // VerifyMigrationSnapshot validates a serialized snapshot for offline import.
@@ -433,6 +510,7 @@ func setMigrationSnapshotCounts(snapshot *MigrationSnapshot) {
 		Atoms: int64(len(snapshot.Atoms)), Revisions: int64(len(snapshot.Revisions)), AuditEvents: int64(len(snapshot.AuditEvents)),
 		PolicyDecisions: int64(len(snapshot.PolicyDecisions)), Nodes: int64(len(snapshot.Nodes)), NodeAdminEvents: int64(len(snapshot.NodeAdminEvents)),
 		Assignments: int64(len(snapshot.Assignments)), AssignmentEvents: int64(len(snapshot.AssignmentEvents)), RecoveryDecisions: int64(len(snapshot.RecoveryDecisions)),
+		NodeOverlays: int64(len(snapshot.NodeOverlays)), BondEndpoints: int64(len(snapshot.BondEndpoints)),
 	}
 }
 
@@ -646,6 +724,9 @@ func validateMigrationSnapshot(snapshot *MigrationSnapshot) error {
 		}
 		assignments[row.ID] = row
 	}
+	if err := validateMigrationBondNetwork(snapshot, nodes, atoms, assignments); err != nil {
+		return err
+	}
 	if err := validateMigrationAssignmentEvents(snapshot, assignments); err != nil {
 		return err
 	}
@@ -674,6 +755,57 @@ func validateMigrationSnapshot(snapshot *MigrationSnapshot) error {
 		return err
 	}
 	return nil
+}
+
+func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]MigrationNodeRow, atoms map[string]MigrationAtomRow, assignments map[string]MigrationAssignmentRow) error {
+	if snapshot.BondNetworkVersion < 0 || snapshot.BondNetworkVersion < int64(len(snapshot.NodeOverlays)+len(snapshot.BondEndpoints)) {
+		return migrationSnapshotCorrupt("Bond network view version is below its current records")
+	}
+	seenOverlays := make(map[string]NodeOverlay, len(snapshot.NodeOverlays))
+	for _, row := range snapshot.NodeOverlays {
+		if _, exists := nodes[row.NodeID]; !exists || row.Version <= 0 || !validTimestamp(row.UpdatedAt) || !json.Valid(row.OverlayJSON) {
+			return migrationSnapshotCorrupt("invalid node overlay for %q", row.NodeID)
+		}
+		if _, duplicate := seenOverlays[row.NodeID]; duplicate {
+			return migrationSnapshotCorrupt("duplicate node overlay for %q", row.NodeID)
+		}
+		var overlay NodeOverlay
+		if json.Unmarshal(row.OverlayJSON, &overlay) != nil || validateNodeOverlay(overlay) != nil || overlay.NodeID != row.NodeID || overlay.Version != row.Version || !overlay.UpdatedAt.Equal(mustParseTimestamp(row.UpdatedAt)) {
+			return migrationSnapshotCorrupt("node overlay %q JSON disagrees with indexed columns", row.NodeID)
+		}
+		for otherID, other := range seenOverlays {
+			if err := network.ValidateOverlayNonOverlap(overlay.OverlayCIDR, other.OverlayCIDR); err != nil {
+				return migrationSnapshotCorrupt("node overlays %q and %q overlap", row.NodeID, otherID)
+			}
+		}
+		seenOverlays[row.NodeID] = overlay
+	}
+	seenEndpoints := make(map[string]struct{}, len(snapshot.BondEndpoints))
+	for _, row := range snapshot.BondEndpoints {
+		assignment, assignmentExists := assignments[row.AssignmentID]
+		atom, atomExists := atoms[row.AtomID]
+		if !assignmentExists || !atomExists || row.Generation <= 0 || row.ReplicaIndex < 0 || row.FencingEpoch <= 0 || row.Version <= 0 || row.Ready != 1 || !validTimestamp(row.PublishedAt) || !json.Valid(row.EndpointJSON) {
+			return migrationSnapshotCorrupt("invalid Bond endpoint %q", row.AssignmentID)
+		}
+		if _, exists := nodes[row.NodeID]; !exists || assignment.AtomID != row.AtomID || assignment.Generation != row.Generation || assignment.ReplicaIndex != row.ReplicaIndex || assignment.FencingEpoch != row.FencingEpoch || assignment.TargetNodeID != row.NodeID {
+			return migrationSnapshotCorrupt("Bond endpoint %q does not match its assignment", row.AssignmentID)
+		}
+		if _, duplicate := seenEndpoints[row.AssignmentID]; duplicate {
+			return migrationSnapshotCorrupt("duplicate Bond endpoint %q", row.AssignmentID)
+		}
+		var record EndpointRecord
+		var spec domain.AtomSpec
+		if json.Unmarshal(row.EndpointJSON, &record) != nil || json.Unmarshal(atom.SpecJSON, &spec) != nil || !record.Ready || record.Version != row.Version || !record.PublishedAt.Equal(mustParseTimestamp(row.PublishedAt)) || record.Endpoint.Identity.AtomID != row.AtomID || record.Endpoint.Identity.Generation != row.Generation || record.Endpoint.Identity.Replica != int(row.ReplicaIndex) || record.Endpoint.Identity.FencingEpoch != row.FencingEpoch || record.Endpoint.Identity.AssignmentID != row.AssignmentID || record.Endpoint.NodeID != row.NodeID || record.Endpoint.Service != spec.ServiceIdentity() || record.Endpoint.Validate() != nil {
+			return migrationSnapshotCorrupt("Bond endpoint %q JSON disagrees with its assignment", row.AssignmentID)
+		}
+		seenEndpoints[row.AssignmentID] = struct{}{}
+	}
+	return nil
+}
+
+func mustParseTimestamp(value string) time.Time {
+	parsed, _ := time.Parse(time.RFC3339Nano, value)
+	return parsed
 }
 
 func validateMigrationNodeAdminEvents(snapshot *MigrationSnapshot, nodes map[string]MigrationNodeRow) error {
@@ -830,7 +962,7 @@ func maxRevisionNumber(revisions map[int64]MigrationRevisionRow) int64 {
 	return maximum
 }
 func migrationSnapshotCountsFor(snapshot *MigrationSnapshot) MigrationSnapshotCounts {
-	return MigrationSnapshotCounts{Atoms: int64(len(snapshot.Atoms)), Revisions: int64(len(snapshot.Revisions)), AuditEvents: int64(len(snapshot.AuditEvents)), PolicyDecisions: int64(len(snapshot.PolicyDecisions)), Nodes: int64(len(snapshot.Nodes)), NodeAdminEvents: int64(len(snapshot.NodeAdminEvents)), Assignments: int64(len(snapshot.Assignments)), AssignmentEvents: int64(len(snapshot.AssignmentEvents)), RecoveryDecisions: int64(len(snapshot.RecoveryDecisions))}
+	return MigrationSnapshotCounts{Atoms: int64(len(snapshot.Atoms)), Revisions: int64(len(snapshot.Revisions)), AuditEvents: int64(len(snapshot.AuditEvents)), PolicyDecisions: int64(len(snapshot.PolicyDecisions)), Nodes: int64(len(snapshot.Nodes)), NodeAdminEvents: int64(len(snapshot.NodeAdminEvents)), Assignments: int64(len(snapshot.Assignments)), AssignmentEvents: int64(len(snapshot.AssignmentEvents)), RecoveryDecisions: int64(len(snapshot.RecoveryDecisions)), NodeOverlays: int64(len(snapshot.NodeOverlays)), BondEndpoints: int64(len(snapshot.BondEndpoints))}
 }
 func lastAuditSequence(rows []MigrationAuditEventRow) int64 {
 	if len(rows) == 0 {

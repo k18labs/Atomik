@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 10
+const schemaVersion = 11
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -397,6 +397,36 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("create agent recovery decision schema: %w", err)
+				}
+			}
+		}
+		if current < 11 {
+			for _, q := range []string{
+				`CREATE TABLE bond_network_meta (id INTEGER PRIMARY KEY CHECK (id=1), version INTEGER NOT NULL CHECK (version >= 0))`,
+				`INSERT INTO bond_network_meta(id,version) VALUES(1,0)`,
+				`CREATE TABLE bond_node_overlays (
+					node_id TEXT PRIMARY KEY REFERENCES enrolled_nodes(id) ON DELETE RESTRICT,
+					version INTEGER NOT NULL CHECK (version > 0),
+					overlay_json BLOB NOT NULL,
+					updated_at TEXT NOT NULL
+				)`,
+				`CREATE TABLE bond_assignment_endpoints (
+					assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE RESTRICT,
+					atom_id TEXT NOT NULL REFERENCES atoms(id) ON DELETE RESTRICT,
+					generation INTEGER NOT NULL CHECK (generation > 0),
+					replica_index INTEGER NOT NULL CHECK (replica_index >= 0),
+					fencing_epoch INTEGER NOT NULL CHECK (fencing_epoch > 0),
+					node_id TEXT NOT NULL REFERENCES enrolled_nodes(id) ON DELETE RESTRICT,
+					version INTEGER NOT NULL CHECK (version > 0),
+					ready INTEGER NOT NULL CHECK (ready IN (0,1)),
+					endpoint_json BLOB NOT NULL,
+					published_at TEXT NOT NULL
+				)`,
+				`CREATE INDEX bond_assignment_endpoints_atom_ready ON bond_assignment_endpoints(atom_id,generation,ready)`,
+				`CREATE TRIGGER bond_node_overlays_no_delete BEFORE DELETE ON bond_node_overlays BEGIN SELECT RAISE(ABORT, 'node overlays require explicit fenced lifecycle'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("create Bond network state schema: %w", err)
 				}
 			}
 		}

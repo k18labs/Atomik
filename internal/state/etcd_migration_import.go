@@ -704,6 +704,22 @@ func buildEtcdMigrationDomainEntries(snapshot *MigrationSnapshot, snapshotDigest
 			return err
 		}
 	}
+	if err := add(etcdBondNetworkVersionKey(), "bond_network_version", etcdBondNetworkVersion{Version: snapshot.BondNetworkVersion}); err != nil {
+		return err
+	}
+	for _, row := range snapshot.NodeOverlays {
+		var overlay NodeOverlay
+		if err := json.Unmarshal(row.OverlayJSON, &overlay); err != nil {
+			return migrationSnapshotCorrupt("node overlay %q cannot decode: %v", row.NodeID, err)
+		}
+		key := etcdBondNodeOverlayKey(row.NodeID)
+		if err := add(key, "bond_node_overlay", overlay); err != nil {
+			return err
+		}
+		if err := addSidecar("bond_node_overlays", row.NodeID, row); err != nil {
+			return err
+		}
+	}
 	nodeAdminCounterKey, _ := etcdKey("node-admin-event-counters", "global")
 	if err := add(nodeAdminCounterKey, "node_admin_event_counter", etcdNodeAdminEventCounter{Count: snapshot.SequenceHighWater.NodeAdminEvents}); err != nil {
 		return err
@@ -724,6 +740,19 @@ func buildEtcdMigrationDomainEntries(snapshot *MigrationSnapshot, snapshotDigest
 	}
 	if err := buildEtcdMigrationAssignments(snapshot, add, addSidecar); err != nil {
 		return err
+	}
+	for _, row := range snapshot.BondEndpoints {
+		var endpoint EndpointRecord
+		if err := json.Unmarshal(row.EndpointJSON, &endpoint); err != nil {
+			return migrationSnapshotCorrupt("Bond endpoint %q cannot decode: %v", row.AssignmentID, err)
+		}
+		key := etcdBondEndpointKey(row.AssignmentID)
+		if err := add(key, "bond_assignment_endpoint", endpoint); err != nil {
+			return err
+		}
+		if err := addSidecar("bond_assignment_endpoints", row.AssignmentID, row); err != nil {
+			return err
+		}
 	}
 	recoveryCounterKey, _ := etcdKey("agent-recovery-decision-counters", "global")
 	if err := add(recoveryCounterKey, "agent_recovery_decision_counter", etcdRecoveryDecisionCounter{Sequence: snapshot.SequenceHighWater.RecoveryDecisions}); err != nil {

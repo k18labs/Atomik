@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/k18labs/atomik/internal/network"
 )
 
 func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
@@ -48,6 +51,13 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if _, err := store.MarkAssignmentStarted(ctx, assignment.ID, node.ID, node.CertificateFingerprint, assignment.FencingEpoch); err != nil {
 		t.Fatal(err)
 	}
+	identity := network.AssignmentIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch}
+	if _, err := store.PublishNodeOverlay(ctx, node.ID, node.CertificateFingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.30"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}); err != nil {
+		t.Fatalf("publish snapshot node overlay: %v", err)
+	}
+	if _, err := store.PublishAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, 0, EndpointRecord{Ready: true, Endpoint: network.Endpoint{Identity: identity, Service: atom.Spec.ServiceIdentity(), NodeID: node.ID, OverlayAddress: netip.MustParseAddr("10.240.0.1")}}); err != nil {
+		t.Fatalf("publish snapshot endpoint: %v", err)
+	}
 	if _, err := store.RenewAssignmentLease(ctx, assignment.ID, node.ID, node.CertificateFingerprint, assignment.FencingEpoch, 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +93,7 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if snapshot.ExportVersion != MigrationSnapshotExportVersion || snapshot.SourceSchemaVersion != schemaVersion {
 		t.Fatalf("snapshot versions export=%d source=%d", snapshot.ExportVersion, snapshot.SourceSchemaVersion)
 	}
-	wantCounts := MigrationSnapshotCounts{Atoms: 1, Revisions: 3, AuditEvents: 3, PolicyDecisions: 2, Nodes: 1, NodeAdminEvents: 1, Assignments: 2, AssignmentEvents: 10, RecoveryDecisions: 1}
+	wantCounts := MigrationSnapshotCounts{Atoms: 1, Revisions: 3, AuditEvents: 3, PolicyDecisions: 2, Nodes: 1, NodeAdminEvents: 1, Assignments: 2, AssignmentEvents: 10, RecoveryDecisions: 1, NodeOverlays: 1, BondEndpoints: 1}
 	if snapshot.Counts != wantCounts {
 		t.Fatalf("snapshot row counts=%#v want %#v", snapshot.Counts, wantCounts)
 	}
@@ -103,6 +113,29 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	}
 	if snapshot.Digest == "" {
 		t.Fatal("snapshot digest is empty")
+	}
+	if snapshot.BondNetworkVersion != 2 || len(snapshot.NodeOverlays) != 1 || len(snapshot.BondEndpoints) != 1 {
+		t.Fatalf("snapshot Bond network state version=%d overlays=%#v endpoints=%#v", snapshot.BondNetworkVersion, snapshot.NodeOverlays, snapshot.BondEndpoints)
+	}
+	plan, err := buildEtcdMigrationPlan(snapshot, snapshot.Digest)
+	if err != nil {
+		t.Fatalf("build Etcd migration plan with Bond state: %v", err)
+	}
+	wanted := map[string]string{
+		etcdBondNetworkVersionKey():        "bond_network_version",
+		etcdBondNodeOverlayKey(node.ID):    "bond_node_overlay",
+		etcdBondEndpointKey(assignment.ID): "bond_assignment_endpoint",
+	}
+	for _, entry := range plan.Entries {
+		if kind, ok := wanted[entry.Key]; ok {
+			if err := decodeEtcdValue(entry.Value, kind, new(json.RawMessage)); err != nil {
+				t.Fatalf("migration entry %s decode: %v", entry.Key, err)
+			}
+			delete(wanted, entry.Key)
+		}
+	}
+	if len(wanted) != 0 {
+		t.Fatalf("Etcd migration plan omitted Bond keys: %#v", wanted)
 	}
 	second, err := store.ExportMigrationSnapshot(ctx)
 	if err != nil || second.Digest != snapshot.Digest {
