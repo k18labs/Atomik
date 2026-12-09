@@ -64,7 +64,8 @@ the Linux performance gate remains open.
 uses an explicitly trusted executable (default `/bin/sleep`), hashes it before
 preparation, persists process recovery records, times start and confirmed
 stop/cleanup, and samples RSS once from `/proc/<pid>/statm` after start. The RSS
-values are not peak RSS. This is a small process fixture and excludes the
+values are not peak RSS. Reports include p50, p95, and p99 for durable start,
+stop/cleanup, and sampled RSS. This is a small process fixture and excludes the
 daemon, SQLite, concurrent workloads, CPU use, and crash-recovery time; do not
 use it as a production capacity claim. Run five times and retain each report:
 

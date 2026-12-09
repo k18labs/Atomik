@@ -35,10 +35,13 @@ type report struct {
 	Samples              int     `json:"samples"`
 	StartP50Millis       float64 `json:"durable_start_p50_ms"`
 	StartP95Millis       float64 `json:"durable_start_p95_ms"`
+	StartP99Millis       float64 `json:"durable_start_p99_ms"`
 	StopCleanupP50Millis float64 `json:"stop_cleanup_p50_ms"`
 	StopCleanupP95Millis float64 `json:"stop_cleanup_p95_ms"`
+	StopCleanupP99Millis float64 `json:"stop_cleanup_p99_ms"`
 	ObservedRSSP50Bytes  int64   `json:"observed_workload_rss_p50_bytes"`
 	ObservedRSSP95Bytes  int64   `json:"observed_workload_rss_p95_bytes"`
+	ObservedRSSP99Bytes  int64   `json:"observed_workload_rss_p99_bytes"`
 }
 
 func main() {
@@ -115,8 +118,9 @@ func main() {
 		Hardware: *hardware, Executable: path, GoVersion: runtime.Version(), OS: runtime.GOOS,
 		Architecture: runtime.GOARCH, CPUCount: runtime.NumCPU(), Samples: *samples,
 		StartP50Millis: percentile(starts, .50), StartP95Millis: percentile(starts, .95),
-		StopCleanupP50Millis: percentile(stops, .50), StopCleanupP95Millis: percentile(stops, .95),
-		ObservedRSSP50Bytes: int64(percentileInt64(rsses, .50)), ObservedRSSP95Bytes: int64(percentileInt64(rsses, .95)),
+		StartP99Millis:       percentile(starts, .99),
+		StopCleanupP50Millis: percentile(stops, .50), StopCleanupP95Millis: percentile(stops, .95), StopCleanupP99Millis: percentile(stops, .99),
+		ObservedRSSP50Bytes: int64(percentileInt64(rsses, .50)), ObservedRSSP95Bytes: int64(percentileInt64(rsses, .95)), ObservedRSSP99Bytes: int64(percentileInt64(rsses, .99)),
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
