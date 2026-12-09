@@ -8,7 +8,7 @@ import (
 )
 
 func TestStopConfirmationJournalRejectsInvalidFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateStopJournalTestDir(t)
 	path := filepath.Join(dir, "stop-confirmations.json")
 	contents := `{"version":1,"node_id":"node-a","entries":[]}`
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
