@@ -60,6 +60,15 @@ set at both sizes. The host was not isolated from background work, so this is
 evidence of benchmark instability rather than a reliable capacity comparison;
 the Linux performance gate remains open.
 
+Five 100-sample runs from the source tree corresponding to commit `d6e76b2`
+are recorded as `linux-amd64-docker-desktop-d6e76b2-run1.json` through `run5.json`.
+The median per-run p95 sample mean was 32.3 µs for 10 nodes/10 replicas
+(range 31.6–68.8 µs) and 3.09 ms for 100 nodes/100 replicas
+(range 2.97–3.21 ms). These measurements cover planner computation only; the
+10-node result is consistent with the 10 ms initial target, but sample means
+do not establish the p95 of individual scheduling decisions or include durable
+state, queues, or workload start. End-to-end performance gates remain open.
+
 `cmd/atomik-runtime-bench` measures a local Linux native process lifecycle. It
 uses an explicitly trusted executable (default `/bin/sleep`), hashes it before
 preparation, persists process recovery records, times start and confirmed
