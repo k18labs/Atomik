@@ -96,13 +96,28 @@ func TestEtcdPolicyDecisionAppendReconcilesUncertainCommit(t *testing.T) {
 }
 
 func TestEtcdPolicyDecisionAppendRejectsInsufficientTransactionBound(t *testing.T) {
-	store := newMemoryEtcdPolicyDecisionStore(5)
+	store := newMemoryEtcdPolicyDecisionStore(6)
 	want := PolicyDecision{ID: "bounded-test-id", OccurredAt: time.Now().UTC(), ActorID: "test-operator", Outcome: PolicyAccepted, Code: "valid_spec", SubjectID: "subject-test"}
 	if _, err := appendEtcdPolicyDecision(context.Background(), store, want); !errors.Is(err, ErrEtcdTxnTooLarge) {
 		t.Fatalf("append with five operation bound err=%v, want ErrEtcdTxnTooLarge", err)
 	}
 	if store.transactionCalls != 0 {
 		t.Fatalf("insufficient operation bound reached transaction RPC %d times", store.transactionCalls)
+	}
+	if store.getCalls != 0 {
+		t.Fatalf("insufficient operation bound made %d reads before rejection", store.getCalls)
+	}
+}
+
+func TestEtcdPolicyDecisionAppendAtExactGuardedOperationBound(t *testing.T) {
+	store := newMemoryEtcdPolicyDecisionStore(7) // six append operations plus readiness compare
+	want := PolicyDecision{ID: "exact-bound-test-id", OccurredAt: time.Now().UTC(), ActorID: "test-operator", Outcome: PolicyAccepted, Code: "valid_spec", SubjectID: "subject-test"}
+	got, err := appendEtcdPolicyDecision(context.Background(), store, want)
+	if err != nil || !samePolicyDecision(got, want) {
+		t.Fatalf("append at exact guarded bound = %#v, err %v", got, err)
+	}
+	if store.transactionCalls != 1 {
+		t.Fatalf("exact-bound append transaction calls=%d, want 1", store.transactionCalls)
 	}
 }
 
@@ -167,6 +182,7 @@ type memoryEtcdPolicyDecisionStore struct {
 	values                 map[string]memoryEtcdPolicyKV
 	revision               int64
 	maxOps                 int
+	getCalls               int
 	transactionCalls       int
 	commitThenLoseResponse bool
 }
@@ -175,21 +191,28 @@ func newMemoryEtcdPolicyDecisionStore(maxOps int) *memoryEtcdPolicyDecisionStore
 	return &memoryEtcdPolicyDecisionStore{values: make(map[string]memoryEtcdPolicyKV), maxOps: maxOps}
 }
 
-func (s *memoryEtcdPolicyDecisionStore) operationLimit() int { return s.maxOps }
+func (s *memoryEtcdPolicyDecisionStore) operationLimit() int {
+	if s.maxOps <= 1 {
+		return 0
+	}
+	return s.maxOps - 1
+}
 
 func (s *memoryEtcdPolicyDecisionStore) Get(_ context.Context, key string) ([]byte, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.getCalls++
 	item, ok := s.values[key]
 	return append([]byte(nil), item.value...), item.mod, ok, nil
 }
 
 func (s *memoryEtcdPolicyDecisionStore) GetMany(_ context.Context, keys ...string) (map[string]EtcdKV, int64, error) {
-	if len(keys) == 0 || len(keys) > maxEtcdReadKeys || len(keys) > s.maxOps {
+	if len(keys) == 0 || len(keys) > maxEtcdReadDataKeys || len(keys)+1 > s.maxOps {
 		return nil, 0, ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.getCalls++
 	result := make(map[string]EtcdKV, len(keys))
 	for _, key := range keys {
 		if item, ok := s.values[key]; ok {
@@ -200,7 +223,7 @@ func (s *memoryEtcdPolicyDecisionStore) GetMany(_ context.Context, keys ...strin
 }
 
 func (s *memoryEtcdPolicyDecisionStore) Transact(_ context.Context, transaction EtcdTransaction) (bool, error) {
-	if len(transaction.If)+len(transaction.Then) > s.maxOps {
+	if len(transaction.If)+len(transaction.Then)+1 > s.maxOps {
 		return false, ErrEtcdTxnTooLarge
 	}
 	s.mu.Lock()

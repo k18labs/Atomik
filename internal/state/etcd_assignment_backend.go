@@ -38,15 +38,17 @@ type etcdAssignmentStore interface {
 	GetMany(context.Context, ...string) (map[string]EtcdKV, int64, error)
 	List(context.Context, string, string, int64, int64) ([]EtcdKV, int64, bool, error)
 	Transact(context.Context, EtcdTransaction) (bool, error)
+	// operationLimit is the application operation budget after reserving one
+	// transaction comparison for EtcdStore's migration readiness fence.
 	operationLimit() int
 	transactionByteLimit() int
 }
 
 func (s *EtcdStore) transactionByteLimit() int {
-	if s == nil {
+	if s == nil || s.maxTxnBytes <= etcdMigrationGuardByteOverhead() {
 		return 0
 	}
-	return s.maxTxnBytes
+	return s.maxTxnBytes - etcdMigrationGuardByteOverhead()
 }
 
 var (
@@ -163,9 +165,9 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 		seenNodes[placement.NodeID] = struct{}{}
 	}
 	// Reject known-impossible operation bounds before any state read RPC.
-	minimumOps := 7 + 3*len(seenNodes) + 8*len(placements)
-	if store.operationLimit() < minimumOps {
-		return nil, fmt.Errorf("%w: complete assignment set needs %d transaction operations; configured limit is %d", ErrEtcdTxnTooLarge, minimumOps, store.operationLimit())
+	minimumClientOps := 7 + 3*len(seenNodes) + 8*len(placements)
+	if store.operationLimit() < minimumClientOps {
+		return nil, fmt.Errorf("%w: complete assignment set needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
 	}
 
 	now := time.Now().UTC()
@@ -272,8 +274,8 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 			}
 			headKeys[i] = headKey
 		}
-		for start := 0; start < len(headKeys); start += maxEtcdReadKeys {
-			end := min(start+maxEtcdReadKeys, len(headKeys))
+		for start := 0; start < len(headKeys); start += maxEtcdReadDataKeys {
+			end := min(start+maxEtcdReadDataKeys, len(headKeys))
 			values, _, err := store.GetMany(ctx, headKeys[start:end]...)
 			if err != nil {
 				return nil, err
@@ -528,8 +530,8 @@ func readEtcdAssignmentAtom(ctx context.Context, store etcdAssignmentStore, atom
 func readEtcdAssignmentNodes(ctx context.Context, store etcdAssignmentStore, nodeIDs map[string]struct{}) (map[string]etcdAssignmentNodeSnapshot, error) {
 	ids := sortedSet(nodeIDs)
 	nodes := make(map[string]etcdAssignmentNodeSnapshot, len(ids))
-	for start := 0; start < len(ids); start += maxEtcdReadKeys / 2 {
-		end := min(start+maxEtcdReadKeys/2, len(ids))
+	for start := 0; start < len(ids); start += maxEtcdReadDataKeys / 2 {
+		end := min(start+maxEtcdReadDataKeys/2, len(ids))
 		keys := make([]string, 0, 2*(end-start))
 		for _, id := range ids[start:end] {
 			nodeKey, err := etcdKey("nodes", id)
@@ -577,9 +579,9 @@ func readEtcdAssignmentNodes(ctx context.Context, store etcdAssignmentStore, nod
 }
 
 func validateEtcdAssignmentTxn(store etcdAssignmentStore, transaction EtcdTransaction) error {
-	operationCount := len(transaction.If) + len(transaction.Then)
-	if operationCount > store.operationLimit() {
-		return fmt.Errorf("%w: complete assignment set uses %d operations, configured limit is %d", ErrEtcdTxnTooLarge, operationCount, store.operationLimit())
+	clientOperationCount := len(transaction.If) + len(transaction.Then)
+	if clientOperationCount > store.operationLimit() {
+		return fmt.Errorf("%w: complete assignment set uses %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, clientOperationCount, store.operationLimit())
 	}
 	request := &etcdserverpb.TxnRequest{}
 	compared := make(map[string]struct{}, len(transaction.If))
@@ -720,8 +722,8 @@ func readEtcdAssignmentKeys(ctx context.Context, store etcdAssignmentStore, keys
 	}
 	sort.Strings(all)
 	values := make(map[string]EtcdKV, len(all))
-	for start := 0; start < len(all); start += maxEtcdReadKeys {
-		end := min(start+maxEtcdReadKeys, len(all))
+	for start := 0; start < len(all); start += maxEtcdReadDataKeys {
+		end := min(start+maxEtcdReadDataKeys, len(all))
 		batch, _, err := store.GetMany(ctx, all[start:end]...)
 		if err != nil {
 			return nil, err
@@ -834,8 +836,8 @@ func listEtcdAssignmentsForNode(ctx context.Context, store etcdAssignmentStore, 
 			return nil, fmt.Errorf("%w: node assignment index key does not match payload", errInvalidEtcdEncoding)
 		}
 	}
-	for start := 0; start < len(keys); start += maxEtcdReadKeys {
-		end := min(start+maxEtcdReadKeys, len(keys))
+	for start := 0; start < len(keys); start += maxEtcdReadDataKeys {
+		end := min(start+maxEtcdReadDataKeys, len(keys))
 		snapshot, _, err := store.GetMany(ctx, keys[start:end]...)
 		if err != nil {
 			return nil, err

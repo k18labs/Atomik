@@ -68,8 +68,9 @@ func recordEtcdAgentRecoveryDecision(ctx context.Context, store etcdRecoveryDeci
 	if !validAgentRecoveryOutcome(decision, reasonCode) {
 		return AgentRecoveryDecision{}, fmt.Errorf("%w: invalid agent recovery decision and reason code", ErrInvalid)
 	}
-	if store.operationLimit() < 7 {
-		return AgentRecoveryDecision{}, fmt.Errorf("%w: recovery decision append requires seven bounded transaction operations", ErrEtcdTxnTooLarge)
+	const minimumClientOps = 7
+	if store.operationLimit() < minimumClientOps {
+		return AgentRecoveryDecision{}, fmt.Errorf("%w: recovery decision append needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
 	}
 	id, err := newID()
 	if err != nil {

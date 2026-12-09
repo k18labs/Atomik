@@ -90,17 +90,17 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			return AssignmentRecord{}, err
 		}
 	}
-	minimumOps := 6
+	minimumClientOps := 6
 	if transition.kind == etcdTransitionCancel {
-		minimumOps = 8
+		minimumClientOps = 8
 	} else if requiresEtcdAssignmentAgentAuth(transition.kind) {
-		minimumOps = 8
+		minimumClientOps = 8
 		if transition.kind == etcdTransitionStopped {
-			minimumOps = 10
+			minimumClientOps = 10
 		}
 	}
-	if store.operationLimit() < minimumOps {
-		return AssignmentRecord{}, fmt.Errorf("%w: assignment transition needs %d transaction operations; configured limit is %d", ErrEtcdTxnTooLarge, minimumOps, store.operationLimit())
+	if store.operationLimit() < minimumClientOps {
+		return AssignmentRecord{}, fmt.Errorf("%w: assignment transition needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
 	}
 
 	for attempt := 0; attempt < maxEtcdAssignmentCAS; attempt++ {

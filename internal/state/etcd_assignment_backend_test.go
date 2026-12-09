@@ -156,6 +156,28 @@ func TestEtcdAssignmentSetRejectsInsufficientOperationBoundBeforeRPC(t *testing.
 	}
 }
 
+func TestEtcdAssignmentSetAtExactGuardedOperationBound(t *testing.T) {
+	ctx := context.Background()
+	sqlite, _ := openTestStore(t)
+	atom, node, heartbeat := createAssignmentTestFixture(t, sqlite, "fake-assignment-exact-bound")
+	fake := newMemoryEtcdAssignmentStore(27, 1<<20) // 26 assignment operations plus readiness compare
+	seedMemoryEtcdAssignmentState(t, fake, sqlite, atom, node)
+	backend := memoryEtcdAssignmentBackend{store: fake}
+	heartbeat.Capacity.CPUMilli = 1000
+	heartbeat.Capacity.MemoryBytes = 1 << 30
+	updatedNode, err := backend.RecordNodeHeartbeat(ctx, node.ID, testFingerprint, heartbeat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placements := []AssignmentPlacement{
+		{Replica: 0, NodeID: node.ID, ExpectedHeartbeat: updatedNode.Heartbeat, ExpectedHeartbeatAt: updatedNode.LastHeartbeat},
+		{Replica: 1, NodeID: node.ID, ExpectedHeartbeat: updatedNode.Heartbeat, ExpectedHeartbeatAt: updatedNode.LastHeartbeat},
+	}
+	if _, err := createEtcdAssignmentSet(ctx, fake, "scheduler", atom.Metadata.ID, atom.Metadata.Generation, placements, time.Minute, time.Minute); err != nil {
+		t.Fatalf("assignment set at exact guarded operation bound: %v", err)
+	}
+}
+
 func TestEtcdAssignmentSetRejectsByteBoundBeforeTransactionRPC(t *testing.T) {
 	ctx := context.Background()
 	sqlite, _ := openTestStore(t)
@@ -418,8 +440,19 @@ type memoryEtcdAssignmentStore struct {
 func newMemoryEtcdAssignmentStore(maxOps, maxBytes int) *memoryEtcdAssignmentStore {
 	return &memoryEtcdAssignmentStore{values: make(map[string]memoryEtcdAssignmentValue), maxOps: maxOps, maxBytes: maxBytes}
 }
-func (s *memoryEtcdAssignmentStore) operationLimit() int       { return s.maxOps }
-func (s *memoryEtcdAssignmentStore) transactionByteLimit() int { return s.maxBytes }
+func (s *memoryEtcdAssignmentStore) operationLimit() int {
+	if s.maxOps <= 1 {
+		return 0
+	}
+	return s.maxOps - 1
+}
+func (s *memoryEtcdAssignmentStore) transactionByteLimit() int {
+	limit := s.maxBytes - etcdMigrationGuardByteOverhead()
+	if limit < 0 {
+		return 0
+	}
+	return limit
+}
 func (s *memoryEtcdAssignmentStore) seed(key string, value []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -434,7 +467,7 @@ func (s *memoryEtcdAssignmentStore) Get(_ context.Context, key string) ([]byte, 
 	return append([]byte(nil), item.value...), item.mod, exists, nil
 }
 func (s *memoryEtcdAssignmentStore) GetMany(_ context.Context, keys ...string) (map[string]EtcdKV, int64, error) {
-	if len(keys) == 0 || len(keys) > maxEtcdReadKeys || len(keys) > s.maxOps {
+	if len(keys) == 0 || len(keys) > maxEtcdReadDataKeys || len(keys)+1 > s.maxOps {
 		return nil, 0, ErrInvalid
 	}
 	s.mu.Lock()
@@ -481,7 +514,7 @@ func (s *memoryEtcdAssignmentStore) List(_ context.Context, prefix, startAfter s
 	return values, revision, more, nil
 }
 func (s *memoryEtcdAssignmentStore) Transact(_ context.Context, transaction EtcdTransaction) (bool, error) {
-	if len(transaction.If)+len(transaction.Then) > s.maxOps {
+	if len(transaction.If)+len(transaction.Then)+1 > s.maxOps {
 		return false, ErrEtcdTxnTooLarge
 	}
 	s.mu.Lock()

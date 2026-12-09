@@ -59,8 +59,9 @@ func renewEtcdAssignmentLease(ctx context.Context, store etcdAssignmentStore, as
 	if leaseDuration <= 0 || leaseDuration > maxAssignmentLease {
 		return AssignmentRecord{}, fmt.Errorf("%w: lease duration must be within 24 hours", ErrInvalid)
 	}
-	if store.operationLimit() < 8 {
-		return AssignmentRecord{}, fmt.Errorf("%w: lease renewal needs 8 transaction operations; configured limit is %d", ErrEtcdTxnTooLarge, store.operationLimit())
+	const minimumClientOps = 8
+	if store.operationLimit() < minimumClientOps {
+		return AssignmentRecord{}, fmt.Errorf("%w: lease renewal needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
 	}
 	transition := etcdAssignmentTransition{kind: etcdTransitionRunning, assignmentID: assignmentID, nodeID: nodeID, fingerprint: fingerprint, fencingEpoch: fencingEpoch}
 	for attempt := 0; attempt < maxEtcdAssignmentCAS; attempt++ {

@@ -8,6 +8,41 @@ import (
 	"time"
 )
 
+func TestEtcdAssignmentCancelAtExactGuardedOperationBound(t *testing.T) {
+	ctx := context.Background()
+	sqlite, _ := openTestStore(t)
+	atom, node, heartbeat := createAssignmentTestFixture(t, sqlite, "exact-cancel-bound")
+	fake := newMemoryEtcdAssignmentStore(100, 1<<20)
+	seedMemoryEtcdAssignmentState(t, fake, sqlite, atom, node)
+	fingerprintKey, _ := etcdKey("node-fingerprints", testFingerprint)
+	fingerprintValue, _ := encodeEtcdValue("node_fingerprint_index", etcdNodeFingerprintIndex{NodeID: node.ID})
+	fake.seed(fingerprintKey, fingerprintValue)
+	backend := memoryEtcdAssignmentBackend{store: fake}
+	heartbeat.Capacity.CPUMilli = 1000
+	heartbeat.Capacity.MemoryBytes = 1 << 30
+	updatedNode, err := backend.RecordNodeHeartbeat(ctx, node.ID, testFingerprint, heartbeat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := createAgentProtocolAssignments(t, backend, atom, updatedNode)
+	fake.maxOps = 9 // eight cancellation operations plus the readiness compare
+	cancelled, err := backend.CancelProposedAssignment(ctx, "operator", items[0].ID, items[0].FencingEpoch)
+	if err != nil || cancelled.State != AssignmentStopped {
+		t.Fatalf("cancel at exact guarded bound=%#v err=%v", cancelled, err)
+	}
+}
+
+func TestEtcdAssignmentLifecycleRejectsInsufficientBoundBeforeRead(t *testing.T) {
+	fake := newMemoryEtcdAssignmentStore(8, 1<<20) // cancel needs 8 application ops plus guard
+	_, err := transitionEtcdAssignment(context.Background(), fake, etcdAssignmentTransition{kind: etcdTransitionCancel, actorID: "operator", assignmentID: "assignment-bound", fencingEpoch: 1})
+	if !errors.Is(err, ErrEtcdTxnTooLarge) {
+		t.Fatalf("cancel with insufficient guarded bound err=%v", err)
+	}
+	if fake.getCalls != 0 || fake.transactionCalls != 0 {
+		t.Fatalf("under-bound cancel made reads=%d writes=%d", fake.getCalls, fake.transactionCalls)
+	}
+}
+
 func (b memoryEtcdAssignmentBackend) CancelProposedAssignment(ctx context.Context, actorID, id string, epoch int64) (AssignmentRecord, error) {
 	return transitionEtcdAssignment(ctx, b.store, etcdAssignmentTransition{kind: etcdTransitionCancel, actorID: actorID, assignmentID: id, fencingEpoch: epoch})
 }

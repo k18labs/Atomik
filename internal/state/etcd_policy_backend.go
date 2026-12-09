@@ -41,10 +41,12 @@ type etcdPolicyDecisionStore interface {
 }
 
 func (s *EtcdStore) operationLimit() int {
-	if s == nil {
+	// Return the caller-visible operation budget after reserving one compare
+	// slot for the migration readiness fence added by EtcdStore.Transact.
+	if s == nil || s.maxTxnOps <= 1 {
 		return 0
 	}
-	return s.maxTxnOps
+	return s.maxTxnOps - 1
 }
 
 // AppendPolicyDecision records a redacted policy result as an append-only
@@ -86,8 +88,9 @@ func appendEtcdPolicyDecision(ctx context.Context, store etcdPolicyDecisionStore
 	if err != nil {
 		return PolicyDecision{}, err
 	}
-	if store.operationLimit() < 6 {
-		return PolicyDecision{}, fmt.Errorf("%w: policy append requires six bounded transaction operations", ErrEtcdTxnTooLarge)
+	const minimumClientOps = 6
+	if store.operationLimit() < minimumClientOps {
+		return PolicyDecision{}, fmt.Errorf("%w: policy append needs %d application operations plus the migration guard; available application-operation limit is %d", ErrEtcdTxnTooLarge, minimumClientOps, store.operationLimit())
 	}
 
 	for attempt := 0; attempt < maxPolicyDecisionCASAttempts; attempt++ {

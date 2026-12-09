@@ -184,7 +184,7 @@ func TestEtcdAgentRecoveryDecisionConcurrentRetriesAppendOnce(t *testing.T) {
 }
 
 func TestEtcdAgentRecoveryDecisionRejectsInsufficientTransactionBound(t *testing.T) {
-	store := newMemoryEtcdRecoveryDecisionStore(6)
+	store := newMemoryEtcdRecoveryDecisionStore(7)
 	nodeID := "node-small-bound"
 	fingerprint := nodeFingerprint("recovery", "bound")
 	if err := store.registerApprovedNode(nodeID, fingerprint); err != nil {
@@ -195,6 +195,25 @@ func TestEtcdAgentRecoveryDecisionRejectsInsufficientTransactionBound(t *testing
 	}
 	if store.transactionCalls != 0 {
 		t.Fatalf("insufficient operation bound reached transaction %d times", store.transactionCalls)
+	}
+	if store.getCalls != 0 {
+		t.Fatalf("insufficient operation bound made %d reads before rejection", store.getCalls)
+	}
+}
+
+func TestEtcdAgentRecoveryDecisionAppendAtExactGuardedOperationBound(t *testing.T) {
+	store := newMemoryEtcdRecoveryDecisionStore(8) // seven append operations plus readiness compare
+	nodeID := "node-exact-bound"
+	fingerprint := nodeFingerprint("recovery", "exact-bound")
+	if err := store.registerApprovedNode(nodeID, fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := recordEtcdAgentRecoveryDecision(context.Background(), store, nodeID, fingerprint, "assignment-exact", 1, AgentRecoveryDecisionAdopted, AgentRecoveryReasonRuntimeIdentityVerified)
+	if err != nil {
+		t.Fatalf("append at exact guarded bound: %v", err)
+	}
+	if decision.ID == "" || store.transactionCalls != 1 {
+		t.Fatalf("exact-bound decision=%#v transaction calls=%d", decision, store.transactionCalls)
 	}
 }
 
@@ -209,6 +228,7 @@ type memoryEtcdRecoveryDecisionStore struct {
 	values                                  map[string]memoryEtcdRecoveryKV
 	revision                                int64
 	maxOps                                  int
+	getCalls                                int
 	transactionCalls                        int
 	commitThenLoseResponse                  bool
 	revokeNodeBeforeTransaction             bool
@@ -220,7 +240,12 @@ func newMemoryEtcdRecoveryDecisionStore(maxOps int) *memoryEtcdRecoveryDecisionS
 	return &memoryEtcdRecoveryDecisionStore{values: make(map[string]memoryEtcdRecoveryKV), maxOps: maxOps}
 }
 
-func (s *memoryEtcdRecoveryDecisionStore) operationLimit() int { return s.maxOps }
+func (s *memoryEtcdRecoveryDecisionStore) operationLimit() int {
+	if s.maxOps <= 1 {
+		return 0
+	}
+	return s.maxOps - 1
+}
 
 func (s *memoryEtcdRecoveryDecisionStore) registerApprovedNode(nodeID, fingerprint string) error {
 	key, err := etcdKey("nodes", nodeID)
@@ -241,16 +266,18 @@ func (s *memoryEtcdRecoveryDecisionStore) registerApprovedNode(nodeID, fingerpri
 func (s *memoryEtcdRecoveryDecisionStore) Get(_ context.Context, key string) ([]byte, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.getCalls++
 	item, ok := s.values[key]
 	return append([]byte(nil), item.value...), item.mod, ok, nil
 }
 
 func (s *memoryEtcdRecoveryDecisionStore) GetMany(_ context.Context, keys ...string) (map[string]EtcdKV, int64, error) {
-	if len(keys) == 0 || len(keys) > maxEtcdReadKeys || len(keys) > s.maxOps {
+	if len(keys) == 0 || len(keys) > maxEtcdReadDataKeys || len(keys)+1 > s.maxOps {
 		return nil, 0, ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.getCalls++
 	result := make(map[string]EtcdKV, len(keys))
 	for _, key := range keys {
 		if item, ok := s.values[key]; ok {
@@ -261,7 +288,7 @@ func (s *memoryEtcdRecoveryDecisionStore) GetMany(_ context.Context, keys ...str
 }
 
 func (s *memoryEtcdRecoveryDecisionStore) Transact(_ context.Context, transaction EtcdTransaction) (bool, error) {
-	if len(transaction.If)+len(transaction.Then) > s.maxOps {
+	if len(transaction.If)+len(transaction.Then)+1 > s.maxOps {
 		return false, ErrEtcdTxnTooLarge
 	}
 	s.mu.Lock()

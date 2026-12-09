@@ -112,6 +112,105 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		t.Fatalf("fixture reports %d etcd members; a real quorum test needs at least 3", len(members.Members))
 	}
 
+	t.Run("migration readiness fences normal reads and writes", func(t *testing.T) {
+		collection := etcdIntegrationCollection(t)
+		key, err := etcdKey(collection, "guarded")
+		if err != nil {
+			t.Fatal(err)
+		}
+		markerKey := etcdMigrationMarkerKey()
+		started, err := store.migrationSetMarker(ctx, 0, false, etcdMigrationMarker{Version: 1, State: "importing"})
+		if err != nil || !started {
+			t.Fatalf("enter importing succeeded=%v err=%v", started, err)
+		}
+		defer func() {
+			_, currentRevision, exists, getErr := store.migrationGet(context.Background(), markerKey)
+			if getErr == nil && exists {
+				_, _ = store.migrationTransact(context.Background(), EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(markerKey), "=", currentRevision)}, Then: []EtcdMutation{{Key: markerKey, Delete: true}}})
+			}
+		}()
+		_, importingRevision, exists, err := store.migrationGet(ctx, markerKey)
+		if err != nil || !exists {
+			t.Fatalf("read importer marker exists=%v err=%v", exists, err)
+		}
+		if _, _, _, err := store.Get(ctx, key); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("Get while importing err=%v", err)
+		}
+		if _, _, err := store.GetMany(ctx, key); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("GetMany while importing err=%v", err)
+		}
+		if _, _, _, err := store.List(ctx, etcdKeyPrefix+"migration-test/", "", 0, 1); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("List while importing err=%v", err)
+		}
+		if _, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("blocked")}}}); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("Transact while importing err=%v", err)
+		}
+		ready := etcdMigrationMarker{Version: 1, State: "ready"}
+		updated, err := store.migrationSetMarker(ctx, importingRevision, true, ready)
+		if err != nil || !updated {
+			t.Fatalf("leave importing succeeded=%v err=%v", updated, err)
+		}
+		if _, _, exists, err := store.Get(ctx, key); err != nil || exists {
+			t.Fatalf("Get once ready exists=%v err=%v", exists, err)
+		}
+		if ok, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("ready")}}}); err != nil || !ok {
+			t.Fatalf("normal write after ready succeeded=%v err=%v", ok, err)
+		}
+		// A transaction holding the previous implicit-ready compare cannot commit
+		// after the maintenance marker changes.
+		readyBytes, readyRevision, readyExists, err := store.migrationGet(ctx, markerKey)
+		if err != nil || !readyExists {
+			t.Fatalf("read ready marker exists=%v err=%v", readyExists, err)
+		}
+		staleReady, err := migrationReadyCompare(readyBytes, true, readyRevision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix, err := etcdCollectionPrefix(collection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, oldListRevision, _, err := store.List(ctx, prefix, "", 0, 1)
+		if err != nil {
+			t.Fatalf("capture old list revision: %v", err)
+		}
+		if _, err := store.migrationSetMarker(ctx, readyRevision, true, etcdMigrationMarker{Version: 1, State: "importing"}); err != nil {
+			t.Fatal(err)
+		}
+		_, importingRevision2, _, err := store.migrationGet(ctx, markerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.migrationSetMarker(ctx, importingRevision2, true, ready); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.migrationSetMarker(ctx, readyRevision, true, etcdMigrationMarker{Version: 1, State: "importing"}); ok || !errors.Is(err, ErrEtcdCompareFailed) {
+			t.Fatalf("stale importer marker transition succeeded=%v err=%v", ok, err)
+		}
+		if ok, err := store.migrationTransact(ctx, EtcdTransaction{If: []clientv3.Cmp{staleReady, clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("should-not-write")}}}); ok || !errors.Is(err, ErrEtcdCompareFailed) {
+			t.Fatalf("stale ready→importing→ready guard succeeded=%v err=%v", ok, err)
+		}
+		_, readyRevision2, _, err := store.migrationGet(ctx, markerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.migrationSetMarker(ctx, readyRevision2, true, etcdMigrationMarker{Version: 1, State: "importing"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := store.List(ctx, prefix, "", oldListRevision, 1); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("historical List while currently importing err=%v", err)
+		}
+		_, importingRevisionAgain, _, err := store.migrationGet(ctx, markerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = store.migrationTransact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(markerKey), "=", importingRevisionAgain)}, Then: []EtcdMutation{{Key: markerKey, Delete: true}}})
+		if value, _, _, err := store.migrationGet(ctx, key); err != nil || string(value) != "ready" {
+			t.Fatalf("stale guard changed data to %q err=%v", value, err)
+		}
+		etcdIntegrationCleanup(t, ctx, store, []string{key})
+	})
+
 	t.Run("atom revision backend conformance", func(t *testing.T) {
 		backend, err := NewEtcdAtomBackend(store)
 		if err != nil {
