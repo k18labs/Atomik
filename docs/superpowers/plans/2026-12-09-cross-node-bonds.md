@@ -1,0 +1,199 @@
+# Cross-Node Linux Bonds Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` to execute this plan task-by-task and review each deliverable.
+
+**Goal:** Enforce and discover cross-node Bonds for native Linux workloads using WireGuard, isolated network namespaces, nftables, and assignment-fenced endpoint state.
+
+**Architecture:** Add a versioned Bond provider and endpoint catalog to the existing authenticated distributed-agent control plane. Agents exchange public WireGuard configuration and ready endpoint snapshots over enrolled-node mTLS; each agent installs a per-workload network namespace and default-deny policy before launching the pinned native executable. Endpoints are published only after configured health checks pass and are withdrawn before stop; exact assignment epochs govern recovery and cleanup.
+
+**Tech Stack:** Go 1.27.4, SQLite and Etcd state backends, existing node mTLS API, Linux network namespaces, WireGuard (`golang.zx2c4.com/wireguard/wgctrl` at `v0.0.0-20241231184526-a9ab2273dd10`), rtnetlink (`github.com/vishvananda/netlink v1.3.1`), nftables (`github.com/google/nftables v0.3.0`), DNS (`github.com/miekg/dns v1.1.74`).
+
+**Spec:** `docs/superpowers/specs/2026-12-09-cross-node-bonds-design.md`
+
+## Global Constraints
+
+- Change Atomik only; preserve Apache-2.0.
+- Support native Linux amd64 and arm64 only in the first version.
+- Require operator-configured reachable underlay addresses and non-overlapping overlay CIDRs; never infer routability from a control-plane connection.
+- Generate and retain private keys locally; exchange public keys only over authenticated enrolled-node control.
+- Use `namespace/name` service identity. Accept TCP and UDP with non-zero uint16 ports.
+- Install namespace and policy before exec; default deny; do not mutate global host firewall policy.
+- Bind overlay, endpoint, namespace, and policy state to node identity and atom/generation/replica/assignment/fencing epoch.
+- Never release capacity on lease expiry alone; confirm process exit and exact-epoch cleanup first.
+- Keep OCI, WASI, Windows, public ingress, unrestricted egress, and unsupported modes fail-closed.
+
+## Review Focus
+
+1. **Stale epoch cleanup:** prove a delayed stop cannot remove a newer peer, IP, route, DNS record, or nftables rule.
+2. **Pre-exec traffic window:** prove no user executable runs before namespace and default-deny policy verification.
+3. **Agent privilege inheritance:** prove workload children cannot administer the host network or escape into the host network namespace.
+4. **Partition and recovery:** prove lease expiry, daemon restart, and ambiguous process identity never release an endpoint while the old process may still send traffic.
+5. **Snapshot authorization:** prove agents receive only authenticated, monotonic peer and endpoint views and DNS never exposes unauthorized endpoints.
+
+---
+
+### Task 1: Define network configuration and typed provider contracts
+
+**Files:**
+- Modify: `internal/domain/types.go`
+- Modify: `internal/config/config.go`
+- Modify: `internal/config/config_test.go`
+- Create: `internal/network/provider.go`
+- Create: `internal/network/provider_test.go`
+- Modify: `internal/admission/admission.go`
+- Modify: `internal/admission/admission_test.go`
+
+**Interfaces:**
+- `ProviderCapabilities` reports provider version, Linux architectures, protocols, and required host privileges; it does not assert per-assignment enforcement.
+- `AssignmentIdentity` contains atom ID, generation, replica, assignment ID, and fencing epoch.
+- `InstallRequest` contains the immutable Atom spec, assignment identity, node identity, local endpoint, authorized destination endpoints, and a monotonic network-view version.
+- `Evidence` contains provider version, assignment identity, namespace inode, workload/overlay addresses, policy digest, view version, and verification time.
+- `Provider` exposes `Prepare`, `Install`, `Verify`, `Recover`, `Withdraw`, and `Remove` with contexts and typed evidence/errors.
+
+- [ ] Add failing tests for malformed underlay address, invalid/overlapping overlay CIDR, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
+- [ ] Run `go test ./internal/config ./internal/admission ./internal/network` and confirm each new test fails for the intended missing contract.
+- [ ] Add TOML configuration for operator-supplied underlay address, UDP listen port, overlay allocation, and private state directory; validate bounds and reject absent required settings when Bonds are enabled.
+- [ ] Add typed versioned provider and evidence models with strict identity validation and canonical policy digest computation.
+- [ ] Run the focused tests and `go test ./internal/config ./internal/admission ./internal/network`.
+
+### Task 2: Persist node peer and workload endpoint state in both backends
+
+**Files:**
+- Modify: `internal/state/nodes.go`
+- Modify: `internal/state/assignments.go`
+- Modify: `internal/state/backend.go`
+- Modify: `internal/state/etcd_node_backend.go`
+- Modify: `internal/state/etcd_assignment_agent_backend.go`
+- Create: `internal/state/network_backend.go`
+- Create: `internal/state/network_backend_test.go`
+- Modify: `internal/state/store.go` (SQLite schema version and migrations)
+- Modify: relevant SQLite/Etcd backend conformance tests and snapshot migration files
+
+**Interfaces:**
+- `PublishNodeOverlay(ctx, nodeID, certificateFingerprint, expectedVersion, overlay NodeOverlay) (NodeOverlay, error)` accepts only an enrolled node's authenticated heartbeat identity and advances its monotonic version.
+- `PublishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity AssignmentIdentity, expectedVersion, endpoint EndpointRecord) (EndpointRecord, error)` is idempotent for the same epoch and rejects stale epochs.
+- `WithdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity AssignmentIdentity) error` withdraws only the exact current assignment epoch.
+- `ListBondNetworkView(ctx, nodeID, atomID, generation) (NetworkView, error)` returns only peers and ready endpoints authorized for that source Atom's Bonds.
+
+- [ ] Add shared backend conformance tests for unauthorized node, stale version, stale fencing epoch, duplicate publish, endpoint withdrawal, and authorization filtering.
+- [ ] Verify RED against SQLite and Etcd implementations.
+- [ ] Add versioned records and atomic compare-and-set transactions to SQLite and Etcd; preserve snapshot/restore and migration validation.
+- [ ] Run `go test ./internal/state` and Etcd integration conformance for the new methods.
+
+### Task 3: Add authenticated agent API for network views and readiness
+
+**Files:**
+- Modify: `internal/agent/assignment_handler.go`
+- Modify: `internal/agent/assignment_client.go`
+- Modify: `internal/agent/client.go`
+- Modify: `internal/api/server.go`
+- Modify: `internal/api/server_test.go`
+- Modify: `internal/agent/assignments_test.go`
+- Modify: `cmd/atomikd/agent_mode.go`
+
+**Interfaces:**
+- `GetBondNetworkView(ctx, nodeID, atomID, generation) (NetworkView, error)` uses the existing node mTLS identity and returns a versioned, authorization-filtered view.
+- `PublishBondEndpoint(ctx, nodeID, identity, evidence, health) error` validates certificate/node binding, assignment epoch, provider version, evidence digest, and health state.
+- Assignment envelopes carry the network-view version needed to reject stale snapshots; no private key is ever serialized.
+
+- [ ] Add tests proving unregistered, revoked, wrong-certificate, stale-epoch, wrong-source, and non-monotonic view requests are rejected.
+- [ ] Run focused API/agent tests and observe expected failures.
+- [ ] Implement handlers/client serialization using existing mutual TLS and node authorization middleware; ensure logs omit public/private key material and endpoint secrets.
+- [ ] Run `go test ./internal/api ./internal/agent` and Etcd-backed agent integration tests.
+
+### Task 4: Implement Linux WireGuard, namespace, veth, nftables, and DNS primitives
+
+**Files:**
+- Create: `internal/network/linux/provider_linux.go`
+- Create: `internal/network/linux/wireguard_linux.go`
+- Create: `internal/network/linux/namespace_linux.go`
+- Create: `internal/network/linux/firewall_linux.go`
+- Create: `internal/network/linux/dns_linux.go`
+- Create: corresponding unit and privileged Linux integration tests
+- Modify: `go.mod`, `go.sum`
+
+**Interfaces:**
+- `NewLinuxProvider(Config, StateStore, KernelOps) (*Provider, error)` validates host configuration and supports injectable kernel operations.
+- `(*Provider).Prepare(ctx, InstallRequest) (PreparedNetwork, error)` reserves deterministic, non-reused assignment addresses and records intent before changes.
+- `(*Provider).Install(ctx, PreparedNetwork) (Evidence, error)` installs WireGuard peers, per-assignment namespace/veth, routes, DNS authorization, and Atomik-owned nftables policy, then reads kernel state back before returning evidence.
+- `(*Provider).Remove(ctx, AssignmentIdentity, Evidence) error` deletes only kernel objects whose ownership metadata and fencing epoch match the evidence.
+
+- [ ] Test input-to-kernel conversion with fake `KernelOps`: deterministic interface names, no shell or raw manifest strings, TCP/UDP/port ranges, exact source/destination sets, default drop, same-node and cross-node routes.
+- [ ] Test failure rollback at each install step and prove rollback does not remove resources owned by another epoch.
+- [ ] Implement real kernel operations with the pinned Go modules in the Tech Stack; use no global chain flush and no subprocess shell.
+- [ ] Add Linux privileged tests gated by `ATOMIK_NETWORK_INTEGRATION=1` that create two local WireGuard peers and namespaces, verify allowed ports, denied ports, endpoint DNS answers, and cleanup.
+- [ ] Run focused unit tests and privileged tests on native Linux amd64 and arm64; skip with an explicit reason only when the host lacks required kernel support.
+
+### Task 5: Add a pre-exec namespace launcher without weakening native identity
+
+**Files:**
+- Modify: `internal/runtime/native/runtime.go`
+- Modify: `internal/runtime/native/process_linux.go`
+- Modify: `internal/runtime/native/recovery_linux.go`
+- Modify: `internal/runtime/native/recovery.go`
+- Create: internal launcher and recovery tests
+- Modify: `cmd/atomikd/main.go` or release packaging if a helper executable is required
+
+**Interfaces:**
+- Add `StartOwnedInNetwork(ctx, prepared, owner, launch NetworkLaunch) (Handle, error)` while keeping existing non-network starts unchanged.
+- `NetworkLaunch` carries only a provider-prepared namespace handle/path and verified privilege-drop settings; it cannot accept arbitrary user commands.
+- Linux `SysProcAttr` construction merges `Setpgid`, `CLONE_NEWNET`, existing cgroup-v2 `UseCgroupFD`, and process identity settings instead of replacing them.
+
+- [ ] Add failing tests for namespace creation before executable entry, signed FD pinning, cgroup + netns combinations, child capability removal, launcher handshake cancellation, and recovery metadata matching.
+- [ ] Verify tests fail before implementation and pass afterward.
+- [ ] Implement a bounded, authenticated parent/launcher handshake so the workload remains blocked until provider verification succeeds; execute the verified artifact descriptor in the same PID/process group.
+- [ ] Persist namespace inode and provider evidence in recovery state; reject ambiguous adoption and refuse unsafe signal/cleanup fallbacks.
+- [ ] Run `go test ./internal/runtime/native` including Linux recovery and cgroup tests.
+
+### Task 6: Reconcile endpoints, health, DNS views, and cleanup in the agent
+
+**Files:**
+- Modify: `internal/agent/assignment_worker.go`
+- Modify: `internal/agent/assignment_worker_test.go`
+- Modify: `internal/agent/stop_confirmation_journal.go`
+- Modify: `internal/agent/stop_confirmation_journal_test.go`
+- Modify: `cmd/atomikd/agent_mode.go`
+
+**Interfaces:**
+- `AssignmentWorker` receives a `network.Provider` and authenticated network-control client.
+- `managedAssignment` persists provider evidence and endpoint publication version with its assignment epoch.
+- `startProposal` installs/verifies networking before invoking `StartOwnedInNetwork`; readiness publication follows process and configured health checks.
+- Stop flow withdraws endpoints before process termination, confirms exit, removes exact-epoch networking, then acknowledges stop and releases reservation.
+
+- [ ] Add failing tests for no-exec-before-network-ready, health-gated endpoint publication, lease expiry, control-plane loss, endpoint withdrawal, exact-epoch cleanup, and provider recovery after worker restart.
+- [ ] Implement endpoint publication and renewal; keep existing firewall restrictions active while process exit is uncertain.
+- [ ] Implement configured `HealthCheck` evaluation for distributed native assignments; without a configured probe use identity-checked process liveness.
+- [ ] Ensure missing destinations remain pending/retryable and unsupported runtime/provider conditions never launch.
+- [ ] Run `go test ./internal/agent` and agent assignment integration tests.
+
+### Task 7: Make scheduling and controller readiness Bond-aware
+
+**Files:**
+- Modify: `internal/scheduler/scheduler.go`
+- Modify: `internal/scheduler/scheduler_test.go`
+- Modify: `internal/controller/controller.go`
+- Modify: `internal/controller/controller_test.go`
+- Modify: `internal/admission/admission.go`
+
+- [ ] Add failing tests for unresolved destinations, cross-namespace identity, destination readiness changes, rolling replacement overlap, and required provider/host-configuration gaps.
+- [ ] Keep unresolved required destinations pending with a stable condition/reason; do not create a partial endpoint policy or consume placement reservation before a destination is routable.
+- [ ] Filter candidate nodes to Linux-native Bond-capable agents with valid underlay/overlay configuration and authenticated current peer state.
+- [ ] Ensure readiness requires both provider evidence and configured workload health; any drift withdraws endpoint advertisement before new traffic is permitted.
+- [ ] Run `go test ./internal/scheduler ./internal/controller ./internal/admission`.
+
+### Task 8: Add cross-node failure tests, CI gates, documentation, and operational setup
+
+**Files:**
+- Create: `internal/network` end-to-end Linux integration suite
+- Modify: `.github/workflows/ci.yml`
+- Modify: `DESIGN.md`
+- Modify: `README.md`
+- Create: `docs/runbooks/linux-bond-provider.md`
+- Modify: `docs/adr/0002-artifact-trust-and-bond-enforcement.md`
+
+- [ ] Add end-to-end tests for node-key rotation, stale agent cleanup, tunnel loss, quorum/Etcd outage, restart recovery, endpoint withdrawal, and policy drift.
+- [ ] Add privileged Linux CI jobs for amd64 and arm64 which verify actual WireGuard, namespace, DNS, and nftables behavior; keep ordinary unprivileged jobs independent.
+- [ ] Update ADR 0002 to record the approved Linux provider and keep vNET unchanged.
+- [ ] Document required privileges, kernel support, underlay port/address, overlay CIDR uniqueness, key-file permissions/rotation, troubleshooting, failure reasons, and unsupported runtimes.
+- [ ] Run `gofmt`, `go vet ./...`, `go test -race ./...`, `go build ./...`, Linux cross-builds, Etcd integration suite, and privileged network integration on both native architectures.
+- [ ] Update the platform plan and implementation docs with measured behavior and explicit remaining production gates; commit and push Atomik changes, then verify GitHub Actions and CodeQL.
