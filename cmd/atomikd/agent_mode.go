@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	agentruntime "github.com/k18labs/atomik/internal/agent"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+func runAgent(args []string) error {
+	flags := flag.NewFlagSet("atomikd agent", flag.ContinueOnError)
+	serverURL := flags.String("server", "", "HTTPS URL of the Atomik mTLS agent listener")
+	nodeID := flags.String("node-id", "", "administrator-enrolled node ID")
+	clientCert := flags.String("tls-cert", "", "agent client certificate")
+	clientKey := flags.String("tls-key", "", "agent client private key")
+	serverCA := flags.String("server-ca", "", "CA bundle used to verify the Atomik server")
+	interval := flags.Duration("heartbeat-interval", 10*time.Second, "node heartbeat interval (1s-5m)")
+	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	}
+	if *interval < time.Second || *interval > 5*time.Minute {
+		return fmt.Errorf("heartbeat-interval must be between 1s and 5m")
+	}
+	if !validAgentLabel(*nodeID, 128) {
+		return errors.New("node-id must contain 1..128 lowercase letters, digits, '.', '_' or '-'")
+	}
+	if err := validateAgentListenerOptions("configured", *clientCert, *clientKey, *serverCA); err != nil {
+		return err
+	}
+	client, err := agentruntime.NewClient(*serverURL, *clientCert, *clientKey, *serverCA)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+	for {
+		heartbeat, heartbeatErr := localAgentHeartbeat(*failureDomain)
+		if heartbeatErr != nil {
+			slog.Warn("agent capacity refresh failed", "node_id", *nodeID, "error", heartbeatErr)
+		} else if err := client.SendHeartbeat(ctx, *nodeID, heartbeat); err != nil {
+			slog.Warn("agent heartbeat failed", "node_id", *nodeID, "error", err)
+		} else {
+			slog.Debug("agent heartbeat accepted", "node_id", *nodeID)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func localAgentHeartbeat(failureDomain string) (state.NodeHeartbeat, error) {
+	memInfo, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return state.NodeHeartbeat{}, fmt.Errorf("read Linux memory capacity: %w", err)
+	}
+	return buildLocalAgentHeartbeat(runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), memInfo, failureDomain)
+}
+
+func buildLocalAgentHeartbeat(osName, architecture string, cpuCount int, memInfo []byte, failureDomain string) (state.NodeHeartbeat, error) {
+	if osName != "linux" || (architecture != "amd64" && architecture != "arm64") {
+		return state.NodeHeartbeat{}, fmt.Errorf("agent workload execution supports Linux amd64 and arm64 only")
+	}
+	if cpuCount < 1 || int64(cpuCount) > 1_000_000 {
+		return state.NodeHeartbeat{}, fmt.Errorf("invalid local CPU capacity")
+	}
+	if failureDomain != "" && !validAgentLabel(failureDomain, 128) {
+		return state.NodeHeartbeat{}, fmt.Errorf("failure-domain must be a bounded lowercase label")
+	}
+	memory, err := parseAgentAvailableMemory(memInfo)
+	if err != nil {
+		return state.NodeHeartbeat{}, err
+	}
+	return state.NodeHeartbeat{
+		OS: osName, Architecture: architecture,
+		Capacity: state.NodeCapacity{CPUMilli: int64(cpuCount) * 1000, MemoryBytes: memory, PIDs: 4096},
+		Runtimes: []string{"native"}, FailureDomain: failureDomain,
+		Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}},
+	}, nil
+}
+
+func parseAgentAvailableMemory(memInfo []byte) (int64, error) {
+	for _, line := range strings.Split(string(memInfo), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "MemAvailable:" || fields[2] != "kB" {
+			continue
+		}
+		kib, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kib <= 0 || kib > (1<<60)/1024 {
+			return 0, fmt.Errorf("invalid MemAvailable in /proc/meminfo")
+		}
+		return kib * 1024, nil
+	}
+	return 0, fmt.Errorf("MemAvailable is missing from /proc/meminfo")
+}
+
+func validAgentLabel(value string, max int) bool {
+	if len(value) == 0 || len(value) > max || value != strings.ToLower(value) || !(value[0] >= 'a' && value[0] <= 'z' || value[0] >= '0' && value[0] <= '9') {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("._-", c)) {
+			return false
+		}
+	}
+	return true
+}

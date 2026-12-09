@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 4
+const schemaVersion = 6
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -220,6 +220,42 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if current < schemaVersion {
+		if current < 5 {
+			if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS enrolled_nodes (
+				id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 128),
+				certificate_fingerprint TEXT NOT NULL UNIQUE CHECK (length(certificate_fingerprint) = 64),
+				status TEXT NOT NULL CHECK (status IN ('approved','revoked')),
+				registered_at TEXT NOT NULL,
+				revoked_at TEXT NOT NULL DEFAULT '',
+				info_json BLOB NOT NULL,
+				heartbeat_at TEXT NOT NULL DEFAULT '',
+				heartbeat_json BLOB NOT NULL DEFAULT '{}'
+			)`); err != nil {
+				return fmt.Errorf("create enrolled node schema: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS enrolled_nodes_status_id ON enrolled_nodes(status,id)`); err != nil {
+				return fmt.Errorf("index enrolled nodes: %w", err)
+			}
+		}
+		if current < 6 {
+			for _, q := range []string{
+				`CREATE TABLE IF NOT EXISTS node_admin_events (
+					sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					occurred_at TEXT NOT NULL,
+					actor_id TEXT NOT NULL CHECK (length(actor_id) BETWEEN 1 AND 128),
+					action TEXT NOT NULL CHECK (action IN ('enroll','revoke')),
+					node_id TEXT NOT NULL CHECK (length(node_id) BETWEEN 1 AND 128)
+				)`,
+				`CREATE INDEX IF NOT EXISTS node_admin_events_sequence ON node_admin_events(sequence DESC)`,
+				`CREATE TRIGGER IF NOT EXISTS node_admin_events_no_update BEFORE UPDATE ON node_admin_events BEGIN SELECT RAISE(ABORT, 'node admin events are append-only'); END`,
+				`CREATE TRIGGER IF NOT EXISTS node_admin_events_no_delete BEFORE DELETE ON node_admin_events BEGIN SELECT RAISE(ABORT, 'node admin events are append-only'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("create node admin audit schema: %w", err)
+				}
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, schemaVersion, timestamp(time.Now())); err != nil {
 			return fmt.Errorf("record schema version: %w", err)
 		}

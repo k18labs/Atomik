@@ -34,6 +34,12 @@ type Store interface {
 	ListAuditEvents(context.Context, string, int, int) ([]state.AuditEvent, error)
 	AppendPolicyDecision(context.Context, string, string, string, string) (state.PolicyDecision, error)
 	ListPolicyDecisions(context.Context, int, int) ([]state.PolicyDecision, error)
+	ListNodeAdminEvents(context.Context, int, int) ([]state.NodeAdminEvent, error)
+	RegisterNodeAudited(context.Context, string, state.NodeRegistration) (state.NodeRecord, error)
+	RecordNodeHeartbeat(context.Context, string, string, state.NodeHeartbeat) (state.NodeRecord, error)
+	RevokeNodeAudited(context.Context, string, string) error
+	GetNode(context.Context, string) (state.NodeRecord, error)
+	ListNodes(context.Context) ([]state.NodeRecord, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
@@ -293,26 +299,23 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
+				"agent_enrollment": true,
 			},
 		})
 	case path == "/v1/audit":
 		s.listAuditEvents(w, r)
 	case path == "/v1/policy-decisions":
 		s.listPolicyDecisions(w, r)
+	case path == "/v1/node-audit":
+		s.listNodeAdminEvents(w, r)
 	case path == "/v1/nodes":
-		id := identityFrom(r)
-		if !id.Allows("read", id.Namespace) {
-			writeError(w, http.StatusForbidden, "forbidden", "read access is not allowed")
-			return
+		if r.Method == http.MethodPost {
+			s.enrollNode(w, r)
+		} else {
+			s.listNodes(w, r)
 		}
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		items := []map[string]any{}
-		if s.localNode != nil {
-			items = append(items, s.localNode)
-		}
-		writeJSON(w, http.StatusOK, collection[map[string]any]{Items: items, Count: len(items)})
+	case strings.HasPrefix(path, "/v1/nodes/"):
+		s.nodeRoute(w, r, strings.TrimPrefix(path, "/v1/nodes/"))
 	case path == "/v1/atoms":
 		s.listAtoms(w, r)
 	case path == "/v1/deployments":
@@ -422,6 +425,31 @@ func (s *Server) listPolicyDecisions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
 }
 
+func (s *Server) listNodeAdminEvents(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if identityFrom(r).Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	items, err := s.store.ListNodeAdminEvents(r.Context(), page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
+}
+
 func (s *Server) recordPolicyDecision(w http.ResponseWriter, r *http.Request, identity auth.Identity, outcome, code, subjectID string) bool {
 	if _, err := s.store.AppendPolicyDecision(r.Context(), identity.ID, outcome, code, subjectID); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "audit_unavailable", "policy decision could not be recorded")
@@ -438,6 +466,146 @@ func admissionPolicyCode(err error) string {
 		}
 	}
 	return "policy_violation"
+}
+
+type nodeView struct {
+	ID            string                 `json:"id"`
+	Status        string                 `json:"status,omitempty"`
+	RegisteredAt  time.Time              `json:"registered_at,omitempty"`
+	RevokedAt     time.Time              `json:"revoked_at,omitempty"`
+	OS            string                 `json:"os,omitempty"`
+	Architecture  string                 `json:"architecture,omitempty"`
+	Capacity      state.NodeCapacity     `json:"capacity,omitempty"`
+	Runtimes      []string               `json:"runtimes,omitempty"`
+	Labels        map[string]string      `json:"labels,omitempty"`
+	FailureDomain string                 `json:"failure_domain,omitempty"`
+	Capabilities  state.NodeCapabilities `json:"capabilities,omitempty"`
+	LastHeartbeat time.Time              `json:"last_heartbeat,omitempty"`
+}
+
+func nodeViewOf(node state.NodeRecord) nodeView {
+	return nodeView{ID: node.ID, Status: node.Status, RegisteredAt: node.RegisteredAt, RevokedAt: node.RevokedAt,
+		OS: node.OS, Architecture: node.Architecture, Capacity: node.Capacity, Runtimes: node.Runtimes,
+		Labels: node.Labels, FailureDomain: node.FailureDomain, Capabilities: node.Capabilities, LastHeartbeat: node.LastHeartbeat}
+}
+
+func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	identity := identityFrom(r)
+	if !identity.Allows("read", identity.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "read access is not allowed")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	items := make([]nodeView, 0, len(nodes)+1)
+	if s.localNode != nil {
+		local := nodeView{}
+		if value, ok := s.localNode["id"].(string); ok {
+			local.ID = value
+		}
+		if value, ok := s.localNode["os"].(string); ok {
+			local.OS = value
+		}
+		if value, ok := s.localNode["architecture"].(string); ok {
+			local.Architecture = value
+		}
+		items = append(items, local)
+	}
+	for _, node := range nodes {
+		items = append(items, nodeViewOf(node))
+	}
+	writeJSON(w, http.StatusOK, collection[nodeView]{Items: items, Count: len(items)})
+}
+
+func (s *Server) enrollNode(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	identity := identityFrom(r)
+	if identity.Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required to enroll nodes")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	if !isJSON(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content type must be application/json")
+		return
+	}
+	if r.ContentLength > MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		return
+	}
+	r.Body = boundedRequestBody(w, r)
+	defer r.Body.Close()
+	var registration state.NodeRegistration
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&registration); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request must contain a node ID and certificate fingerprint")
+		}
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain one JSON object")
+		return
+	}
+	node, err := s.store.RegisterNodeAudited(r.Context(), identity.ID, registration)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, nodeViewOf(node))
+}
+
+func (s *Server) nodeRoute(w http.ResponseWriter, r *http.Request, suffix string) {
+	parts := strings.Split(suffix, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "revoke" || strings.Contains(parts[0], "%") || len(parts[0]) > 128 {
+		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	identity := identityFrom(r)
+	if identity.Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required to revoke nodes")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	if _, err := s.store.GetNode(r.Context(), parts[0]); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if err := s.store.RevokeNodeAudited(r.Context(), identity.ID, parts[0]); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	node, err := s.store.GetNode(r.Context(), parts[0])
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nodeViewOf(node))
 }
 
 func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {

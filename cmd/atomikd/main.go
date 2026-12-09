@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/k18labs/atomik/internal/agent"
 	"github.com/k18labs/atomik/internal/api"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
@@ -50,8 +52,11 @@ func run(args []string) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		mode, args = args[0], args[1:]
 	}
+	if mode == "agent" {
+		return runAgent(args)
+	}
 	if mode != "standalone" && mode != "server" {
-		return fmt.Errorf("mode %q is not available; supported modes: standalone, server", mode)
+		return fmt.Errorf("mode %q is not available; supported modes: standalone, server, agent", mode)
 	}
 	flags := flag.NewFlagSet("atomikd "+mode, flag.ContinueOnError)
 	dataDirDefault, err := defaultDataDir()
@@ -60,6 +65,10 @@ func run(args []string) error {
 	}
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
+	agentListen := flags.String("agent-listen", "", "optional mTLS agent heartbeat listener address")
+	agentServerCert := flags.String("agent-tls-cert", "", "server certificate for the mTLS agent listener")
+	agentServerKey := flags.String("agent-tls-key", "", "private key for the mTLS agent listener")
+	agentClientCA := flags.String("agent-client-ca", "", "CA bundle used to verify agent client certificates")
 	logLimit := flags.Int("log-limit-bytes", native.DefaultLogLimitBytes, "maximum in-memory stdout and stderr tail bytes per process stream (1-65536)")
 	logFileBytes := flags.Int64("log-file-bytes", defaultWorkloadLogFileBytes, "maximum bytes in each active and rotated stdout/stderr log file")
 	logRotations := flags.Int("log-rotations", defaultWorkloadLogRotations, "number of rotated files retained per stdout/stderr stream")
@@ -70,6 +79,9 @@ func run(args []string) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
 	}
+	if err := validateAgentListenerOptions(*agentListen, *agentServerCert, *agentServerKey, *agentClientCA); err != nil {
+		return err
+	}
 	if err := validateLogLimit(*logLimit); err != nil {
 		return err
 	}
@@ -78,7 +90,7 @@ func run(args []string) error {
 		return err
 	}
 	if !isLoopbackAddress(*listen) {
-		return errors.New("the local server only accepts loopback addresses; remote operation requires authenticated TLS agent mode, which is not available yet")
+		return errors.New("the management API only accepts loopback addresses; expose node heartbeats through --agent-listen with mutual TLS")
 	}
 	if err := os.MkdirAll(*dataDir, 0700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
@@ -108,6 +120,27 @@ func run(args []string) error {
 		return err
 	}
 	defer store.Close()
+
+	var agentListener net.Listener
+	var agentServer *http.Server
+	if *agentListen != "" {
+		tlsConfig, err := loadAgentTLSConfig(*agentServerCert, *agentServerKey, *agentClientCA)
+		if err != nil {
+			return err
+		}
+		plainListener, err := net.Listen("tcp", *agentListen)
+		if err != nil {
+			return fmt.Errorf("listen on mTLS agent address: %w", err)
+		}
+		agentListener = tls.NewListener(plainListener, tlsConfig)
+		defer agentListener.Close()
+		agentServer = &http.Server{
+			Addr: *agentListen, Handler: agent.NewHandler(store),
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+			WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+			MaxHeaderBytes: 64 << 10,
+		}
+	}
 
 	nativeRuntime := native.New(
 		native.WithLogLimit(*logLimit),
@@ -142,26 +175,39 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	controllerDone := make(chan error, 1)
 	go func() { controllerDone <- reconciler.Run(ctx) }()
-	errCh := make(chan error, 1)
+	type serveResult struct {
+		name string
+		err  error
+	}
+	errCh := make(chan serveResult, 2)
 	go func() {
 		slog.Info("local API listening", "address", listener.Addr().String(), "mode", mode)
-		errCh <- server.Serve(listener)
+		errCh <- serveResult{name: "local API", err: server.Serve(listener)}
 	}()
+	if agentServer != nil {
+		go func() {
+			slog.Info("mTLS agent API listening", "address", agentListener.Addr().String(), "mode", mode)
+			errCh <- serveResult{name: "agent API", err: agentServer.Serve(agentListener)}
+		}()
+	}
 	select {
-	case err := <-errCh:
+	case result := <-errCh:
 		stop()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownErr := shutdownServers(shutdownCtx, server, agentServer)
+		cancel()
 		controllerErr := <-controllerDone
 		runtimeErr := nativeRuntime.Close()
 		logErr := logStore.Close()
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		} else if err != nil {
-			err = fmt.Errorf("serve local API: %w", err)
+		if errors.Is(result.err, http.ErrServerClosed) {
+			result.err = nil
+		} else if result.err != nil {
+			result.err = fmt.Errorf("serve %s: %w", result.name, result.err)
 		}
-		return errors.Join(err, controllerErr, runtimeErr, logErr)
+		return errors.Join(result.err, shutdownErr, controllerErr, runtimeErr, logErr)
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		shutdownErr := server.Shutdown(shutdownCtx)
+		shutdownErr := shutdownServers(shutdownCtx, server, agentServer)
 		cancel()
 		stop()
 		controllerErr := <-controllerDone
@@ -170,14 +216,27 @@ func run(args []string) error {
 		if shutdownErr != nil {
 			shutdownErr = fmt.Errorf("graceful API shutdown: %w", shutdownErr)
 		}
-		serveErr := <-errCh
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			serveErr = nil
-		} else if serveErr != nil {
-			serveErr = fmt.Errorf("serve local API: %w", serveErr)
+		result := <-errCh
+		if errors.Is(result.err, http.ErrServerClosed) {
+			result.err = nil
+		} else if result.err != nil {
+			result.err = fmt.Errorf("serve %s: %w", result.name, result.err)
 		}
-		return errors.Join(shutdownErr, serveErr, controllerErr, runtimeErr, logErr)
+		return errors.Join(shutdownErr, result.err, controllerErr, runtimeErr, logErr)
 	}
+}
+
+func shutdownServers(ctx context.Context, servers ...*http.Server) error {
+	var errs []error
+	for _, server := range servers {
+		if server == nil {
+			continue
+		}
+		if err := server.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func defaultDataDir() (string, error) {

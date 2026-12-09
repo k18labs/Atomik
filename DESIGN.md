@@ -214,6 +214,7 @@ atomik doctor
 | Method | Resource | Purpose |
 |---|---|---|
 | GET | /v1/nodes | List authorized nodes |
+| GET | /v1/node-audit | List administrator node enrollment and revocation events |
 | GET | /v1/atoms | List workloads and status |
 | POST | /v1/deployments | Submit desired revision |
 | GET | /v1/deployments/{id} | Inspect rollout |

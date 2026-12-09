@@ -18,6 +18,7 @@ type BackupInfo struct {
 	SchemaVersion int
 	AtomCount     int64
 	RevisionCount int64
+	NodeCount     int64
 }
 
 // Backup creates a consistent SQLite snapshot at destination without closing
@@ -163,11 +164,48 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 			}
 		}
 	}
+	if result.SchemaVersion >= 5 {
+		for _, name := range []string{"enrolled_nodes", "enrolled_nodes_status_id"} {
+			objectType := "table"
+			if name != "enrolled_nodes" {
+				objectType = "index"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup node schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+	}
+	if result.SchemaVersion >= 6 {
+		for _, name := range []string{"node_admin_events", "node_admin_events_sequence", "node_admin_events_no_update", "node_admin_events_no_delete"} {
+			objectType := "table"
+			if name == "node_admin_events_sequence" {
+				objectType = "index"
+			} else if strings.HasSuffix(name, "_no_update") || strings.HasSuffix(name, "_no_delete") {
+				objectType = "trigger"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup node audit schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {
 		return result, fmt.Errorf("count backup atoms: %w", err)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM revisions`).Scan(&result.RevisionCount); err != nil {
 		return result, fmt.Errorf("count backup revisions: %w", err)
+	}
+	if result.SchemaVersion >= 5 {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM enrolled_nodes`).Scan(&result.NodeCount); err != nil {
+			return result, fmt.Errorf("count backup nodes: %w", err)
+		}
 	}
 	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {

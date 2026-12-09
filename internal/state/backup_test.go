@@ -23,6 +23,9 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if _, err := store.UpdateSpec(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.RegisterNode(ctx, testNodeRegistration()); err != nil {
+		t.Fatal(err)
+	}
 
 	path := filepath.Join(t.TempDir(), "snapshot.db")
 	if err := store.Backup(ctx, path); err != nil {
@@ -32,7 +35,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateBackup(): %v", err)
 	}
-	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 {
+	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 {
 		t.Fatalf("backup info = %#v", info)
 	}
 	backup, err := Open(path)

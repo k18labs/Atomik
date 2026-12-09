@@ -281,6 +281,9 @@ func NormalizeRoute(path string) string {
 			return "/v1/deployments/{id}/" + parts[4]
 		}
 	}
+	if len(parts) == 5 && parts[0] == "" && parts[1] == "v1" && parts[2] == "nodes" && parts[3] != "" && parts[4] == "revoke" {
+		return "/v1/nodes/{id}/revoke"
+	}
 	return "other"
 }
 

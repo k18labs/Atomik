@@ -21,16 +21,18 @@ import (
 )
 
 type fakeStore struct {
-	atoms     map[string]domain.Atom
-	revisions map[string][]domain.Revision
-	audit     []state.AuditEvent
-	policy    []state.PolicyDecision
-	nextID    int
-	pingErr   error
+	atoms      map[string]domain.Atom
+	revisions  map[string][]domain.Revision
+	audit      []state.AuditEvent
+	policy     []state.PolicyDecision
+	nodes      map[string]state.EnrolledNode
+	nodeEvents []state.NodeAdminEvent
+	nextID     int
+	pingErr    error
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{atoms: map[string]domain.Atom{}, revisions: map[string][]domain.Revision{}}
+	return &fakeStore{atoms: map[string]domain.Atom{}, revisions: map[string][]domain.Revision{}, nodes: map[string]state.EnrolledNode{}}
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
@@ -177,6 +179,88 @@ func (f *fakeStore) ListPolicyDecisions(_ context.Context, limit, offset int) ([
 		end = len(items)
 	}
 	return items[offset:end], nil
+}
+
+func (f *fakeStore) RegisterNode(_ context.Context, registration state.NodeRegistration) (state.EnrolledNode, error) {
+	if existing, ok := f.nodes[registration.ID]; ok {
+		if existing.CertificateFingerprint == registration.CertificateFingerprint {
+			return existing, nil
+		}
+		return state.EnrolledNode{}, state.ErrConflict
+	}
+	for _, existing := range f.nodes {
+		if existing.CertificateFingerprint == registration.CertificateFingerprint {
+			return state.EnrolledNode{}, state.ErrConflict
+		}
+	}
+	node := state.EnrolledNode{ID: registration.ID, CertificateFingerprint: registration.CertificateFingerprint, Status: state.NodeStatusApproved, RegisteredAt: time.Now().UTC()}
+	f.nodes[node.ID] = node
+	return node, nil
+}
+
+func (f *fakeStore) RegisterNodeAudited(ctx context.Context, actor string, registration state.NodeRegistration) (state.NodeRecord, error) {
+	node, err := f.RegisterNode(ctx, registration)
+	if err == nil {
+		f.nodeEvents = append(f.nodeEvents, state.NodeAdminEvent{ActorID: actor, Action: "enroll", NodeID: registration.ID})
+	}
+	return node, err
+}
+
+func (f *fakeStore) ListNodeAdminEvents(_ context.Context, limit, offset int) ([]state.NodeAdminEvent, error) {
+	if offset >= len(f.nodeEvents) {
+		return []state.NodeAdminEvent{}, nil
+	}
+	end := offset + limit
+	if end > len(f.nodeEvents) {
+		end = len(f.nodeEvents)
+	}
+	return append([]state.NodeAdminEvent(nil), f.nodeEvents[offset:end]...), nil
+}
+
+func (f *fakeStore) ListNodes(context.Context) ([]state.EnrolledNode, error) {
+	nodes := make([]state.EnrolledNode, 0, len(f.nodes))
+	for _, node := range f.nodes {
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
+func (f *fakeStore) GetNode(_ context.Context, id string) (state.EnrolledNode, error) {
+	node, ok := f.nodes[id]
+	if !ok {
+		return state.EnrolledNode{}, state.ErrNotFound
+	}
+	return node, nil
+}
+
+func (f *fakeStore) RevokeNode(_ context.Context, id string) error {
+	node, ok := f.nodes[id]
+	if !ok {
+		return state.ErrNotFound
+	}
+	node.Status = state.NodeStatusRevoked
+	f.nodes[id] = node
+	return nil
+}
+
+func (f *fakeStore) RevokeNodeAudited(ctx context.Context, actor, id string) error {
+	if err := f.RevokeNode(ctx, id); err != nil {
+		return err
+	}
+	f.nodeEvents = append(f.nodeEvents, state.NodeAdminEvent{ActorID: actor, Action: "revoke", NodeID: id})
+	return nil
+}
+
+func (f *fakeStore) RecordNodeHeartbeat(_ context.Context, id, fingerprint string, heartbeat state.NodeHeartbeat) (state.NodeRecord, error) {
+	node, ok := f.nodes[id]
+	if !ok || node.CertificateFingerprint != fingerprint || node.Status != state.NodeStatusApproved {
+		return state.NodeRecord{}, state.ErrNodeUnauthorized
+	}
+	node.OS, node.Architecture, node.Capacity, node.Runtimes = heartbeat.OS, heartbeat.Architecture, heartbeat.Capacity, heartbeat.Runtimes
+	node.Labels, node.FailureDomain, node.Capabilities = heartbeat.Labels, heartbeat.FailureDomain, heartbeat.Capabilities
+	node.LastHeartbeat, node.Heartbeat = time.Now().UTC(), &heartbeat
+	f.nodes[id] = node
+	return node, nil
 }
 
 func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
@@ -423,6 +507,43 @@ func TestAuditAPIAttributesCommittedDeployAndScaleWithoutPayloads(t *testing.T) 
 	}
 	if response := request(server, http.MethodGet, "/v1/policy-decisions", viewerToken, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("non-admin policy audit access status=%d, want forbidden for %s", response.Code, viewer.ID)
+	}
+}
+
+func TestNodeEnrollmentIsAdminOnlyAndCertificateFingerprintsStayPrivate(t *testing.T) {
+	server, adminToken, store := newTestServer(t, auth.RoleAdmin, "")
+	registration := state.NodeRegistration{ID: "edge-a", CertificateFingerprint: strings.Repeat("a", 64)}
+	body, err := json.Marshal(registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := request(server, http.MethodPost, "/v1/nodes", adminToken, string(body))
+	if created.Code != http.StatusCreated || strings.Contains(created.Body.String(), registration.CertificateFingerprint) {
+		t.Fatalf("enrollment status=%d body=%s", created.Code, created.Body.String())
+	}
+	viewerServer, viewerToken, _ := newTestServer(t, auth.RoleViewer, "default")
+	denied := request(viewerServer, http.MethodPost, "/v1/nodes", viewerToken, string(body))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("viewer enrollment status=%d body=%s", denied.Code, denied.Body.String())
+	}
+	listed := request(server, http.MethodGet, "/v1/nodes", adminToken, "")
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"id":"edge-a"`) || strings.Contains(listed.Body.String(), registration.CertificateFingerprint) {
+		t.Fatalf("node listing status=%d body=%s", listed.Code, listed.Body.String())
+	}
+	revoked := request(server, http.MethodPost, "/v1/nodes/edge-a/revoke", adminToken, "")
+	if revoked.Code != http.StatusOK || !strings.Contains(revoked.Body.String(), `"status":"revoked"`) {
+		t.Fatalf("node revocation status=%d body=%s", revoked.Code, revoked.Body.String())
+	}
+	if got := store.nodes["edge-a"].Status; got != state.NodeStatusRevoked {
+		t.Fatalf("stored node status=%q", got)
+	}
+	events := request(server, http.MethodGet, "/v1/node-audit", adminToken, "")
+	if events.Code != http.StatusOK || !strings.Contains(events.Body.String(), `"actor_id":"id_`) || !strings.Contains(events.Body.String(), `"action":"revoke"`) {
+		t.Fatalf("node audit status=%d body=%s", events.Code, events.Body.String())
+	}
+	viewerEvents := request(viewerServer, http.MethodGet, "/v1/node-audit", viewerToken, "")
+	if viewerEvents.Code != http.StatusForbidden {
+		t.Fatalf("viewer node audit status=%d", viewerEvents.Code)
 	}
 }
 
