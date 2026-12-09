@@ -201,7 +201,10 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 		return atom
 	}
 	sourceSpec := makeAtom("client")
-	bonds := []domain.Bond{{Source: prefix + "/client", Destination: prefix + "/web", Protocol: "tcp", Ports: []uint16{8080}}}
+	bonds := []domain.Bond{
+		{Source: prefix + "/client", Destination: prefix + "/web", Protocol: "tcp", Ports: []uint16{8080}},
+		{Source: prefix + "/client", Destination: prefix + "/stop-probe", Protocol: "tcp", Ports: []uint16{8081}},
+	}
 	workloads := []domain.Atom{sourceSpec, makeAtom("web"), makeAtom("secret")}
 	assignments := make([]AssignmentRecord, len(workloads))
 	for i, workload := range workloads {
@@ -342,15 +345,15 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 		t.Fatalf("publish isolated stop-probe endpoint: %v", err)
 	}
 	beforeStopView, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
-	if err != nil {
-		t.Fatalf("view before isolated stop request: %v", err)
+	if err != nil || len(beforeStopView.Endpoints) != 1 || beforeStopView.Endpoints[0].Endpoint.Identity.AssignmentID != stopProbe.ID {
+		t.Fatalf("view before isolated stop request=%#v err=%v; want authorized stop-probe endpoint", beforeStopView.Endpoints, err)
 	}
 	if _, err := backend.RequestAssignmentStop(ctx, "bond-admin", stopProbe.ID, stopProbe.FencingEpoch); err != nil {
 		t.Fatalf("request isolated stop-probe stop: %v", err)
 	}
 	afterStopView, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
-	if err != nil || afterStopView.Version <= beforeStopView.Version {
-		t.Fatalf("view version after isolated stop request=%d err=%v; want advance from %d", afterStopView.Version, err, beforeStopView.Version)
+	if err != nil || afterStopView.Version <= beforeStopView.Version || len(afterStopView.Endpoints) != 0 || !time.Now().UTC().Before(stopProbe.LeaseExpiresAt) {
+		t.Fatalf("view after isolated stop request=%#v version=%d err=%v; want endpoint removed with lease still valid and version advanced from %d", afterStopView.Endpoints, afterStopView.Version, err, beforeStopView.Version)
 	}
 	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(stopProbe), 1, stopProbeEndpoint); !errors.Is(err, ErrConflict) {
 		t.Fatalf("publish after isolated stop request error=%v; want ErrConflict", err)

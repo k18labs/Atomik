@@ -112,3 +112,15 @@ git diff --check
 ```
 
 The focused regression set and full `internal/state` suite passed. `git diff --check` passed. The Etcd-tagged test compiled, then skipped with output requiring `ATOMIK_ETCD_INTEGRATION_ENDPOINTS`, `ATOMIK_ETCD_INTEGRATION_CA`, `ATOMIK_ETCD_INTEGRATION_CERT`, and `ATOMIK_ETCD_INTEGRATION_KEY`. Thus Etcd pagination has unit RED/GREEN evidence, but the nested multi-page view and import behavior could not be exercised against a real quorum in this environment.
+
+## Stop-request discovery regression follow-up
+
+Added `stop-probe` to the source Atom's persisted Bond destinations. The shared backend conformance now verifies its endpoint is advertised before stop is requested, then disappears from the refreshed view after stop request while the assignment lease is still valid; publication is also rejected.
+
+```powershell
+go test ./internal/state -run TestSQLiteBondEndpointBackendConformance -count=1
+go test ./internal/state -count=1
+git diff --check
+```
+
+Focused conformance, full state suite, and diff check passed.
