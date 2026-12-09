@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1588,6 +1589,14 @@ func TestAtomPaginationMetadataAndBounds(t *testing.T) {
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_pagination"`) {
 			t.Fatalf("query %q: %d %s", query, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestPaginationRejectsValueAbovePlatformInt(t *testing.T) {
+	maxInt := uint64(^uint(0) >> 1)
+	overflow := strconv.FormatUint(maxInt+1, 10)
+	if _, err := parsePagination(httptest.NewRequest(http.MethodGet, "/?offset="+overflow, nil)); err == nil {
+		t.Fatalf("pagination accepted offset %s above platform int max", overflow)
 	}
 }
 

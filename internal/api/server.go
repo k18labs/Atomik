@@ -84,8 +84,8 @@ func parsePagination(r *http.Request) (pagination, error) {
 		if len(values) != 1 || values[0] == "" {
 			return pagination{}, fmt.Errorf("%s must appear once as a nonnegative integer", key)
 		}
-		value, err := strconv.ParseUint(values[0], 10, 64)
-		if err != nil || value > uint64(^uint(0)>>1) {
+		value, err := strconv.ParseInt(values[0], 10, strconv.IntSize)
+		if err != nil || value < 0 {
 			return pagination{}, fmt.Errorf("%s must be a nonnegative integer", key)
 		}
 		*destination = int(value)
