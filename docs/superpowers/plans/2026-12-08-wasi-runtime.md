@@ -62,4 +62,4 @@
 
 - [x] Document preview1 compatibility, host access restrictions, memory-cap scope, unavailable CPU/PID ceilings, restart interruption, and trusted-host limitation.
 - [x] Run `go test ./...`, `go test -race ./...`, `go vet ./...`, Linux AMD64/ARM64 builds, and `git diff --check`.
-- [ ] Commit and push the verified milestone; confirm GitHub CI and CodeQL.
+- [x] Commit and push the verified milestone; confirm GitHub CI and CodeQL.
