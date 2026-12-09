@@ -451,8 +451,8 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 	}
 	startKey := prefix
 	if startAfter != "" {
-		if err := validateEtcdKey(startAfter); err != nil || !strings.HasPrefix(startAfter, prefix) || strings.Contains(strings.TrimPrefix(startAfter, prefix), "/") {
-			return nil, 0, false, fmt.Errorf("%w: etcd pagination key must be an immediate child of requested prefix", ErrInvalid)
+		if !validEtcdListCursor(prefix, startAfter) {
+			return nil, 0, false, fmt.Errorf("%w: etcd pagination key must be under the requested prefix", ErrInvalid)
 		}
 		startKey = startAfter + "\x00"
 	}
@@ -514,6 +514,17 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 		snapshotRevision = response.Header.Revision
 	}
 	return values, snapshotRevision, dataResponse.More, nil
+}
+
+func validEtcdListCursor(prefix, startAfter string) bool {
+	if err := validateEtcdKey(startAfter); err != nil || !strings.HasPrefix(startAfter, prefix) {
+		return false
+	}
+	if !strings.Contains(strings.TrimPrefix(startAfter, prefix), "/") {
+		return true
+	}
+	revisionsPrefix, _ := etcdCollectionPrefix("revisions")
+	return strings.HasPrefix(prefix, revisionsPrefix)
 }
 
 // Transact applies a compare-and-swap transaction atomically. The exact

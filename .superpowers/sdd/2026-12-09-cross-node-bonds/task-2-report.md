@@ -80,3 +80,35 @@ git diff --check
 SQLite focused conformance and the full state suite passed. `git diff --check` passed. The tagged Etcd test compiled and skipped because `ATOMIK_ETCD_INTEGRATION_ENDPOINTS`, `ATOMIK_ETCD_INTEGRATION_CA`, `ATOMIK_ETCD_INTEGRATION_CERT`, and `ATOMIK_ETCD_INTEGRATION_KEY` are unset. One full-suite run hit the existing timing-sensitive `TestAssignmentAckUnknownLeaseExpiryAndFencing` renewal assertion; the immediate full-suite rerun passed.
 
 The migration snapshot assertion now checks that the persisted network version is at least its initial value because view invalidation triggers advance it for intervening node and assignment writes.
+
+## Independent review fixes (second follow-up)
+
+### Behavior changes
+
+- `BondNetworkView` now carries `EvaluatedAt` and `ValidUntil`. Both backends capture one evaluation instant and use it for source ownership and endpoint lease filtering. The earliest lease expiry among eligible source assignments and included destinations bounds the response. Callers must discard the view at or after `ValidUntil`, even if a refresh has the same durable-state `Version`; lease expiration itself does not write state.
+- Endpoint overlay addresses are immutable within an assignment epoch, including after withdrawal. A new assignment epoch can claim the address after the old assignment is confirmed stopped.
+- SQLite lease checks parse RFC3339Nano values into instants; membership queries no longer compare the variable-width timestamp strings lexically.
+- Snapshot validation accepts a consistent ready endpoint or withdrawal tombstone (`ready` 1 or 0), checks the JSON readiness against the indexed value, and validates service identity against the pinned generation revision. The snapshot regression withdraws before export, calls `VerifyMigrationSnapshot`, and builds the Etcd import plan with the tombstone intact.
+- Etcd prefix pagination accepts nested cursors only below `revisions/`, while still requiring the cursor to remain under the requested prefix. The tagged conformance fixture asserts it has more revisions than one page and lists them at a pinned revision.
+- The stop-request publish/view-version check uses its own live, unexpired endpoint and does not depend on the withdrawn or lease-expired endpoint fixture.
+
+### RED evidence
+
+The Etcd pagination regression was run against the prior immediate-child-only cursor rule:
+
+```powershell
+go test ./internal/state -run TestEtcdListCursorAllowsNestedRevisionKeysOnly -count=1
+```
+
+It failed as expected, reporting nested revision cursors `/atomik/v1/revisions/Y3Vyc29yLWF0b20/MQ` through `Ng` rejected and `nested revision cursor validation failed across page boundary`.
+
+### GREEN and checks
+
+```powershell
+go test ./internal/state -run 'TestSQLiteBondEndpointBackendConformance|TestAssignmentLeaseTimestampComparisonUsesInstants|TestEtcdListCursorAllowsNestedRevisionKeysOnly|TestExportMigrationSnapshotPreservesDurableRowsAndDigest' -count=1
+go test ./internal/state -count=1
+go test -tags=etcdintegration ./internal/state -run TestEtcdBondNetworkBackendConformance -count=1 -v
+git diff --check
+```
+
+The focused regression set and full `internal/state` suite passed. `git diff --check` passed. The Etcd-tagged test compiled, then skipped with output requiring `ATOMIK_ETCD_INTEGRATION_ENDPOINTS`, `ATOMIK_ETCD_INTEGRATION_CA`, `ATOMIK_ETCD_INTEGRATION_CERT`, and `ATOMIK_ETCD_INTEGRATION_KEY`. Thus Etcd pagination has unit RED/GREEN evidence, but the nested multi-page view and import behavior could not be exercised against a real quorum in this environment.

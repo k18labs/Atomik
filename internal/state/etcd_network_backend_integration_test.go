@@ -86,4 +86,11 @@ func TestEtcdBondNetworkBackendConformance(t *testing.T) {
 		}
 		return nil
 	})
+	allRevisions, _, err := listEtcdBondRecordsAtRevision[domain.Revision](ctx, store, "revisions", "revision", 0)
+	if err != nil {
+		t.Fatalf("list nested revision keys across pages: %v", err)
+	}
+	if len(allRevisions) <= maxEtcdPageEntries {
+		t.Fatalf("revision fixture has %d records; want more than page limit %d", len(allRevisions), maxEtcdPageEntries)
+	}
 }

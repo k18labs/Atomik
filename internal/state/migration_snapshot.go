@@ -724,7 +724,7 @@ func validateMigrationSnapshot(snapshot *MigrationSnapshot) error {
 		}
 		assignments[row.ID] = row
 	}
-	if err := validateMigrationBondNetwork(snapshot, nodes, atoms, assignments); err != nil {
+	if err := validateMigrationBondNetwork(snapshot, nodes, atoms, assignments, revisionsByAtom); err != nil {
 		return err
 	}
 	if err := validateMigrationAssignmentEvents(snapshot, assignments); err != nil {
@@ -757,7 +757,7 @@ func validateMigrationSnapshot(snapshot *MigrationSnapshot) error {
 	return nil
 }
 
-func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]MigrationNodeRow, atoms map[string]MigrationAtomRow, assignments map[string]MigrationAssignmentRow) error {
+func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]MigrationNodeRow, atoms map[string]MigrationAtomRow, assignments map[string]MigrationAssignmentRow, revisions map[string]map[int64]MigrationRevisionRow) error {
 	if snapshot.BondNetworkVersion < 0 || snapshot.BondNetworkVersion < int64(len(snapshot.NodeOverlays)+len(snapshot.BondEndpoints)) {
 		return migrationSnapshotCorrupt("Bond network view version is below its current records")
 	}
@@ -783,8 +783,8 @@ func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]
 	seenEndpoints := make(map[string]struct{}, len(snapshot.BondEndpoints))
 	for _, row := range snapshot.BondEndpoints {
 		assignment, assignmentExists := assignments[row.AssignmentID]
-		atom, atomExists := atoms[row.AtomID]
-		if !assignmentExists || !atomExists || row.Generation <= 0 || row.ReplicaIndex < 0 || row.FencingEpoch <= 0 || row.Version <= 0 || row.Ready != 1 || !validTimestamp(row.PublishedAt) || !json.Valid(row.EndpointJSON) {
+		_, atomExists := atoms[row.AtomID]
+		if !assignmentExists || !atomExists || row.Generation <= 0 || row.ReplicaIndex < 0 || row.FencingEpoch <= 0 || row.Version <= 0 || row.Ready != 0 && row.Ready != 1 || !validTimestamp(row.PublishedAt) || !json.Valid(row.EndpointJSON) {
 			return migrationSnapshotCorrupt("invalid Bond endpoint %q", row.AssignmentID)
 		}
 		if _, exists := nodes[row.NodeID]; !exists || assignment.AtomID != row.AtomID || assignment.Generation != row.Generation || assignment.ReplicaIndex != row.ReplicaIndex || assignment.FencingEpoch != row.FencingEpoch || assignment.TargetNodeID != row.NodeID {
@@ -793,9 +793,13 @@ func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]
 		if _, duplicate := seenEndpoints[row.AssignmentID]; duplicate {
 			return migrationSnapshotCorrupt("duplicate Bond endpoint %q", row.AssignmentID)
 		}
+		pinned, revisionExists := revisions[row.AtomID][row.Generation]
+		if !revisionExists {
+			return migrationSnapshotCorrupt("Bond endpoint %q references a missing pinned revision", row.AssignmentID)
+		}
 		var record EndpointRecord
 		var spec domain.AtomSpec
-		if json.Unmarshal(row.EndpointJSON, &record) != nil || json.Unmarshal(atom.SpecJSON, &spec) != nil || !record.Ready || record.Version != row.Version || !record.PublishedAt.Equal(mustParseTimestamp(row.PublishedAt)) || record.Endpoint.Identity.AtomID != row.AtomID || record.Endpoint.Identity.Generation != row.Generation || record.Endpoint.Identity.Replica != int(row.ReplicaIndex) || record.Endpoint.Identity.FencingEpoch != row.FencingEpoch || record.Endpoint.Identity.AssignmentID != row.AssignmentID || record.Endpoint.NodeID != row.NodeID || record.Endpoint.Service != spec.ServiceIdentity() || record.Endpoint.Validate() != nil {
+		if json.Unmarshal(row.EndpointJSON, &record) != nil || json.Unmarshal(pinned.SpecJSON, &spec) != nil || record.Ready != (row.Ready == 1) || record.Version != row.Version || !record.PublishedAt.Equal(mustParseTimestamp(row.PublishedAt)) || record.Endpoint.Identity.AtomID != row.AtomID || record.Endpoint.Identity.Generation != row.Generation || record.Endpoint.Identity.Replica != int(row.ReplicaIndex) || record.Endpoint.Identity.FencingEpoch != row.FencingEpoch || record.Endpoint.Identity.AssignmentID != row.AssignmentID || record.Endpoint.NodeID != row.NodeID || record.Endpoint.Service != spec.ServiceIdentity() || record.Endpoint.Validate() != nil {
 			return migrationSnapshotCorrupt("Bond endpoint %q JSON disagrees with its assignment", row.AssignmentID)
 		}
 		seenEndpoints[row.AssignmentID] = struct{}{}

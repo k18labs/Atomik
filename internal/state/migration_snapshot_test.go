@@ -58,6 +58,9 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if _, err := store.PublishAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, 0, EndpointRecord{Ready: true, Endpoint: network.Endpoint{Identity: identity, Service: atom.Spec.ServiceIdentity(), NodeID: node.ID, OverlayAddress: netip.MustParseAddr("10.240.0.1")}}); err != nil {
 		t.Fatalf("publish snapshot endpoint: %v", err)
 	}
+	if err := store.WithdrawAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity); err != nil {
+		t.Fatalf("withdraw snapshot endpoint: %v", err)
+	}
 	if _, err := store.RenewAssignmentLease(ctx, assignment.ID, node.ID, node.CertificateFingerprint, assignment.FencingEpoch, 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +93,9 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportMigrationSnapshot(): %v", err)
 	}
+	if err := VerifyMigrationSnapshot(snapshot); err != nil {
+		t.Fatalf("VerifyMigrationSnapshot() with endpoint tombstone: %v", err)
+	}
 	if snapshot.ExportVersion != MigrationSnapshotExportVersion || snapshot.SourceSchemaVersion != schemaVersion {
 		t.Fatalf("snapshot versions export=%d source=%d", snapshot.ExportVersion, snapshot.SourceSchemaVersion)
 	}
@@ -117,6 +123,9 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if snapshot.BondNetworkVersion < 2 || len(snapshot.NodeOverlays) != 1 || len(snapshot.BondEndpoints) != 1 {
 		t.Fatalf("snapshot Bond network state version=%d overlays=%#v endpoints=%#v", snapshot.BondNetworkVersion, snapshot.NodeOverlays, snapshot.BondEndpoints)
 	}
+	if snapshot.BondEndpoints[0].Ready != 0 {
+		t.Fatalf("withdrawn endpoint snapshot ready=%d; want tombstone", snapshot.BondEndpoints[0].Ready)
+	}
 	plan, err := buildEtcdMigrationPlan(snapshot, snapshot.Digest)
 	if err != nil {
 		t.Fatalf("build Etcd migration plan with Bond state: %v", err)
@@ -130,6 +139,12 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 		if kind, ok := wanted[entry.Key]; ok {
 			if err := decodeEtcdValue(entry.Value, kind, new(json.RawMessage)); err != nil {
 				t.Fatalf("migration entry %s decode: %v", entry.Key, err)
+			}
+			if entry.Key == etcdBondEndpointKey(assignment.ID) {
+				var endpoint EndpointRecord
+				if err := decodeEtcdValue(entry.Value, kind, &endpoint); err != nil || endpoint.Ready || endpoint.Version != 2 {
+					t.Fatalf("Etcd migration endpoint tombstone=%#v err=%v", endpoint, err)
+				}
 			}
 			delete(wanted, entry.Key)
 		}
