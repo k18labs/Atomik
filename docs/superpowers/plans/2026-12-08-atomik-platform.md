@@ -87,9 +87,11 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add append-only actor-attributed audit records for API admission decisions and an admin-only listing endpoint.
 - [x] Record redacted accepted and pending scheduler placement decisions; accepted decisions share the assignment transaction.
 - [x] Persist certificate-attributed agent recovery decisions and expose them through an administrator-only audit endpoint.
-- [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a heartbeat-only Linux agent command; assignment execution is not enabled.
+- [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a Linux agent command that reports capabilities.
 - [x] Record administrator-attributed node enrollment and revocation in an append-only audit log, atomically with each change.
-- [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests; assignment proposals are not execution.
+- [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests.
+- [x] Execute pinned native/trusted assignments over mTLS with lease renewal, fencing checks, stop confirmation, and durable Linux process recovery decisions.
+- [x] Test end-to-end assignment execution, restart adoption, stale fencing, administrator stop, and a control-plane partition after lease expiry; keep the reservation held until stop confirmation returns.
 - [x] Persist append-only, certificate-attributed agent recovery decisions and prevent recovered workload adoption until the decision is durably recorded.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
@@ -99,7 +101,10 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [ ] Implement enforceable Bonds using an authenticated provider that confirms assignment-scoped install, recovery, and cleanup.
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
-- [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
+- [x] Add reproducible Linux release builds with local archive/checksum verification and a tag-only SBOM/provenance attestation workflow; the release workflow has not yet been run on a version tag.
+- [x] Add a scheduler benchmark tool and a preliminary Windows AMD64 report; broader Linux, durable-commit, startup, RSS, CPU, and recovery measurements remain open.
+- [ ] Complete distributed partition/recovery failure coverage and shared-state fencing before enabling general distributed operation.
+- [ ] Complete Linux and end-to-end performance measurements, validate a published release's SBOM/attestations, and obtain an independent security review before production claims.
 - [x] Select etcd v3 as the optional Raft-backed HA state direction; document atomicity, partition, migration, and recovery gates in ADR 0003.
 - [x] Centralize API, controller, and agent persistence contracts in `internal/state` while keeping SQLite as the only implementation.
 - [x] Add the initial versioned etcd key namespace and bounded, strict record envelope encoding; no etcd service is enabled yet.
