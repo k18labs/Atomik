@@ -26,7 +26,19 @@ func NewHandler(store Store) http.Handler {
 	if assignmentStore, ok := store.(AssignmentStore); ok {
 		assignments = NewAssignmentHandler(assignmentStore)
 	}
+	var bonds http.Handler
+	if bondStore, ok := store.(BondNetworkStore); ok {
+		bonds = NewBondNetworkHandler(bondStore)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/bond-network-view" || r.URL.Path == "/v1/agent/bond-endpoints" {
+			if bonds == nil {
+				http.Error(w, "Bond network protocol unavailable", http.StatusNotImplemented)
+				return
+			}
+			bonds.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == "/v1/agent/assignments" || strings.HasPrefix(r.URL.Path, "/v1/agent/assignments/") || r.URL.Path == "/v1/agent/recovery-decisions" {
 			if assignments == nil {
 				http.Error(w, "assignment protocol unavailable", http.StatusNotImplemented)

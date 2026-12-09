@@ -29,9 +29,10 @@ type AssignmentStore = state.AgentAssignmentBackend
 // AssignmentEnvelope binds the current immutable desired spec to an assignment
 // only while the workload generation still matches the reserved generation.
 type AssignmentEnvelope struct {
-	Assignment  state.AssignmentRecord `json:"assignment"`
-	SpecCurrent bool                   `json:"spec_current"`
-	Spec        *domain.AtomSpec       `json:"spec,omitempty"`
+	Assignment             state.AssignmentRecord `json:"assignment"`
+	SpecCurrent            bool                   `json:"spec_current"`
+	Spec                   *domain.AtomSpec       `json:"spec,omitempty"`
+	BondNetworkViewVersion int64                  `json:"bond_network_view_version,omitempty"`
 }
 
 type AssignmentPage struct {
@@ -208,6 +209,18 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 	sentSpecs := make(map[string]struct{})
 	for i, assignment := range assignments {
 		envelope := AssignmentEnvelope{Assignment: assignment}
+		if networkStore, ok := store.(state.BondNetworkBackend); ok && bondViewAssignmentEligible(assignment, time.Now().UTC()) {
+			view, err := networkStore.ListBondNetworkView(r.Context(), nodeID, assignment.AtomID, assignment.Generation)
+			if err != nil {
+				writeBondNetworkError(w, err)
+				return
+			}
+			if err := validateBondNetworkView(view, time.Now().UTC()); err != nil {
+				http.Error(w, "Bond network view is expired or invalid", http.StatusConflict)
+				return
+			}
+			envelope.BondNetworkViewVersion = view.Version
+		}
 		atom, err := store.GetAtom(r.Context(), assignment.AtomID)
 		if err != nil && !errors.Is(err, state.ErrNotFound) {
 			writeAssignmentError(w, err)
@@ -254,6 +267,11 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	_, _ = w.Write(body)
+}
+
+func bondViewAssignmentEligible(assignment state.AssignmentRecord, now time.Time) bool {
+	eligibleState := assignment.State == state.AssignmentProposed || assignment.State == state.AssignmentAcknowledged || assignment.State == state.AssignmentStarting || assignment.State == state.AssignmentRunning
+	return eligibleState && assignment.StopRequestedAt == nil && now.Before(assignment.LeaseExpiresAt)
 }
 
 func assignmentPageQuery(rawQuery string) (string, int, int, bool) {

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k18labs/atomik/internal/state"
@@ -20,8 +21,10 @@ const clientTimeout = 30 * time.Second
 
 // Client sends authenticated node heartbeats to an Atomik control plane.
 type Client struct {
-	serverURL *url.URL
-	http      *http.Client
+	serverURL  *url.URL
+	http       *http.Client
+	bondViewMu sync.Mutex
+	bondViews  map[string]bondViewCursor
 }
 
 // NewClient validates the server URL and loads the mTLS client identity and
