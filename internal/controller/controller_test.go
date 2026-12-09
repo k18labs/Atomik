@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/observability"
+	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/runtime/oci"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -92,23 +95,23 @@ type fakeRuntime struct {
 	starts        int
 	startFailures int
 	prepareErr    error
-	processes     map[string]native.ProcessStatus
-	logs          map[string]native.LogOutput
+	processes     map[string]adapter.ProcessStatus
+	logs          map[string]adapter.LogOutput
 	cleanups      int
 	stops         int
 }
 
 type recoveringFakeRuntime struct {
 	*fakeRuntime
-	recovered []native.RecoveredProcess
+	recovered []adapter.RecoveredProcess
 }
 
-func (r *recoveringFakeRuntime) Recover(context.Context) ([]native.RecoveredProcess, error) {
+func (r *recoveringFakeRuntime) Recover(context.Context) ([]adapter.RecoveredProcess, error) {
 	return r.recovered, nil
 }
 
 func newFakeRuntime() *fakeRuntime {
-	return &fakeRuntime{processes: make(map[string]native.ProcessStatus), logs: make(map[string]native.LogOutput)}
+	return &fakeRuntime{processes: make(map[string]adapter.ProcessStatus), logs: make(map[string]adapter.LogOutput)}
 }
 
 func newTestController(store Store, runtime Runtime, options ...Option) *Controller {
@@ -151,57 +154,63 @@ func TestFailedReconciliationMetricUsesFixedResultLabel(t *testing.T) {
 	}
 }
 
-func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (native.Prepared, error) {
+func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (adapter.Prepared, error) {
 	if r.prepareErr != nil {
-		return native.Prepared{}, r.prepareErr
+		return adapter.Prepared{}, r.prepareErr
 	}
 	if spec.Security.Isolation != domain.IsolationTrusted {
-		return native.Prepared{}, native.ErrUnsupportedPolicy
+		return adapter.Prepared{}, native.ErrUnsupportedPolicy
 	}
-	return native.Prepared{}, nil
+	return adapter.Prepared{}, nil
 }
 
-func (r *fakeRuntime) Start(_ context.Context, _ native.Prepared) (native.Handle, error) {
+func (r *fakeRuntime) Start(_ context.Context, _ adapter.Prepared) (adapter.Handle, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.starts++
 	if r.starts <= r.startFailures {
-		return native.Handle{}, errors.New("temporary process table exhaustion")
+		return adapter.Handle{}, errors.New("temporary process table exhaustion")
 	}
 	id := fmt.Sprintf("process-%d", r.starts)
-	r.processes[id] = native.ProcessStatus{ID: id, PID: r.starts, State: native.ProcessRunning, StartedAt: time.Now().UTC()}
-	r.logs[id] = native.LogOutput{Stdout: "out", Stderr: "err", Limit: 32}
-	return native.Handle{ID: id}, nil
+	r.processes[id] = adapter.ProcessStatus{ID: id, PID: r.starts, State: adapter.ProcessRunning, StartedAt: time.Now().UTC()}
+	r.logs[id] = adapter.LogOutput{Stdout: "out", Stderr: "err", Limit: 32}
+	return adapter.Handle{Runtime: domain.RuntimeNative, ID: id}, nil
 }
 
-func (r *fakeRuntime) Inspect(_ context.Context, handle native.Handle) (native.ProcessStatus, error) {
+func (r *fakeRuntime) StartOwned(ctx context.Context, prepared adapter.Prepared, _ adapter.WorkloadIdentity) (adapter.Handle, error) {
+	return r.Start(ctx, prepared)
+}
+
+func (*fakeRuntime) Recover(context.Context) ([]adapter.RecoveredProcess, error) { return nil, nil }
+
+func (r *fakeRuntime) Inspect(_ context.Context, handle adapter.Handle) (adapter.ProcessStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	status, ok := r.processes[handle.ID]
 	if !ok {
-		return native.ProcessStatus{}, native.ErrUnknownHandle
+		return adapter.ProcessStatus{}, native.ErrUnknownHandle
 	}
 	return status, nil
 }
 
-func (r *fakeRuntime) Logs(_ context.Context, handle native.Handle) (native.LogOutput, error) {
+func (r *fakeRuntime) Logs(_ context.Context, handle adapter.Handle) (adapter.LogOutput, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	logs, ok := r.logs[handle.ID]
 	if !ok {
-		return native.LogOutput{}, native.ErrUnknownHandle
+		return adapter.LogOutput{}, native.ErrUnknownHandle
 	}
 	return logs, nil
 }
 
-func (r *fakeRuntime) Stop(_ context.Context, handle native.Handle, _ time.Duration) error {
+func (r *fakeRuntime) Stop(_ context.Context, handle adapter.Handle, _ time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	status, ok := r.processes[handle.ID]
 	if !ok {
 		return native.ErrUnknownHandle
 	}
-	status.State = native.ProcessExited
+	status.State = adapter.ProcessExited
 	code := 0
 	status.ExitCode = &code
 	status.FinishedAt = time.Now().UTC()
@@ -210,14 +219,14 @@ func (r *fakeRuntime) Stop(_ context.Context, handle native.Handle, _ time.Durat
 	return nil
 }
 
-func (r *fakeRuntime) Cleanup(_ context.Context, handle native.Handle) error {
+func (r *fakeRuntime) Cleanup(_ context.Context, handle adapter.Handle) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	status, ok := r.processes[handle.ID]
 	if !ok {
 		return native.ErrUnknownHandle
 	}
-	if status.State != native.ProcessExited {
+	if status.State != adapter.ProcessExited {
 		return errors.New("process is still running")
 	}
 	delete(r.processes, handle.ID)
@@ -230,7 +239,7 @@ func (r *fakeRuntime) exit(id string, code int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	status := r.processes[id]
-	status.State = native.ProcessExited
+	status.State = adapter.ProcessExited
 	status.ExitCode = &code
 	status.FinishedAt = time.Now().UTC()
 	r.processes[id] = status
@@ -240,6 +249,86 @@ func (r *fakeRuntime) counts() (starts, stops, cleanups int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.starts, r.stops, r.cleanups
+}
+
+type fakeOCIRuntime struct {
+	starts int
+	owner  oci.OwnerIdentity
+}
+
+type fakeNativeAdapter struct{ starts int }
+
+func (*fakeNativeAdapter) Prepare(context.Context, domain.AtomSpec) (native.Prepared, error) {
+	return native.Prepared{}, nil
+}
+func (r *fakeNativeAdapter) Start(context.Context, native.Prepared) (native.Handle, error) {
+	r.starts++
+	return native.Handle{ID: "native-unowned"}, nil
+}
+func (r *fakeNativeAdapter) StartOwned(_ context.Context, _ native.Prepared, _ native.WorkloadIdentity) (native.Handle, error) {
+	r.starts++
+	return native.Handle{ID: "native-owned"}, nil
+}
+func (*fakeNativeAdapter) Inspect(context.Context, native.Handle) (native.ProcessStatus, error) {
+	return native.ProcessStatus{State: native.ProcessRunning}, nil
+}
+func (*fakeNativeAdapter) Logs(context.Context, native.Handle) (native.LogOutput, error) {
+	return native.LogOutput{}, nil
+}
+func (*fakeNativeAdapter) Stop(context.Context, native.Handle, time.Duration) error { return nil }
+func (*fakeNativeAdapter) Cleanup(context.Context, native.Handle) error             { return nil }
+func (*fakeNativeAdapter) Recover(context.Context) ([]native.RecoveredProcess, error) {
+	return nil, nil
+}
+
+func (*fakeOCIRuntime) Prepare(context.Context, domain.AtomSpec) (oci.Prepared, error) {
+	return oci.Prepared{}, nil
+}
+func (*fakeOCIRuntime) Start(context.Context, oci.Prepared) (oci.Handle, error) {
+	return oci.Handle{ID: "oci-unowned"}, nil
+}
+func (r *fakeOCIRuntime) StartOwned(_ context.Context, _ oci.Prepared, owner oci.OwnerIdentity) (oci.Handle, error) {
+	r.starts++
+	r.owner = owner
+	return oci.Handle{ID: "oci-owned"}, nil
+}
+func (*fakeOCIRuntime) Inspect(_ context.Context, handle oci.Handle) (oci.ProcessStatus, error) {
+	return oci.ProcessStatus{ID: handle.ID, State: oci.ProcessRunning}, nil
+}
+func (*fakeOCIRuntime) Logs(context.Context, oci.Handle) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("oci output")), nil
+}
+func (*fakeOCIRuntime) Stop(context.Context, oci.Handle, time.Duration) error { return nil }
+func (*fakeOCIRuntime) Cleanup(context.Context, oci.Handle) error             { return nil }
+func (*fakeOCIRuntime) Recover(context.Context) ([]oci.RecoveredContainer, error) {
+	return nil, nil
+}
+
+func TestControllerUsesRuntimeNeutralAdapterForOCIWorkloads(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Runtime = domain.RuntimeOCI
+	atom.Spec.Security.Isolation = domain.IsolationRestricted
+	store := newMemoryStore(atom)
+	nativeRuntime, ociRuntime := &fakeNativeAdapter{}, &fakeOCIRuntime{}
+	registry, err := adapter.New(nativeRuntime, ociRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestController(store, registry)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative, domain.RuntimeOCI}, Capacity: domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted, domain.IsolationRestricted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.atom().Status.Phase; got != domain.PhaseReady {
+		t.Fatalf("OCI workload phase=%s want Ready", got)
+	}
+	if ociRuntime.starts != 1 || nativeRuntime.starts != 0 || ociRuntime.owner.AtomID != atom.Metadata.ID || ociRuntime.owner.Generation != store.atom().Metadata.Generation {
+		t.Fatalf("runtime dispatch: OCI=%#v native=%#v", ociRuntime, nativeRuntime)
+	}
 }
 
 func testAtom() domain.Atom {
@@ -284,7 +373,7 @@ func TestPendingAtomBecomesReadyAndSnapshotIsBoundedAndRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapshots) != 1 || snapshots[0].Status.State != native.ProcessRunning || snapshots[0].Logs.Limit != 32 {
+	if len(snapshots) != 1 || snapshots[0].Status.State != adapter.ProcessRunning || snapshots[0].Logs.Limit != 32 {
 		t.Fatalf("unexpected snapshot: %#v", snapshots)
 	}
 	if strings.Contains(fmt.Sprintf("%+v", snapshots), "secret-value") {
@@ -633,9 +722,9 @@ func TestSuspendedPersistedActiveStateIsNotFalselyReportedStopped(t *testing.T) 
 func TestUnverifiedRecoveredIdentityBlocksAutomaticRestart(t *testing.T) {
 	atom := testAtom()
 	store := newMemoryStore(atom)
-	runtime := &recoveringFakeRuntime{fakeRuntime: newFakeRuntime(), recovered: []native.RecoveredProcess{{
-		Owner:  native.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: 0},
-		Handle: native.Handle{ID: "orphan-handle"}, Unknown: "PID start time did not match",
+	runtime := &recoveringFakeRuntime{fakeRuntime: newFakeRuntime(), recovered: []adapter.RecoveredProcess{{
+		Owner:  adapter.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: 0},
+		Handle: adapter.Handle{Runtime: domain.RuntimeNative, ID: "orphan-handle"}, Unknown: "PID start time did not match",
 	}}}
 	controller := newTestController(store, runtime)
 	if err := controller.ReconcileOnce(context.Background()); err != nil {
@@ -678,8 +767,8 @@ func TestSnapshotReplicaReturnsOnlyRequestedCappedLogTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.mu.Lock()
-	runtime.logs["process-1"] = native.LogOutput{Stdout: strings.Repeat("a", 128), Stderr: strings.Repeat("b", 128), Limit: 256}
-	runtime.logs["process-2"] = native.LogOutput{Stdout: strings.Repeat("c", 2*MaxLogTailBytes), Stderr: strings.Repeat("d", 2*MaxLogTailBytes), Limit: 2 * MaxLogTailBytes}
+	runtime.logs["process-1"] = adapter.LogOutput{Stdout: strings.Repeat("a", 128), Stderr: strings.Repeat("b", 128), Limit: 256}
+	runtime.logs["process-2"] = adapter.LogOutput{Stdout: strings.Repeat("c", 2*MaxLogTailBytes), Stderr: strings.Repeat("d", 2*MaxLogTailBytes), Limit: 2 * MaxLogTailBytes}
 	runtime.mu.Unlock()
 	snapshot, err := c.SnapshotReplica(context.Background(), atom.Metadata.ID, 0, 8)
 	if err != nil {

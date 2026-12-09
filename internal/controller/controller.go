@@ -19,7 +19,7 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/health"
 	"github.com/k18labs/atomik/internal/observability"
-	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -43,22 +43,17 @@ type Store interface {
 	UpdateStatus(ctx context.Context, id string, expectedResourceVersion int64, status domain.AtomStatus) (domain.Atom, error)
 }
 
-// Runtime is the process lifecycle subset supplied by the native adapter.
+// Runtime is the runtime-neutral workload lifecycle surface supplied by the
+// configured execution adapters.
 type Runtime interface {
-	Prepare(ctx context.Context, spec domain.AtomSpec) (native.Prepared, error)
-	Start(ctx context.Context, prepared native.Prepared) (native.Handle, error)
-	Inspect(ctx context.Context, handle native.Handle) (native.ProcessStatus, error)
-	Logs(ctx context.Context, handle native.Handle) (native.LogOutput, error)
-	Stop(ctx context.Context, handle native.Handle, grace time.Duration) error
-	Cleanup(ctx context.Context, handle native.Handle) error
-}
-
-type ownedStarter interface {
-	StartOwned(context.Context, native.Prepared, native.WorkloadIdentity) (native.Handle, error)
-}
-
-type processRecoverer interface {
-	Recover(context.Context) ([]native.RecoveredProcess, error)
+	Prepare(ctx context.Context, spec domain.AtomSpec) (adapter.Prepared, error)
+	Start(ctx context.Context, prepared adapter.Prepared) (adapter.Handle, error)
+	StartOwned(context.Context, adapter.Prepared, adapter.WorkloadIdentity) (adapter.Handle, error)
+	Inspect(ctx context.Context, handle adapter.Handle) (adapter.ProcessStatus, error)
+	Logs(ctx context.Context, handle adapter.Handle) (adapter.LogOutput, error)
+	Stop(ctx context.Context, handle adapter.Handle, grace time.Duration) error
+	Cleanup(ctx context.Context, handle adapter.Handle) error
+	Recover(context.Context) ([]adapter.RecoveredProcess, error)
 }
 
 type Option func(*Controller)
@@ -128,7 +123,7 @@ type workload struct {
 }
 
 type instance struct {
-	handle         native.Handle
+	handle         adapter.Handle
 	startedAt      time.Time
 	lastHealthRun  time.Time
 	healthFailures int
@@ -138,13 +133,13 @@ type instance struct {
 // ProcessSnapshot is a redacted operational view suitable for later logs and
 // inspection endpoints. It contains no workload environment values.
 type ProcessSnapshot struct {
-	AtomID     string               `json:"atom_id"`
-	Namespace  string               `json:"namespace"`
-	Name       string               `json:"name"`
-	Generation int64                `json:"generation"`
-	Replica    int                  `json:"replica"`
-	Status     native.ProcessStatus `json:"status"`
-	Logs       native.LogOutput     `json:"logs"`
+	AtomID     string                `json:"atom_id"`
+	Namespace  string                `json:"namespace"`
+	Name       string                `json:"name"`
+	Generation int64                 `json:"generation"`
+	Replica    int                   `json:"replica"`
+	Status     adapter.ProcessStatus `json:"status"`
+	Logs       adapter.LogOutput     `json:"logs"`
 }
 
 func New(store Store, runtime Runtime, options ...Option) *Controller {
@@ -165,7 +160,7 @@ func New(store Store, runtime Runtime, options ...Option) *Controller {
 	return c
 }
 
-func (c *Controller) attachRecovered(ctx context.Context, atoms []domain.Atom, recovered []native.RecoveredProcess) error {
+func (c *Controller) attachRecovered(ctx context.Context, atoms []domain.Atom, recovered []adapter.RecoveredProcess) error {
 	byID := make(map[string]*domain.Atom, len(atoms))
 	for i := range atoms {
 		byID[atoms[i].Metadata.ID] = &atoms[i]
@@ -261,13 +256,11 @@ func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
 	c.mu.RLock()
 	startup := !c.started
 	c.mu.RUnlock()
-	var recovered []native.RecoveredProcess
+	var recovered []adapter.RecoveredProcess
 	if startup {
-		if runtime, ok := c.runtime.(processRecoverer); ok {
-			recovered, err = runtime.Recover(ctx)
-			if err != nil {
-				return fmt.Errorf("recover persisted native process identities: %w", err)
-			}
+		recovered, err = c.runtime.Recover(ctx)
+		if err != nil {
+			return fmt.Errorf("recover persisted workload identities: %w", err)
 		}
 		if err := c.attachRecovered(ctx, atoms, recovered); err != nil {
 			return err
@@ -459,10 +452,10 @@ func (c *Controller) inspectInstances(ctx context.Context, atom *domain.Atom, w 
 		if err != nil {
 			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "native runtime could not confirm process state: "+err.Error())
 		}
-		if status.State == native.ProcessRunning {
+		if status.State == adapter.ProcessRunning {
 			continue
 		}
-		if status.State != native.ProcessExited {
+		if status.State != adapter.ProcessExited {
 			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "native runtime returned an unknown process state; refusing to restart it")
 		}
 		if err := c.runtime.Cleanup(ctx, current.handle); err != nil {
@@ -536,7 +529,7 @@ func (c *Controller) probeInstances(ctx context.Context, atom *domain.Atom, w *w
 		if err != nil {
 			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "cannot inspect process before health check: "+err.Error())
 		}
-		jobs = append(jobs, probeJob{index: index, current: current, processAlive: status.State == native.ProcessRunning, startedAt: now})
+		jobs = append(jobs, probeJob{index: index, current: current, processAlive: status.State == adapter.ProcessRunning, startedAt: now})
 	}
 	if len(jobs) == 0 {
 		return nil
@@ -607,7 +600,7 @@ func (c *Controller) restartUnhealthy(ctx context.Context, atom *domain.Atom, w 
 		return c.failAtom(ctx, atom, w, "HealthCheckStopFailed", fmt.Sprintf("replica %d failed health checks and could not be stopped: %v", index, err))
 	}
 	status, err := c.runtime.Inspect(ctx, current.handle)
-	if err != nil || status.State != native.ProcessExited {
+	if err != nil || status.State != adapter.ProcessExited {
 		if err == nil {
 			err = errors.New("runtime did not confirm process exit")
 		}
@@ -691,12 +684,7 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 			w.exhausted[index] = true
 			return c.failAtom(ctx, atom, w, "PrepareFailed", err.Error())
 		}
-		var handle native.Handle
-		if runtime, ok := c.runtime.(ownedStarter); ok {
-			handle, err = runtime.StartOwned(ctx, prepared, native.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: index})
-		} else {
-			handle, err = c.runtime.Start(ctx, prepared)
-		}
+		handle, err := c.runtime.StartOwned(ctx, prepared, adapter.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: atom.Metadata.Generation, Replica: index})
 		if err != nil {
 			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", err)
 		}
@@ -705,7 +693,7 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 			_ = c.runtime.Stop(ctx, handle, c.stopGrace)
 			return c.failAtom(ctx, atom, w, "RuntimeStateUnknown", "process started but its state cannot be confirmed: "+err.Error())
 		}
-		if status.State != native.ProcessRunning {
+		if status.State != adapter.ProcessRunning {
 			_ = c.runtime.Cleanup(ctx, handle)
 			return c.recordStartFailure(ctx, atom, w, index, "StartFailed", errors.New("process exited before it became ready"))
 		}
@@ -946,7 +934,7 @@ func (c *Controller) stopWorkload(ctx context.Context, atom *domain.Atom, w *wor
 			continue
 		}
 		status, err := c.runtime.Inspect(ctx, current.handle)
-		if err != nil || status.State != native.ProcessExited {
+		if err != nil || status.State != adapter.ProcessExited {
 			if err == nil {
 				err = errors.New("runtime did not confirm process exit")
 			}

@@ -16,7 +16,7 @@ import (
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/observability"
-	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -495,7 +495,7 @@ type fakeProcesses struct {
 
 func (f *fakeProcesses) SnapshotReplica(_ context.Context, atomID string, replica, tailSize int) (controller.ProcessSnapshot, error) {
 	f.called, f.replica, f.tailSize = true, replica, tailSize
-	return controller.ProcessSnapshot{AtomID: atomID, Replica: replica, Logs: native.LogOutput{Stdout: "safe output", Stderr: "safe error", Limit: tailSize}}, nil
+	return controller.ProcessSnapshot{AtomID: atomID, Replica: replica, Logs: adapter.LogOutput{Stdout: "safe output", Stderr: "safe error", Limit: tailSize}}, nil
 }
 
 func request(server *Server, method, target, token, body string) *httptest.ResponseRecorder {

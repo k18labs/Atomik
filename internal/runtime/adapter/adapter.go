@@ -1,0 +1,308 @@
+// Package adapter provides a runtime-neutral lifecycle surface. It does not
+// make a runtime eligible for scheduling or admission; callers must still
+// advertise only capabilities that the selected adapter actually enforces.
+package adapter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/runtime/oci"
+)
+
+const MaxLogBytes = 64 << 10
+
+var ErrRuntimeUnavailable = errors.New("requested workload runtime is unavailable")
+
+type NativeRuntime interface {
+	Prepare(context.Context, domain.AtomSpec) (native.Prepared, error)
+	Start(context.Context, native.Prepared) (native.Handle, error)
+	StartOwned(context.Context, native.Prepared, native.WorkloadIdentity) (native.Handle, error)
+	Inspect(context.Context, native.Handle) (native.ProcessStatus, error)
+	Logs(context.Context, native.Handle) (native.LogOutput, error)
+	Stop(context.Context, native.Handle, time.Duration) error
+	Cleanup(context.Context, native.Handle) error
+	Recover(context.Context) ([]native.RecoveredProcess, error)
+}
+
+type OCIRuntime interface {
+	Prepare(context.Context, domain.AtomSpec) (oci.Prepared, error)
+	Start(context.Context, oci.Prepared) (oci.Handle, error)
+	StartOwned(context.Context, oci.Prepared, oci.OwnerIdentity) (oci.Handle, error)
+	Inspect(context.Context, oci.Handle) (oci.ProcessStatus, error)
+	Logs(context.Context, oci.Handle) (io.ReadCloser, error)
+	Stop(context.Context, oci.Handle, time.Duration) error
+	Cleanup(context.Context, oci.Handle) error
+	Recover(context.Context) ([]oci.RecoveredContainer, error)
+}
+
+type WorkloadIdentity struct {
+	AtomID       string
+	Generation   int64
+	Replica      int
+	AssignmentID string
+	FencingEpoch int64
+}
+
+// Prepared is an opaque request produced by this Runtime. Its runtime-specific
+// payload cannot be substituted across adapters.
+type Prepared struct {
+	runtime domain.RuntimeKind
+	native  native.Prepared
+	oci     oci.Prepared
+}
+
+type Handle struct {
+	Runtime domain.RuntimeKind `json:"runtime"`
+	ID      string             `json:"id"`
+	native  native.Handle
+	oci     oci.Handle
+}
+
+type ProcessState string
+
+const (
+	ProcessCreated ProcessState = "created"
+	ProcessRunning ProcessState = "running"
+	ProcessExited  ProcessState = "exited"
+)
+
+type ProcessStatus struct {
+	ID         string       `json:"id"`
+	PID        int          `json:"pid,omitempty"`
+	State      ProcessState `json:"state"`
+	ExitCode   *int         `json:"exit_code,omitempty"`
+	StartedAt  time.Time    `json:"started_at,omitempty"`
+	FinishedAt time.Time    `json:"finished_at,omitempty"`
+	Error      string       `json:"error,omitempty"`
+}
+
+type LogOutput struct {
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+	Limit  int    `json:"limit_bytes_per_stream"`
+}
+
+type RecoveredProcess struct {
+	Runtime domain.RuntimeKind
+	Owner   WorkloadIdentity
+	Handle  Handle
+	Status  ProcessStatus
+	Unknown string
+}
+
+type Runtime struct {
+	native NativeRuntime
+	oci    OCIRuntime
+}
+
+func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime) (*Runtime, error) {
+	if nativeRuntime == nil && ociRuntime == nil {
+		return nil, errors.New("at least one runtime adapter is required")
+	}
+	return &Runtime{native: nativeRuntime, oci: ociRuntime}, nil
+}
+
+func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
+	switch spec.Runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return Prepared{}, fmt.Errorf("native: %w", ErrRuntimeUnavailable)
+		}
+		prepared, err := r.native.Prepare(ctx, spec)
+		return Prepared{runtime: domain.RuntimeNative, native: prepared}, err
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return Prepared{}, fmt.Errorf("oci: %w", ErrRuntimeUnavailable)
+		}
+		prepared, err := r.oci.Prepare(ctx, spec)
+		return Prepared{runtime: domain.RuntimeOCI, oci: prepared}, err
+	default:
+		return Prepared{}, fmt.Errorf("runtime %q: %w", spec.Runtime, ErrRuntimeUnavailable)
+	}
+}
+
+func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) {
+	switch prepared.runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.native.Start(ctx, prepared.native)
+		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle}, err
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.oci.Start(ctx, prepared.oci)
+		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle}, err
+	default:
+		return Handle{}, errors.New("prepared workload has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner WorkloadIdentity) (Handle, error) {
+	switch prepared.runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.native.StartOwned(ctx, prepared.native, native.WorkloadIdentity{
+			AtomID: owner.AtomID, Generation: owner.Generation, Replica: owner.Replica,
+			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
+		})
+		return Handle{Runtime: domain.RuntimeNative, ID: handle.ID, native: handle}, err
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.oci.StartOwned(ctx, prepared.oci, oci.OwnerIdentity{
+			AtomID: owner.AtomID, Generation: owner.Generation, Replica: owner.Replica,
+			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
+		})
+		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle}, err
+	default:
+		return Handle{}, errors.New("prepared workload has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) Inspect(ctx context.Context, handle Handle) (ProcessStatus, error) {
+	switch handle.Runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return ProcessStatus{}, ErrRuntimeUnavailable
+		}
+		status, err := r.native.Inspect(ctx, handle.native)
+		return ProcessStatus{ID: status.ID, PID: status.PID, State: ProcessState(status.State), ExitCode: status.ExitCode,
+			StartedAt: status.StartedAt, FinishedAt: status.FinishedAt, Error: status.Error}, err
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return ProcessStatus{}, ErrRuntimeUnavailable
+		}
+		status, err := r.oci.Inspect(ctx, handle.oci)
+		var exitCode *int
+		if err == nil {
+			code := status.ExitCode
+			exitCode = &code
+		}
+		return ProcessStatus{ID: status.ID, State: ProcessState(status.State), ExitCode: exitCode}, err
+	default:
+		return ProcessStatus{}, errors.New("process handle has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
+	switch handle.Runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return LogOutput{}, ErrRuntimeUnavailable
+		}
+		logs, err := r.native.Logs(ctx, handle.native)
+		return LogOutput{Stdout: logs.Stdout, Stderr: logs.Stderr, Limit: logs.Limit}, err
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return LogOutput{}, ErrRuntimeUnavailable
+		}
+		reader, err := r.oci.Logs(ctx, handle.oci)
+		if err != nil {
+			return LogOutput{}, err
+		}
+		defer reader.Close()
+		limited, err := io.ReadAll(io.LimitReader(reader, MaxLogBytes+1))
+		if err != nil {
+			return LogOutput{}, fmt.Errorf("read OCI logs: %w", err)
+		}
+		if len(limited) > MaxLogBytes {
+			limited = limited[len(limited)-MaxLogBytes:]
+		}
+		return LogOutput{Stdout: string(limited), Limit: MaxLogBytes}, nil
+	default:
+		return LogOutput{}, errors.New("process handle has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) error {
+	switch handle.Runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.native.Stop(ctx, handle.native, grace)
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.oci.Stop(ctx, handle.oci, grace)
+	default:
+		return errors.New("process handle has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
+	switch handle.Runtime {
+	case domain.RuntimeNative:
+		if r.native == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.native.Cleanup(ctx, handle.native)
+	case domain.RuntimeOCI:
+		if r.oci == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.oci.Cleanup(ctx, handle.oci)
+	default:
+		return errors.New("process handle has no supported runtime identity")
+	}
+}
+
+func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
+	var recovered []RecoveredProcess
+	if r.native != nil {
+		items, err := r.native.Recover(ctx)
+		for _, item := range items {
+			recovered = append(recovered, RecoveredProcess{
+				Runtime: domain.RuntimeNative,
+				Owner: WorkloadIdentity{AtomID: item.Owner.AtomID, Generation: item.Owner.Generation, Replica: item.Owner.Replica,
+					AssignmentID: item.Owner.AssignmentID, FencingEpoch: item.Owner.FencingEpoch},
+				Handle: Handle{Runtime: domain.RuntimeNative, ID: item.Handle.ID, native: item.Handle},
+				Status: ProcessStatus{ID: item.Status.ID, PID: item.Status.PID, State: ProcessState(item.Status.State), ExitCode: item.Status.ExitCode,
+					StartedAt: item.Status.StartedAt, FinishedAt: item.Status.FinishedAt, Error: item.Status.Error}, Unknown: item.Unknown,
+			})
+		}
+		if err != nil {
+			return recovered, fmt.Errorf("recover native processes: %w", err)
+		}
+	}
+	if r.oci != nil {
+		items, err := r.oci.Recover(ctx)
+		for _, item := range items {
+			recovered = append(recovered, RecoveredProcess{
+				Runtime: domain.RuntimeOCI,
+				Owner: WorkloadIdentity{AtomID: item.Owner.AtomID, Generation: item.Owner.Generation, Replica: item.Owner.Replica,
+					AssignmentID: item.Owner.AssignmentID, FencingEpoch: item.Owner.FencingEpoch},
+				Handle: Handle{Runtime: domain.RuntimeOCI, ID: item.Handle.ID, oci: item.Handle},
+				Status: ProcessStatus{ID: item.Status.ID, State: ProcessState(item.Status.State)},
+			})
+		}
+		if err != nil {
+			return recovered, fmt.Errorf("recover OCI containers: %w", err)
+		}
+	}
+	return recovered, nil
+}
+
+func (r *Runtime) Close() error {
+	var errs []error
+	if closer, ok := r.native.(interface{ Close() error }); ok {
+		errs = append(errs, closer.Close())
+	}
+	if closer, ok := r.oci.(interface{ Close() error }); ok {
+		errs = append(errs, closer.Close())
+	}
+	return errors.Join(errs...)
+}

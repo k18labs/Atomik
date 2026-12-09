@@ -24,6 +24,7 @@ import (
 	"github.com/k18labs/atomik/internal/logstore"
 	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -148,8 +149,12 @@ func run(args []string) error {
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
 	)
+	executionRuntime, err := adapter.New(nativeRuntime, nil)
+	if err != nil {
+		return errors.Join(err, nativeRuntime.Close(), logStore.Close())
+	}
 	metrics := observability.NewMetrics()
-	reconciler := controller.New(store, nativeRuntime, controller.WithMetrics(metrics))
+	reconciler := controller.New(store, executionRuntime, controller.WithMetrics(metrics))
 	// Bind first so a second daemon cannot adopt workloads and then stop them
 	// when it discovers the management address is already in use.
 	listener, err := listenAndReconcile(*listen, func() error {
