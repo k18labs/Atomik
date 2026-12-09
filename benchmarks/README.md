@@ -1,0 +1,38 @@
+# Atomik benchmarks
+
+`go run ./cmd/atomik-bench -samples 100 -hardware "CPU and memory description"`
+measures the scheduler's deterministic
+placement planner without a daemon, database, or workload processes. It emits
+JSON containing the Go version, OS, architecture, CPU count, `GOMAXPROCS`, and
+per-scenario p50/p95/p99 latency, mean latency, planning throughput, and
+average allocations. Scenarios cover 1, 10, and 100 nodes crossed with 1, 10,
+and 100 replicas. Each scenario warms up for 20 plans, then each sample runs
+until it has taken at least 50 ms to reduce clock-resolution noise. The report
+includes the average number of plans in each timed sample.
+
+The nodes are synthetic Linux workers with native/trusted support, equal
+capacity, and three failure domains. Each requested replica reserves 100
+millicores, 64 MiB, and one PID. The report therefore measures scheduler plan
+computation only. It does not measure persistent transaction latency, process
+startup, runtime RSS/CPU, queueing under concurrent requests, or recovery time;
+those require separate end-to-end fixtures before the corresponding DESIGN.md
+targets can be marked measured.
+
+For comparable results, use the same Go version and hardware, keep other work
+off the machine, run at least five reports, and retain each JSON output with
+the exact commit SHA. Do not compare results across architectures or claim
+production capacity from this synthetic workload. Linux AMD64 and ARM64
+measurements should be collected separately before making platform claims.
+
+`windows-amd64-scheduler.json` records one 100-sample run on an AMD Ryzen 7
+7800X3D development host with Go 1.27.4. The 10-node/10-replica scenario
+measured 74.9 µs p95, and the 100-node/100-replica scenario measured 4.77 ms
+p95. This is preliminary Windows evidence only; it does not satisfy Linux
+release performance gates or the broader RSS, CPU, startup, and recovery
+measurements in DESIGN.md §20.
+
+Example:
+
+```sh
+go run ./cmd/atomik-bench -samples 1000 -hardware "record CPU and memory here" > scheduler.json
+```
