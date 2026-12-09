@@ -42,6 +42,15 @@ containerized run is preliminary Linux evidence, not a bare-metal comparison;
 repeat runs and Linux ARM64 plus persistent-commit, startup, RSS, CPU, and
 recovery measurements remain open.
 
+Five additional 100-sample runs from commit `fa86956` are recorded as
+`linux-amd64-docker-desktop-fa86956-run1.json` through `run5.json`. Across the
+five reports, the median per-run p95 sample mean was 47.9 µs for 10 nodes/10
+replicas (range 34.0–99.0 µs) and 4.14 ms for 100 nodes/100 replicas (range
+3.27–18.91 ms). The spread is high, especially for the largest scenario, so
+this Docker Desktop set is still preliminary and does not close the Linux
+performance gate. Repeat on a quieter, representative Linux host before using
+the numbers for capacity decisions.
+
 Example:
 
 ```sh
