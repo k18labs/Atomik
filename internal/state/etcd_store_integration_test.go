@@ -211,6 +211,50 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		etcdIntegrationCleanup(t, ctx, store, []string{key})
 	})
 
+	t.Run("SQLite snapshot imports atomically before readiness", func(t *testing.T) {
+		source, _ := openTestStore(t)
+		atom, err := source.CreateAtomAudited(ctx, "migration-source-admin", testAtom("real-quorum-import"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := source.ExportMigrationSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ImportMigrationSnapshot(ctx, snapshot); err != nil {
+			t.Fatalf("ImportMigrationSnapshot: %v", err)
+		}
+		imported, err := NewEtcdAtomBackend(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := imported.GetAtom(ctx, atom.Metadata.ID)
+		if err != nil || got.Metadata.ID != atom.Metadata.ID || got.Spec.Name != atom.Spec.Name {
+			t.Fatalf("imported atom=%#v err=%v", got, err)
+		}
+		byName, err := imported.GetAtomByName(ctx, atom.Metadata.Namespace, atom.Spec.Name)
+		if err != nil || byName.Metadata.ID != atom.Metadata.ID {
+			t.Fatalf("imported atom by name=%#v err=%v", byName, err)
+		}
+		if _, err := imported.GetRevision(ctx, atom.Metadata.ID, 1); err != nil {
+			t.Fatalf("imported revision: %v", err)
+		}
+		audits, err := imported.ListAuditEvents(ctx, atom.Metadata.ID, 10, 0)
+		if err != nil || len(audits) != 1 {
+			t.Fatalf("imported audit rows=%#v err=%v", audits, err)
+		}
+		// The shared quorum fixture's later conformance group expects its active
+		// atom namespace to be isolated. Keep the source-only sidecars and marker
+		// as an import record, and remove this active source atom after verifying it.
+		etcdIntegrationCleanup(t, ctx, store, etcdAtomConformanceCleanupKeys([]domain.Atom{atom}))
+		backendName, err := newID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		created := runAtomRevisionAuditConformance(t, imported, "after-import-"+backendName)
+		etcdIntegrationCleanup(t, ctx, store, etcdAtomConformanceCleanupKeys(created))
+	})
+
 	t.Run("atom revision backend conformance", func(t *testing.T) {
 		backend, err := NewEtcdAtomBackend(store)
 		if err != nil {

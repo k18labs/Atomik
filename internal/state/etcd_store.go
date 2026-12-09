@@ -35,8 +35,15 @@ var (
 const etcdMigrationMarkerKind = "migration_control"
 
 type etcdMigrationMarker struct {
-	Version int    `json:"version"`
-	State   string `json:"state"`
+	Version         int                     `json:"version"`
+	State           string                  `json:"state"`
+	ImportID        string                  `json:"import_id,omitempty"`
+	SnapshotDigest  string                  `json:"snapshot_digest,omitempty"`
+	PlanDigest      string                  `json:"plan_digest,omitempty"`
+	Counts          MigrationSnapshotCounts `json:"counts,omitempty"`
+	ChunkCount      int64                   `json:"chunk_count,omitempty"`
+	NextChunk       int64                   `json:"next_chunk,omitempty"`
+	LastChunkDigest string                  `json:"last_chunk_digest,omitempty"`
 }
 
 func etcdMigrationMarkerKey() string { return etcdKeyPrefix + "migration-control/c3RhdGU" }
@@ -541,7 +548,10 @@ func (s *EtcdStore) migrationList(ctx context.Context, prefix, startAfter string
 	if s == nil || s.client == nil || ctx == nil {
 		return nil, 0, false, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
 	}
-	if err := validateEtcdPrefix(prefix); err != nil {
+	if prefix == etcdKeyPrefix {
+		// The importer must inspect the complete versioned namespace, which is
+		// the one valid prefix that does not terminate at a collection boundary.
+	} else if err := validateEtcdPrefix(prefix); err != nil {
 		return nil, 0, false, err
 	}
 	if revision < 0 || limit <= 0 || limit > maxEtcdPageEntries {
@@ -549,7 +559,11 @@ func (s *EtcdStore) migrationList(ctx context.Context, prefix, startAfter string
 	}
 	startKey := prefix
 	if startAfter != "" {
-		if err := validateEtcdKey(startAfter); err != nil || !strings.HasPrefix(startAfter, prefix) || strings.Contains(strings.TrimPrefix(startAfter, prefix), "/") {
+		if prefix == etcdKeyPrefix {
+			if !strings.HasPrefix(startAfter, prefix) || strings.ContainsRune(startAfter, '\x00') {
+				return nil, 0, false, fmt.Errorf("%w: invalid importer root pagination key", ErrInvalid)
+			}
+		} else if err := validateEtcdKey(startAfter); err != nil || !strings.HasPrefix(startAfter, prefix) || strings.Contains(strings.TrimPrefix(startAfter, prefix), "/") {
 			return nil, 0, false, fmt.Errorf("%w: invalid importer pagination key", ErrInvalid)
 		}
 		startKey = startAfter + "\x00"
