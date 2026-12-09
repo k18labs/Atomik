@@ -52,6 +52,7 @@ func runEtcdAssignmentBackendConformance(t *testing.T, store *EtcdStore, ctx con
 	}
 	runAssignmentReadBackendConformance(t, backend, atom, node, heartbeat)
 	runEtcdConcurrentReservationConformance(t, backend)
+	runEtcdStopStartRaceConformance(t, backend)
 }
 
 // runEtcdConcurrentReservationConformance makes independent workload requests
@@ -127,6 +128,89 @@ func runEtcdConcurrentReservationConformance(t *testing.T, backend *EtcdAtomBack
 	active, err := backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
 	if err != nil || len(active) != 1 || active[0].Reserved.CPUMilli != 100 || active[0].Reserved.MemoryBytes != 1<<20 || active[0].Reserved.PIDs != 1 {
 		t.Fatalf("racing assignments overbooked node: active=%#v err=%v", active, err)
+	}
+}
+
+// runEtcdStopStartRaceConformance checks that an authenticated stop request
+// and the agent's transition into Starting serialize at Etcd's CAS boundary.
+func runEtcdStopStartRaceConformance(t *testing.T, backend *EtcdAtomBackend) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	uniqueID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := "stop-start-race-node-" + uniqueID
+	fingerprint := nodeFingerprint(uniqueID, "stop-start-race")
+	if _, err := backend.RegisterNodeAudited(ctx, "stop-start-race-fixture", NodeRegistration{ID: nodeID, CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 100, MemoryBytes: 1 << 20, PIDs: 1}, Runtimes: []string{"native"}}
+	if _, err := backend.RecordNodeHeartbeat(ctx, nodeID, fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	node, err := backend.GetNode(ctx, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atom := testAtom("stop-start-race-" + uniqueID)
+	atom.Spec.Replicas = 1
+	atom.Spec.Digest = "sha256:" + strings.Repeat("e", 64)
+	atom.Spec.Resources = domain.ResourceRequest{CPUMilli: 100, MemoryBytes: 1 << 20, PIDs: 1}
+	atom, err = backend.CreateAtomAudited(ctx, "stop-start-race-fixture", atom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignments, err := backend.CreateAssignmentSet(ctx, "scheduler-race", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: nodeID, ExpectedHeartbeat: node.Heartbeat, ExpectedHeartbeatAt: node.LastHeartbeat}}, time.Minute, time.Minute)
+	if err != nil || len(assignments) != 1 {
+		t.Fatalf("create race assignment=%#v err=%v", assignments, err)
+	}
+	assignment := assignments[0]
+	if _, err := backend.AcknowledgeAssignment(ctx, assignment.ID, nodeID, fingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := backend.MarkAssignmentStarting(ctx, assignment.ID, nodeID, fingerprint, assignment.FencingEpoch)
+		results <- err
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := backend.RequestAssignmentStop(ctx, "operator-race", assignment.ID, assignment.FencingEpoch)
+		results <- err
+	}()
+	close(start)
+	wg.Wait()
+	close(results)
+	successes, conflicts := 0, 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if errors.Is(err, ErrConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("Etcd stop/start race error: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("Etcd stop/start race outcomes: successes=%d conflicts=%d, want one each", successes, conflicts)
+	}
+	current, err := backend.GetAssignment(ctx, assignment.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State == AssignmentStarting && current.StopRequestedAt != nil || current.State == AssignmentAcknowledged && current.StopRequestedAt == nil {
+		t.Fatalf("Etcd stop/start race violated atomic boundary: %#v", current)
+	}
+	if current.State != AssignmentStarting && current.State != AssignmentAcknowledged {
+		t.Fatalf("unexpected assignment state after Etcd race: %#v", current)
 	}
 }
 
