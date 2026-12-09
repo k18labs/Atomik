@@ -187,7 +187,7 @@ func (c *Client) PublishBondEndpoint(ctx context.Context, nodeID string, publica
 	var record state.EndpointRecord
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version < publication.ExpectedVersion || record.PublishedAt.IsZero() || record.Evidence == nil || *record.Evidence != publication.Evidence {
+	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version < publication.ExpectedVersion || record.PublishedAt.IsZero() || record.ValidUntil.IsZero() || !time.Now().UTC().Before(record.ValidUntil) || record.Evidence == nil || *record.Evidence != publication.Evidence {
 		return state.EndpointRecord{}, errors.New("invalid Bond endpoint response")
 	}
 	var extra any
@@ -240,6 +240,9 @@ func ResolveBondService(spec domain.AtomSpec, view BondNetworkView, queryName st
 	seen := make(map[netip.Addr]struct{})
 	for _, endpoint := range view.Endpoints {
 		if !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
+			continue
+		}
+		if endpoint.Evidence != nil && (endpoint.ValidUntil.IsZero() || !time.Now().UTC().Before(endpoint.ValidUntil)) {
 			continue
 		}
 		if _, ok := authorized[endpoint.Endpoint.Service]; !ok || !endpoint.Endpoint.OverlayAddress.IsValid() {

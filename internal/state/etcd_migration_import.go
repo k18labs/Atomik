@@ -418,7 +418,7 @@ func chunkEtcdMigrationPlan(entries []etcdMigrationPlanEntry, planDigest string,
 		var chunk []etcdMigrationPlanEntry
 		for end := start; end < len(entries); end++ {
 			candidate := append(append([]etcdMigrationPlanEntry(nil), chunk...), entries[end])
-			txn := migrationChunkRequest(candidate, placeholder)
+			txn := withBondViewMarkerBudget(migrationChunkRequest(candidate, placeholder))
 			if len(txn.If)+len(txn.Then) > maxOps || proto.Size(migrationTxnProto(txn)) > maxBytes {
 				if len(chunk) == 0 {
 					return nil, fmt.Errorf("%w: migration row %q cannot fit a bounded transaction", ErrEtcdTxnTooLarge, entries[end].Key)
@@ -434,6 +434,18 @@ func chunkEtcdMigrationPlan(entries []etcdMigrationPlanEntry, planDigest string,
 		start += len(chunk)
 	}
 	return chunks, nil
+}
+
+// withBondViewMarkerBudget mirrors the compare and mutation appended by
+// migrationTransact so chunk sizing includes both its operation and byte cost.
+func withBondViewMarkerBudget(transaction EtcdTransaction) EtcdTransaction {
+	if !bondViewMutation(transaction.Then) {
+		return transaction
+	}
+	key := etcdBondViewVersionKey()
+	transaction.If = append(transaction.If, clientv3.Compare(clientv3.ModRevision(key), "=", int64(^uint64(0)>>1)))
+	transaction.Then = append(transaction.Then, EtcdMutation{Key: key, Value: []byte("bond-view-v1")})
+	return transaction
 }
 
 func migrationChunkRequest(entries []etcdMigrationPlanEntry, marker etcdMigrationMarker) EtcdTransaction {

@@ -155,8 +155,9 @@ type EtcdKV struct {
 // EtcdTransaction groups compare predicates and their success mutations. A
 // failed comparison never performs writes.
 type EtcdTransaction struct {
-	If   []clientv3.Cmp
-	Then []EtcdMutation
+	If       []clientv3.Cmp
+	Then     []EtcdMutation
+	NotAfter time.Time // optional wall-clock deadline for a time-bounded write
 }
 
 // OpenEtcd validates and opens a TLS-only etcd client and confirms that a
@@ -538,10 +539,21 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if s == nil || s.client == nil || ctx == nil {
 		return false, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
 	}
+	if !transaction.NotAfter.IsZero() {
+		if !time.Now().UTC().Before(transaction.NotAfter) {
+			return false, fmt.Errorf("%w: transaction deadline has expired", ErrConflict)
+		}
+		bounded, cancel := context.WithDeadline(ctx, transaction.NotAfter)
+		defer cancel()
+		ctx = bounded
+	}
 	if bondViewMutation(transaction.Then) {
 		markerKey := etcdBondViewVersionKey()
 		markerResponse, markerErr := s.client.Get(ctx, markerKey)
 		if markerErr != nil {
+			if isEtcdWriteDeadlineError(markerErr, transaction.NotAfter) {
+				return false, fmt.Errorf("%w: deadline elapsed during Bond marker preflight", ErrConflict)
+			}
 			return false, fmt.Errorf("read Bond view invalidation marker: %w", markerErr)
 		}
 		if err := s.pinnedClusterID(markerResponse.Header.ClusterId); err != nil {
@@ -566,6 +578,9 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	}
 	guardResponse, err := s.client.Txn(ctx).Then(clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(etcdRecoveryFenceKey())).Commit()
 	if err != nil {
+		if isEtcdWriteDeadlineError(err, transaction.NotAfter) {
+			return false, fmt.Errorf("%w: deadline elapsed during Etcd maintenance preflight", ErrConflict)
+		}
 		return false, fmt.Errorf("read Etcd maintenance state before transaction: %w", err)
 	}
 	if !guardResponse.Succeeded || len(guardResponse.Responses) != 2 {
@@ -657,8 +672,16 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if requestBytes > s.maxTxnBytes {
 		return false, fmt.Errorf("%w: encoded request is %d bytes, limit is %d", ErrEtcdTxnTooLarge, requestBytes, s.maxTxnBytes)
 	}
-	response, err := s.client.Txn(ctx).If(comparisons...).Then(thenOps...).Commit()
+	var response *clientv3.TxnResponse
+	err = submitEtcdTransactionBefore(transaction.NotAfter, func() error {
+		var submitErr error
+		response, submitErr = s.client.Txn(ctx).If(comparisons...).Then(thenOps...).Commit()
+		return submitErr
+	})
 	if err != nil {
+		if !transaction.NotAfter.IsZero() && !time.Now().UTC().Before(transaction.NotAfter) {
+			return false, fmt.Errorf("%w: transaction deadline elapsed before commit completed", ErrConflict)
+		}
 		return false, fmt.Errorf("etcd transaction result may be uncertain; reconcile keys before retrying: %w", err)
 	}
 	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
@@ -668,6 +691,27 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 		return false, ErrEtcdCompareFailed
 	}
 	return true, nil
+}
+
+// submitEtcdTransactionBefore performs the final local deadline check after
+// all preflight reads and immediately before the write RPC. Etcd cannot
+// compare wall-clock time atomically, so callers must treat an uncertain or
+// deadline result as not ready and reconcile through the durable endpoint.
+func submitEtcdTransactionBefore(notAfter time.Time, submit func() error) error {
+	if !notAfter.IsZero() && !time.Now().UTC().Before(notAfter) {
+		return fmt.Errorf("%w: transaction deadline elapsed before write RPC", ErrConflict)
+	}
+	if err := submit(); err != nil {
+		return err
+	}
+	if !notAfter.IsZero() && !time.Now().UTC().Before(notAfter) {
+		return fmt.Errorf("%w: transaction completed after its deadline", ErrConflict)
+	}
+	return nil
+}
+
+func isEtcdWriteDeadlineError(err error, notAfter time.Time) bool {
+	return !notAfter.IsZero() && (!time.Now().UTC().Before(notAfter) || errors.Is(err, context.DeadlineExceeded))
 }
 
 // bondViewMutation identifies state writes that can change an authorized

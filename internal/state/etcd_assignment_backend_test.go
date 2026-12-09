@@ -13,7 +13,34 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestEtcdAssignmentPreflightIncludesViewMarkerBytes(t *testing.T) {
+	key, err := etcdKey("assignments", "byte-budget-assignment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction := EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("assignment")}}}
+	request := &etcdserverpb.TxnRequest{Compare: []*etcdserverpb.Compare{transaction.If[0].GetCompare()}, Success: []*etcdserverpb.RequestOp{mutationRequest(transaction.Then[0])}}
+	withoutMarker := proto.Size(request)
+	markerKey := etcdBondViewVersionKey()
+	markerCompare := clientv3.Compare(clientv3.ModRevision(markerKey), "=", int64(^uint64(0)>>1))
+	request.Compare = append(request.Compare, markerCompare.GetCompare())
+	request.Success = append(request.Success, mutationRequest(EtcdMutation{Key: markerKey, Value: []byte("bond-view-v1")}))
+	withMarker := proto.Size(request)
+	if withMarker <= withoutMarker {
+		t.Fatalf("marker bytes=%d base bytes=%d; want marker overhead", withMarker, withoutMarker)
+	}
+	store := newMemoryEtcdAssignmentStore(20, etcdStoreGuardByteOverhead()+withoutMarker)
+	if err := validateEtcdAssignmentTxn(store, transaction); !errors.Is(err, ErrEtcdTxnTooLarge) {
+		t.Fatalf("assignment preflight without marker bytes err=%v, want ErrEtcdTxnTooLarge", err)
+	}
+	store.maxBytes = etcdStoreGuardByteOverhead() + withMarker
+	if err := validateEtcdAssignmentTxn(store, transaction); err != nil {
+		t.Fatalf("assignment preflight at marker byte bound: %v", err)
+	}
+}
 
 func TestSQLiteAssignmentReadBackendConformance(t *testing.T) {
 	store, _ := openTestStore(t)

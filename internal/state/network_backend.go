@@ -36,6 +36,7 @@ type EndpointRecord struct {
 	Ready       bool              `json:"ready"`
 	Version     int64             `json:"version"`
 	PublishedAt time.Time         `json:"published_at"`
+	ValidUntil  time.Time         `json:"valid_until,omitempty"`
 	Evidence    *network.Evidence `json:"evidence,omitempty"`
 }
 
@@ -266,6 +267,9 @@ func (b *EtcdAtomBackend) PublishNodeOverlay(ctx context.Context, nodeID, certif
 		}
 		ok, err := store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: overlayKey, Value: nodeData}, {Key: etcdBondNetworkVersionKey(), Value: versionDataNext}}})
 		if err != nil {
+			if errors.Is(err, ErrEtcdCompareFailed) {
+				continue
+			}
 			return NodeOverlay{}, err
 		}
 		if ok {
@@ -362,7 +366,7 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 			if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 				return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 			}
-			if old.Ready && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+			if old.Ready && endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 				return old, nil
 			}
 		}
@@ -407,6 +411,9 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 			}
 		}
 		result := endpoint
+		if evidence != nil {
+			result.ValidUntil = validUntil
+		}
 		result.Version, result.PublishedAt = oldVersion+1, time.Now().UTC()
 		endpointData, err := encodeEtcdValue("bond_assignment_endpoint", result)
 		if err != nil {
@@ -435,9 +442,13 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 		} else {
 			comparisons = append(comparisons, clientv3.Compare(clientv3.Version(endpointKey), "=", 0))
 		}
-		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}})
+		transaction := EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}}
+		if evidence != nil {
+			transaction.NotAfter = validUntil
+		}
+		ok, err := b.store.Transact(ctx, transaction)
 		if err != nil {
-			if evidence != nil && errors.Is(err, ErrEtcdCompareFailed) {
+			if errors.Is(err, ErrEtcdCompareFailed) {
 				continue
 			}
 			return EndpointRecord{}, err
@@ -453,7 +464,16 @@ func evidenceEqual(a, b *network.Evidence) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return *a == *b
+	left, right := *a, *b
+	if !left.VerifiedAt.Equal(right.VerifiedAt) {
+		return false
+	}
+	left.VerifiedAt, right.VerifiedAt = time.Time{}, time.Time{}
+	return left == right
+}
+
+func endpointPublicationProofLive(endpoint EndpointRecord, now time.Time) bool {
+	return endpoint.Evidence == nil || !endpoint.ValidUntil.IsZero() && now.Before(endpoint.ValidUntil)
 }
 
 func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity) error {
@@ -518,6 +538,9 @@ func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID
 		if assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.NodeID != nodeID {
 			return fmt.Errorf("%w: endpoint assignment identity is stale", ErrConflict)
 		}
+		if expectedVersion != nil && !current.Ready && *expectedVersion == current.Version-1 {
+			return nil // exact retry after the original withdrawal committed
+		}
 		if expectedVersion != nil && current.Version != *expectedVersion {
 			return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, current.Version, *expectedVersion)
 		}
@@ -550,7 +573,7 @@ func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID
 		}
 		ok, err := b.store.Transact(ctx, EtcdTransaction{If: comparisons, Then: []EtcdMutation{{Key: endpointKey, Value: endpointData}, {Key: metaKey, Value: metaData}}})
 		if err != nil {
-			if expectedVersion != nil && errors.Is(err, ErrEtcdCompareFailed) {
+			if errors.Is(err, ErrEtcdCompareFailed) {
 				continue
 			}
 			return err
@@ -664,7 +687,7 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	}
 	peerIDs := map[string]struct{}{nodeID: {}}
 	for _, endpoint := range endpoints {
-		if !endpoint.Ready {
+		if !endpoint.Ready || !endpointPublicationProofLive(endpoint, evaluatedAt) {
 			continue
 		}
 		identity := endpoint.Endpoint.Identity
@@ -696,6 +719,9 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 		}
 		view.Endpoints = append(view.Endpoints, endpoint)
 		view.ValidUntil = earlierBoundary(view.ValidUntil, assignment.LeaseExpiresAt)
+		if !endpoint.ValidUntil.IsZero() {
+			view.ValidUntil = earlierBoundary(view.ValidUntil, endpoint.ValidUntil)
+		}
 		peerIDs[endpoint.Endpoint.NodeID] = struct{}{}
 	}
 	for peerID := range peerIDs {
@@ -1025,7 +1051,7 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 		if old.Endpoint.OverlayAddress != endpoint.Endpoint.OverlayAddress {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint overlay address is immutable within an assignment epoch", ErrConflict)
 		}
-		if old.Ready && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
+		if old.Ready && endpointPublicationProofLive(old, time.Now().UTC()) && endpointContentEqual(old, endpoint) && evidenceEqual(old.Evidence, evidence) && (expectedVersion == old.Version-1 || expectedVersion == old.Version) {
 			return old, nil
 		}
 	}
@@ -1049,6 +1075,9 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	}
 	now := time.Now().UTC()
 	result := endpoint
+	if evidence != nil {
+		result.ValidUntil = validUntil
+	}
 	result.Version, result.PublishedAt = oldVersion+1, now
 	data, err := json.Marshal(result)
 	if err != nil {
@@ -1147,6 +1176,9 @@ func (s *Store) withdrawAssignmentEndpoint(ctx context.Context, nodeID, certific
 	var tombstone EndpointRecord
 	if err := json.Unmarshal(raw, &tombstone); err != nil {
 		return err
+	}
+	if expectedVersion != nil && !tombstone.Ready && *expectedVersion == currentVersion-1 {
+		return nil // exact retry after the original withdrawal committed
 	}
 	if expectedVersion != nil && currentVersion != *expectedVersion {
 		return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, currentVersion, *expectedVersion)
@@ -1277,8 +1309,14 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 		if !overlayExists || !addressInOverlay(destinationOverlay.OverlayCIDR, record.Endpoint.OverlayAddress) {
 			continue
 		}
+		if !endpointPublicationProofLive(record, evaluatedAt) {
+			continue
+		}
 		view.Endpoints = append(view.Endpoints, record)
 		view.ValidUntil = earlierBoundary(view.ValidUntil, assignmentLease)
+		if !record.ValidUntil.IsZero() {
+			view.ValidUntil = earlierBoundary(view.ValidUntil, record.ValidUntil)
+		}
 		peerIDs[publishedNode] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {

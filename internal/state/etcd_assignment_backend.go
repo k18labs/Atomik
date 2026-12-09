@@ -619,6 +619,12 @@ func validateEtcdAssignmentTxn(store etcdAssignmentStore, transaction EtcdTransa
 		}
 		request.Success = append(request.Success, mutationRequest(mutation))
 	}
+	if bondViewMutation(transaction.Then) {
+		viewMarkerKey := etcdBondViewVersionKey()
+		markerCompare := clientv3.Compare(clientv3.ModRevision(viewMarkerKey), "=", math.MaxInt64)
+		request.Compare = append(request.Compare, markerCompare.GetCompare())
+		request.Success = append(request.Success, mutationRequest(EtcdMutation{Key: viewMarkerKey, Value: []byte("bond-view-v1")}))
+	}
 	if requestBytes := proto.Size(request); requestBytes > store.transactionByteLimit() {
 		return fmt.Errorf("%w: complete assignment request is %d bytes, configured limit is %d", ErrEtcdTxnTooLarge, requestBytes, store.transactionByteLimit())
 	}

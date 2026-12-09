@@ -62,6 +62,7 @@ func (s *bondAPIRecorder) PublishVerifiedAssignmentEndpoint(ctx context.Context,
 		return state.EndpointRecord{}, state.ErrConflict
 	}
 	endpoint.Evidence = &evidence
+	endpoint.ValidUntil = validUntil
 	result, err := s.PublishAssignmentEndpoint(ctx, nodeID, fingerprint, identity, expected, endpoint)
 	if err == nil {
 		s.published = &result

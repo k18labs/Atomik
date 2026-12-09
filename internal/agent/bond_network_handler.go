@@ -258,6 +258,9 @@ func validateBondNetworkView(view state.BondNetworkView, now time.Time) error {
 		if !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
 			return fmt.Errorf("invalid endpoint view")
 		}
+		if endpoint.Evidence != nil && (endpoint.ValidUntil.IsZero() || !endpoint.ValidUntil.After(view.EvaluatedAt)) {
+			return fmt.Errorf("invalid endpoint proof validity")
+		}
 	}
 	return nil
 }

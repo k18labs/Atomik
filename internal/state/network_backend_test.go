@@ -177,6 +177,21 @@ func TestAssignmentLeaseTimestampComparisonUsesInstants(t *testing.T) {
 	}
 }
 
+func TestBondEvidenceEqualitySurvivesJSONTimeRoundTrip(t *testing.T) {
+	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, VerifiedAt: time.Now()}
+	encoded, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded network.Evidence
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !evidence.VerifiedAt.Equal(decoded.VerifiedAt) || !evidenceEqual(&evidence, &decoded) {
+		t.Fatalf("evidence equality failed across JSON time round trip: before=%#v after=%#v", evidence.VerifiedAt, decoded.VerifiedAt)
+	}
+}
+
 func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend, prefix string, seedBonds func(context.Context, string, []domain.Bond) error) {
 	t.Helper()
 	ctx := context.Background()
@@ -324,6 +339,9 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	}
 	if err := backend.WithdrawAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1])); err != nil {
 		t.Fatalf("withdraw exact endpoint: %v", err)
+	}
+	if err := backend.WithdrawAssignmentEndpointVersion(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), published.Version); err != nil {
+		t.Fatalf("retry exact unhealthy report after withdrawal: %v", err)
 	}
 	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0, webEndpoint); !errors.Is(err, ErrConflict) {
 		t.Fatalf("delayed stale endpoint replay after withdrawal error=%v, want ErrConflict", err)
@@ -487,17 +505,56 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil || len(leaseView.Endpoints) != 1 || leaseView.Endpoints[0].Endpoint.Identity.AssignmentID != leaseAssignment.ID || !leaseView.EvaluatedAt.Before(leaseView.ValidUntil) || !leaseView.ValidUntil.Equal(leaseAssignment.LeaseExpiresAt) {
 		t.Fatalf("lease-boundary view=%#v err=%v", leaseView, err)
 	}
+	remainingLease := time.Until(leaseView.ValidUntil)
+	if remainingLease < 30*time.Millisecond {
+		t.Fatalf("lease-boundary fixture has only %s left", remainingLease)
+	}
+	proofValidUntil := time.Now().UTC().Add(min(100*time.Millisecond, remainingLease/2))
+	proofEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: toIdentity(leaseAssignment), NamespaceInode: 22, WorkloadAddress: netip.MustParseAddr("10.20.0.22"), OverlayAddress: leaseEndpoint.Endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: leaseView.Version, VerifiedAt: time.Now().UTC()}
+	verified, err := backend.PublishVerifiedAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 1, leaseView.Version, proofValidUntil, leaseEndpoint, proofEvidence)
+	if err != nil {
+		t.Fatalf("publish verified endpoint with bounded proof: %v", err)
+	}
+	proofView, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
+	if err != nil || len(proofView.Endpoints) != 1 || !proofView.Endpoints[0].ValidUntil.Equal(proofValidUntil) {
+		t.Fatalf("verified endpoint view=%#v err=%v", proofView.Endpoints, err)
+	}
+	if until := time.Until(proofValidUntil); until > 0 {
+		time.Sleep(until + time.Millisecond)
+	}
+	expiredProofView, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
+	if err != nil || len(expiredProofView.Endpoints) != 0 || !expiredProofView.EvaluatedAt.After(proofValidUntil) || !time.Now().UTC().Before(leaseAssignment.LeaseExpiresAt) {
+		t.Fatalf("endpoint with expired proof remained visible: view=%#v err=%v", expiredProofView.Endpoints, err)
+	}
+	expiredProofProbe := createRunning("expired-proof-probe")
+	expiredProbeAtom, err := backend.GetAtom(ctx, expiredProofProbe.AtomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredAddressEndpoint := makeEndpoint(expiredProofProbe, ids[1], expiredProbeAtom.Spec.Namespace+"/"+expiredProbeAtom.Spec.Name, leaseEndpoint.Endpoint.OverlayAddress.String())
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(expiredProofProbe), 0, expiredAddressEndpoint); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expired ready proof released endpoint address before stop: %v", err)
+	}
+	if _, err := backend.RequestAssignmentStop(ctx, "bond-admin", leaseAssignment.ID, leaseAssignment.FencingEpoch); err != nil {
+		t.Fatalf("request stop after proof expiry: %v", err)
+	}
+	if _, err := backend.MarkAssignmentStopped(ctx, leaseAssignment.ID, ids[1], fingerprints[1], leaseAssignment.FencingEpoch); err != nil {
+		t.Fatalf("confirm stop after proof expiry: %v", err)
+	}
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(expiredProofProbe), 0, expiredAddressEndpoint); err != nil {
+		t.Fatalf("stopped assignment did not release expired endpoint address: %v", err)
+	}
 	if until := time.Until(leaseView.ValidUntil); until > 0 {
 		time.Sleep(until)
 	}
-	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 1, leaseEndpoint); !errors.Is(err, ErrConflict) {
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), verified.Version, leaseEndpoint); !errors.Is(err, ErrConflict) {
 		t.Fatalf("publish after lease expiry error=%v, want ErrConflict", err)
 	}
 	if !time.Now().UTC().After(leaseView.ValidUntil) {
 		t.Fatalf("view validity boundary %s has not elapsed", leaseView.ValidUntil)
 	}
 	refreshedLeaseView, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
-	if err != nil || len(refreshedLeaseView.Endpoints) != 0 || refreshedLeaseView.Version != leaseView.Version || refreshedLeaseView.EvaluatedAt.Before(leaseView.ValidUntil) {
+	if err != nil || len(refreshedLeaseView.Endpoints) != 0 || refreshedLeaseView.EvaluatedAt.Before(leaseView.ValidUntil) {
 		t.Fatalf("refreshed view after explicit validity boundary=%#v err=%v; prior version %d is expired", refreshedLeaseView, err, leaseView.Version)
 	}
 	beforeRevoke, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
