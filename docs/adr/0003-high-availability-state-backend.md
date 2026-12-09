@@ -73,6 +73,27 @@ transactions and values may require explicit server limit configuration, so
 the implementation must test the configured bounds and reject oversized work
 before any mutation.
 
+## Current implementation status
+
+The repository now has versioned Etcd records and guarded transactions for the
+management state, assignment lifecycle, agent protocol, and recovery decisions.
+The SQLite exporter and Etcd importer preserve source rows and sequence
+metadata, use digest-bound resumable chunks, and verify the target before
+marking the import ready. Operator tooling documents Etcd snapshot save and
+restore into a new cluster identity, and a persistent recovery fence blocks
+normal state access until credential rotation and old-workload reconciliation
+are explicitly acknowledged. A durable agent-local journal also retries
+confirmed stops after restart without releasing reservations early.
+
+These are implementation slices, not an HA release declaration. Etcd remains
+unwired from daemon configuration, the HA capability remains disabled, and the
+operator must install the recovery fence before starting Atomik after restore.
+The helper records operator assertions; it does not prove credentials were
+rotated or old workloads were stopped. Quorum-loss coverage for assignment
+creation, stop confirmation, node revocation, and audit commits, plus an
+end-to-end restore/recovery run against a real three-member cluster, remain
+release gates.
+
 ## Alternatives considered
 
 - **SQLite with replicated files:** rejected because file replication does not
