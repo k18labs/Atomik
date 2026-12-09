@@ -373,9 +373,6 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	if err := validateDeployment(spec.Deployment, spec.Replicas); err != nil {
 		return Result{}, err
 	}
-	if spec.Deployment.Strategy == "rolling" {
-		return Result{}, unsupported("deployment.strategy", "staged rolling updates are not implemented; use recreate until readiness-aware rollouts are available")
-	}
 	if spec.Restart.Mode == "" {
 		spec.Restart.Mode = "on-failure"
 		if spec.Restart.MaxRetries == 0 && spec.Restart.BackoffMillis == 0 {

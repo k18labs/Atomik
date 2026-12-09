@@ -164,6 +164,7 @@ type fakeRuntime struct {
 	cleanups      int
 	stops         int
 	preparedSpec  domain.AtomSpec
+	prepares      int
 	startOutput   adapter.LogOutput
 }
 
@@ -221,6 +222,7 @@ func TestFailedReconciliationMetricUsesFixedResultLabel(t *testing.T) {
 }
 
 func (r *fakeRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (adapter.Prepared, error) {
+	r.prepares++
 	r.preparedSpec = spec
 	if r.prepareErr != nil {
 		return adapter.Prepared{}, r.prepareErr
@@ -423,6 +425,129 @@ func TestRollingUpdateMaxUnavailableAllowsCapacityBoundedProgress(t *testing.T) 
 	}
 }
 
+func capacityBoundRollingDeployment(t *testing.T, rollbackOnFailure bool) (*memoryStore, *fakeRuntime, *Controller) {
+	t.Helper()
+	atom := testAtom()
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: atom.Spec.Resources,
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	updated := store.atom()
+	updated.Spec.Artifact = "/bin/new-backend"
+	updated.Spec.Deployment = domain.DeploymentPolicy{Strategy: "rolling", MaxUnavailable: 1, RollbackOnFailure: rollbackOnFailure}
+	updated.Metadata.Generation++
+	updated.Metadata.ResourceVersion++
+	updated.Status.ObservedGeneration = 0
+	store.setDesiredRevision(updated)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, _ := runtime.counts()
+	if starts != 1 || stops != 1 || c.totalInstances() != 0 {
+		t.Fatalf("capacity reclamation starts/stops/tracked=%d/%d/%d; want 1/1/0", starts, stops, c.totalInstances())
+	}
+	return store, runtime, c
+}
+
+func TestCapacityReclaimedRollingFailureStaysFailedAfterRestart(t *testing.T) {
+	store, runtime, c := capacityBoundRollingDeployment(t, false)
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	failed := store.atom()
+	if failed.Status.Phase != domain.PhaseFailed || failed.Status.Rollout == nil || failed.Status.Rollout.Phase != "Failed" || failed.Status.Rollout.OldReplicas != 0 {
+		t.Fatalf("capacity-reclaimed failure did not persist a terminal rollout status: %#v", failed.Status)
+	}
+	startsBeforeRestart := runtime.prepares
+	restartedRuntime := newFakeRuntime()
+	restarted := newTestController(store, restartedRuntime)
+	restarted.nodeProvider = c.nodeProvider
+	if err := restarted.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if restartedRuntime.prepares != 0 || store.atom().Status.Rollout == nil || store.atom().Status.Rollout.Phase != "Failed" || runtime.prepares != startsBeforeRestart {
+		t.Fatalf("failed rolling replacement retried after restart: old prepares=%d new prepares=%d status=%#v", runtime.prepares, restartedRuntime.prepares, store.atom().Status)
+	}
+}
+
+func TestCapacityReclaimedRollingFailureRollsBackAndRestartsPriorRevision(t *testing.T) {
+	store, runtime, c := capacityBoundRollingDeployment(t, true)
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack := store.atom()
+	if rolledBack.Metadata.Generation != 3 || rolledBack.Spec.Artifact != "/bin/echo" {
+		t.Fatalf("rolling failure after reclaim did not restore prior revision: %#v", rolledBack)
+	}
+	revision, err := store.GetRevision(context.Background(), rolledBack.Metadata.ID, 3)
+	if err != nil || revision.RollbackTarget != 1 {
+		t.Fatalf("rollback revision=%#v err=%v", revision, err)
+	}
+	restartedRuntime := newFakeRuntime()
+	restarted := newTestController(store, restartedRuntime)
+	restarted.nodeProvider = c.nodeProvider
+	if err := restarted.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready := store.atom()
+	if ready.Metadata.Generation != 3 || ready.Status.Phase != domain.PhaseReady || restartedRuntime.preparedSpec.Artifact != "/bin/echo" {
+		t.Fatalf("restored rolling revision did not recover: atom=%#v spec=%#v", ready, restartedRuntime.preparedSpec)
+	}
+}
+
+func TestRecoveredPreviousGenerationIsProbedBeforeCapacityReclaim(t *testing.T) {
+	var probes atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probes.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	atom := testAtom()
+	atom.Spec.Health = domain.HealthCheck{Kind: "http", Target: server.URL, Interval: time.Hour, Timeout: 100 * time.Millisecond, FailureThreshold: 1}
+	store := newMemoryStore(atom)
+	updated := store.atom()
+	updated.Metadata.Generation = 2
+	updated.Metadata.ResourceVersion = 2
+	updated.Spec.Artifact = "/bin/new-backend"
+	updated.Spec.Deployment = domain.DeploymentPolicy{Strategy: "rolling", MaxUnavailable: 1}
+	updated.Status.Phase = domain.PhaseRunning
+	updated.Status.ObservedGeneration = 2
+	updated.Status.Rollout = &domain.RolloutStatus{PreviousGeneration: 1, TargetGeneration: 2, DesiredReplicas: 1, Phase: "Progressing", UpdatedAt: time.Now().UTC()}
+	store.setDesiredRevision(updated)
+	oldHandle := adapter.Handle{Runtime: domain.RuntimeNative, ID: "recovered-old"}
+	runtime := &recoveringFakeRuntime{fakeRuntime: newFakeRuntime(), recovered: []adapter.RecoveredProcess{{
+		Runtime: domain.RuntimeNative,
+		Owner:   adapter.WorkloadIdentity{AtomID: atom.Metadata.ID, Generation: 1, Replica: 0},
+		Handle:  oldHandle,
+		Status:  adapter.ProcessStatus{ID: oldHandle.ID, State: adapter.ProcessRunning, StartedAt: time.Now().Add(-time.Minute)},
+	}}}
+	runtime.processes[oldHandle.ID] = adapter.ProcessStatus{ID: oldHandle.ID, State: adapter.ProcessRunning, StartedAt: time.Now().Add(-time.Minute)}
+	c := newTestController(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: atom.Spec.Resources,
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, _ := runtime.counts()
+	if probes.Load() != 1 || starts != 0 || stops != 1 {
+		t.Fatalf("recovered old process should be probed before reclaim: probes=%d starts=%d stops=%d", probes.Load(), starts, stops)
+	}
+	if got := store.atom().Status.Reason; got != "RolloutCapacityReclaimed" {
+		t.Fatalf("rollout status reason = %q, want RolloutCapacityReclaimed", got)
+	}
+}
+
 func TestRollingReplacementFailureKeepsOldGenerationRunning(t *testing.T) {
 	atom := testAtom()
 	store, runtime := newMemoryStore(atom), newFakeRuntime()
@@ -443,7 +568,7 @@ func TestRollingReplacementFailureKeepsOldGenerationRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	persisted := store.atom()
-	if persisted.Status.Rollout == nil || persisted.Status.Rollout.Phase != "Failed" || persisted.Status.Rollout.Reason != "ReplacementFailed" || persisted.Status.Rollout.OldReplicas != 1 || persisted.Status.Rollout.ReadyReplicas != 1 {
+	if persisted.Status.Rollout == nil || persisted.Status.Rollout.Phase != "Failed" || persisted.Status.Rollout.Reason != "PrepareFailed" || persisted.Status.Rollout.OldReplicas != 1 || persisted.Status.Rollout.ReadyReplicas != 0 {
 		t.Fatalf("replacement failure was not durably recorded while preserving old readiness: %#v", persisted.Status)
 	}
 	oldStatus, err := runtime.Inspect(context.Background(), adapter.Handle{Runtime: domain.RuntimeNative, ID: "process-1"})

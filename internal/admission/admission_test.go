@@ -76,13 +76,12 @@ func TestValidateProtectedSecretReferences(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsUnimplementedRollingStrategy(t *testing.T) {
+func TestValidateAcceptsRollingStrategy(t *testing.T) {
 	spec := nativeSpec()
-	spec.Deployment.Strategy = "rolling"
-	_, err := Validate(spec, NativeCapabilities())
-	var admissionErr *Error
-	if !errors.As(err, &admissionErr) || admissionErr.Code != CodeUnsupportedCapability || admissionErr.Field != "deployment.strategy" {
-		t.Fatalf("rolling strategy error = %#v", err)
+	spec.Deployment = domain.DeploymentPolicy{Strategy: "rolling", MaxUnavailable: 1, RollbackOnFailure: true}
+	result, err := Validate(spec, NativeCapabilities())
+	if err != nil || result.Spec.Deployment != spec.Deployment {
+		t.Fatalf("valid rolling strategy was not retained: result=%#v err=%v", result, err)
 	}
 }
 

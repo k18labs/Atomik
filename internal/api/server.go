@@ -1209,6 +1209,10 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 		writeError(w, http.StatusConflict, "conflict", "deployment changed; inspect it again before scaling")
 		return
 	}
+	if atom.Spec.Deployment.Strategy == "rolling" && atom.Status.Rollout != nil && atom.Status.Rollout.Phase != "Complete" {
+		writeError(w, http.StatusConflict, "rollout_in_progress", "scaling is unavailable until the rolling deployment completes or is stopped")
+		return
+	}
 	if body.Replicas < 1 || body.Replicas > controller.DefaultMaxReplicas {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_replicas", fmt.Sprintf("replicas must be between 1 and %d", controller.DefaultMaxReplicas))
 		return

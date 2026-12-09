@@ -938,6 +938,31 @@ func TestScaleDeploymentUsesCASBoundsAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestScaleDeploymentRejectsActiveRollingUpdate(t *testing.T) {
+	s, token, store := newTestServer(t, auth.RoleOperator, "default")
+	spec := validSpec()
+	spec.Deployment = domain.DeploymentPolicy{Strategy: "rolling", MaxUnavailable: 1}
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	atom.Status.Rollout = &domain.RolloutStatus{PreviousGeneration: 1, TargetGeneration: 2, DesiredReplicas: spec.Replicas, Phase: "Progressing"}
+	store.atoms[atom.Metadata.ID] = atom
+	path := "/v1/deployments/" + atom.Metadata.ID + "/scale"
+	body := fmt.Sprintf(`{"replicas":3,"expected_generation":%d,"expected_resource_version":%d}`, atom.Metadata.Generation, atom.Metadata.ResourceVersion)
+	w := request(s, http.MethodPost, path, token, body)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "rollout_in_progress") {
+		t.Fatalf("active rollout scale status=%d body=%s", w.Code, w.Body.String())
+	}
+	unchanged, err := store.GetAtom(context.Background(), atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Spec.Replicas != spec.Replicas || unchanged.Metadata.Generation != atom.Metadata.Generation {
+		t.Fatalf("scale changed desired state during rollout: %#v", unchanged)
+	}
+}
+
 func TestConcurrentScaleRequestsWithSameVersionAllowOnlyOneUpdate(t *testing.T) {
 	ctx := context.Background()
 	store, err := state.Open(filepath.Join(t.TempDir(), "atomik.db"))

@@ -283,7 +283,7 @@ func terminalDeploymentFailure(reason string) bool {
 }
 
 func (c *Controller) rollbackFailedDeployment(ctx context.Context, atom *domain.Atom, reason string) (bool, error) {
-	if !atom.Spec.Deployment.RollbackOnFailure || atom.Spec.Deployment.Strategy == "rolling" || !terminalDeploymentFailure(reason) || atom.Metadata.Generation <= 1 {
+	if !atom.Spec.Deployment.RollbackOnFailure || !terminalDeploymentFailure(reason) || atom.Metadata.Generation <= 1 {
 		return false, nil
 	}
 	reader, ok := c.store.(revisionReader)
@@ -507,7 +507,7 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	if isCurrentStopped(atom) {
 		return c.stopAtomWorkloads(ctx, atom, "workload is stopped", domain.PhaseStopped)
 	}
-	if atom.Status.Phase == domain.PhaseFailed && atom.Status.ObservedGeneration == atom.Metadata.Generation && terminalDeploymentFailure(atom.Status.Reason) {
+	if atom.Spec.Deployment.Strategy != "rolling" && atom.Status.Phase == domain.PhaseFailed && atom.Status.ObservedGeneration == atom.Metadata.Generation && terminalDeploymentFailure(atom.Status.Reason) {
 		_, err := c.rollbackFailedDeployment(ctx, atom, atom.Status.Reason)
 		return err // Terminal failures stay failed until a new spec generation is submitted.
 	}
@@ -525,11 +525,29 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		}
 	}
 	sort.Slice(previous, func(i, j int) bool { return previous[i].generation < previous[j].generation })
+	forceRecreate := false
 	if atom.Spec.Deployment.Strategy == "rolling" && len(previous) > 1 {
-		c.mu.Unlock()
-		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RolloutStateInvalid", "multiple previous generations are still running; refusing to stop them automatically", atom.Status.ReadyReplicas, 0)
+		reader, ok := c.store.(revisionReader)
+		if !ok {
+			c.mu.Unlock()
+			return errors.New("cannot verify rollback revision while multiple rollout generations are running")
+		}
+		revision, err := reader.GetRevision(ctx, atom.Metadata.ID, atom.Metadata.Generation)
+		if err != nil {
+			c.mu.Unlock()
+			return fmt.Errorf("verify revision before reconciling multiple rollout generations: %w", err)
+		}
+		if revision.AtomID != atom.Metadata.ID || revision.Number != atom.Metadata.Generation {
+			c.mu.Unlock()
+			return errors.New("current revision identity does not match the active generation")
+		}
+		forceRecreate = revision.RollbackTarget > 0
+		if !forceRecreate {
+			c.mu.Unlock()
+			return c.updateStatus(ctx, atom, domain.PhaseFailed, "RolloutStateInvalid", "multiple previous generations are still running; refusing to stop them automatically", atom.Status.ReadyReplicas, 0)
+		}
 	}
-	rolling := atom.Spec.Deployment.Strategy == "rolling" && len(previous) == 1
+	rolling := atom.Spec.Deployment.Strategy == "rolling" && len(previous) == 1 && !forceRecreate
 	if len(previous) > 0 && !rolling {
 		c.mu.Unlock()
 		for _, existing := range previous {
@@ -562,6 +580,10 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		w = &workload{generation: atom.Metadata.Generation, spec: atom.Spec, resources: atom.Spec.Resources.SchedulingReservation(), instances: make(map[int]instance), retries: retries, exhausted: exhausted, nextAttempt: make(map[int]time.Time)}
 		byGeneration[atom.Metadata.Generation] = w
 	}
+	if atom.Spec.Deployment.Strategy == "rolling" && atom.Status.Phase == domain.PhaseFailed && atom.Status.ObservedGeneration == atom.Metadata.Generation && terminalDeploymentFailure(atom.Status.Reason) {
+		w.failureReason = atom.Status.Reason
+		w.lastError = readyConditionMessage(atom.Status.Conditions)
+	}
 	c.mu.Unlock()
 
 	if reason, message, blocked := readinessBlock(atom.Status); blocked {
@@ -591,6 +613,9 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		}
 	}
 	if atom.Spec.Deployment.Strategy == "rolling" {
+		if err := c.probePreviousReadiness(ctx, atom); err != nil {
+			return err
+		}
 		inProgress, err := c.reconcileRolling(ctx, atom, w, planned, pending)
 		if err != nil {
 			return err
@@ -598,6 +623,18 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		if inProgress {
 			return nil
 		}
+		err = c.startMissing(ctx, atom, w, planned, pending)
+		if w.failureReason != "" {
+			rollout := atom.Status.Rollout
+			if rollout == nil || rollout.TargetGeneration != atom.Metadata.Generation {
+				rollout = &domain.RolloutStatus{PreviousGeneration: atom.Metadata.Generation - 1, TargetGeneration: atom.Metadata.Generation, DesiredReplicas: atom.Spec.Replicas, Phase: "Progressing", UpdatedAt: time.Now().UTC()}
+			} else {
+				copy := *rollout
+				rollout = &copy
+			}
+			return c.failRolling(ctx, atom, w, nil, rollout, w.failureReason, w.lastError)
+		}
+		return err
 	}
 	return c.startMissing(ctx, atom, w, planned, pending)
 }
@@ -890,46 +927,53 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 		}
 	}
 	c.mu.RUnlock()
-	if len(previous) == 0 {
-		allTargetReady := len(target.instances) == atom.Spec.Replicas && readyReplicas(atom, target) == atom.Spec.Replicas
-		if atom.Status.Rollout != nil && atom.Status.Rollout.TargetGeneration == atom.Metadata.Generation && atom.Status.Rollout.Phase != "Complete" && allTargetReady {
-			status := *atom.Status.Rollout
-			status.Phase = "Complete"
-			status.UpdatedReplicas = len(target.instances)
-			status.ReadyReplicas = readyReplicas(atom, target)
-			status.OldReplicas = 0
-			status.UpdatedAt = time.Now().UTC()
-			if err := c.updateStatusWithRollout(ctx, atom, domain.PhaseReady, "", "rolling update completed; all old replicas are stopped", status.ReadyReplicas, atom.Metadata.Generation, &status); err != nil {
-				return true, err
-			}
-			return false, nil
-		}
-		return false, nil
-	}
-	if len(previous) != 1 {
-		return true, c.failAtom(ctx, atom, target, "RolloutStateInvalid", "multiple previous generations are still running; refusing to continue the rolling update")
-	}
-	old := previous[0]
 	rollout := atom.Status.Rollout
-	if rollout == nil || rollout.TargetGeneration != atom.Metadata.Generation || rollout.PreviousGeneration != old.generation {
+	previousGeneration := atom.Metadata.Generation - 1
+	if len(previous) == 1 {
+		previousGeneration = previous[0].generation
+	}
+	if rollout == nil || rollout.TargetGeneration != atom.Metadata.Generation {
 		rollout = &domain.RolloutStatus{
-			PreviousGeneration: old.generation,
+			PreviousGeneration: previousGeneration,
 			TargetGeneration:   atom.Metadata.Generation,
 			DesiredReplicas:    atom.Spec.Replicas,
 			Phase:              "Progressing",
 			UpdatedAt:          time.Now().UTC(),
 		}
 	}
-	rollout = func() *domain.RolloutStatus { copy := *rollout; return &copy }()
+	rolloutCopy := *rollout
+	rollout = &rolloutCopy
+	if target.failureReason != "" {
+		return true, c.failRolling(ctx, atom, target, previous, rollout, target.failureReason, target.lastError)
+	}
+	if len(previous) > 1 {
+		return true, c.failAtom(ctx, atom, target, "RolloutStateInvalid", "multiple previous generations are still running; refusing to continue the rolling update")
+	}
 	if rollout.Phase == "Failed" {
 		return true, nil
 	}
 	rollout.DesiredReplicas = atom.Spec.Replicas
 	rollout.UpdatedReplicas = len(target.instances)
 	rollout.ReadyReplicas = readyReplicas(atom, target)
-	rollout.OldReplicas = len(old.instances)
+	rollout.OldReplicas = previousReplicas(previous)
 	rollout.Phase = "Progressing"
 	rollout.UpdatedAt = time.Now().UTC()
+	if len(previous) == 0 {
+		allTargetReady := len(target.instances) == atom.Spec.Replicas && readyReplicas(atom, target) == atom.Spec.Replicas
+		if atom.Status.Rollout != nil && atom.Status.Rollout.TargetGeneration == atom.Metadata.Generation && atom.Status.Rollout.Phase != "Complete" && allTargetReady {
+			rollout.Phase = "Complete"
+			rollout.Reason = ""
+			rollout.UpdatedReplicas = len(target.instances)
+			rollout.ReadyReplicas = readyReplicas(atom, target)
+			rollout.OldReplicas = 0
+			if err := c.updateStatusWithRollout(ctx, atom, domain.PhaseReady, "", "rolling update completed; all old replicas are stopped", rollout.ReadyReplicas, atom.Metadata.Generation, rollout); err != nil {
+				return true, err
+			}
+			return false, nil
+		}
+		return false, nil
+	}
+	old := previous[0]
 
 	// Prefer replacing a replica with its same-index counterpart. This keeps
 	// scale changes deterministic and avoids terminating any old replica before
@@ -944,27 +988,17 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 	if nextReplica >= 0 {
 		one := map[int]bool{nextReplica: true}
 		if err := c.startMissing(ctx, atom, target, one, pending); err != nil {
-			rollout.Phase = "Failed"
-			rollout.Reason = "ReplacementStartFailed"
-			rollout.UpdatedReplicas = len(target.instances)
-			rollout.ReadyReplicas = readyReplicasForSpec(old.spec, old)
-			rollout.OldReplicas = len(old.instances)
-			rollout.UpdatedAt = time.Now().UTC()
-			message := "replacement could not be started; old replicas remain running for operator recovery"
-			if statusErr := c.updateStatusWithRollout(ctx, atom, domain.PhaseRunning, "RolloutFailed", message, rollout.ReadyReplicas, 0, rollout); statusErr != nil {
-				return true, errors.Join(err, statusErr)
+			if target.failureReason == "" {
+				return true, err
 			}
-			return true, nil
+			return true, errors.Join(err, c.failRolling(ctx, atom, target, previous, rollout, target.failureReason, target.lastError))
 		}
 		if target.failureReason != "" {
-			rollout.Phase = "Failed"
-			rollout.Reason = "ReplacementFailed"
-			rollout.UpdatedReplicas = len(target.instances)
-			rollout.ReadyReplicas = readyReplicasForSpec(old.spec, old)
-			rollout.OldReplicas = len(old.instances)
-			rollout.UpdatedAt = time.Now().UTC()
-			return true, c.updateStatusWithRollout(ctx, atom, domain.PhaseRunning, "RolloutFailed", "replacement failed; old replicas remain running for operator recovery", rollout.ReadyReplicas, 0, rollout)
+			return true, c.failRolling(ctx, atom, target, previous, rollout, target.failureReason, target.lastError)
 		}
+	}
+	if target.failureReason != "" {
+		return true, c.failRolling(ctx, atom, target, previous, rollout, target.failureReason, target.lastError)
 	}
 
 	allTargetReady := len(target.instances) == atom.Spec.Replicas && readyReplicas(atom, target) == atom.Spec.Replicas
@@ -1001,7 +1035,7 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 				}
 				rollout.UpdatedReplicas = len(target.instances)
 				rollout.ReadyReplicas = readyReplicas(atom, target)
-				rollout.OldReplicas = len(old.instances)
+				rollout.OldReplicas = previousReplicas(previous)
 				rollout.UpdatedAt = time.Now().UTC()
 				if err := c.updateStatusWithRollout(ctx, atom, domain.PhaseRunning, "RolloutCapacityReclaimed", "stopped one old replica within max_unavailable to free capacity for its replacement", rollout.ReadyReplicas, 0, rollout); err != nil {
 					return true, err
@@ -1013,7 +1047,7 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 
 	rollout.UpdatedReplicas = len(target.instances)
 	rollout.ReadyReplicas = readyReplicas(atom, target)
-	rollout.OldReplicas = len(old.instances)
+	rollout.OldReplicas = previousReplicas(previous)
 	rollout.UpdatedAt = time.Now().UTC()
 	if len(old.instances) == 0 && allTargetReady {
 		clearWorkloadSecrets(old)
@@ -1038,6 +1072,165 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 		return true, err
 	}
 	return true, nil
+}
+
+func previousReplicas(previous []*workload) int {
+	total := 0
+	for _, w := range previous {
+		total += len(w.instances)
+	}
+	return total
+}
+
+func readyConditionMessage(conditions []domain.Condition) string {
+	for _, condition := range conditions {
+		if condition.Type == "Ready" {
+			return condition.Message
+		}
+	}
+	return ""
+}
+
+func (c *Controller) failRolloutOnUnknown(ctx context.Context, atom *domain.Atom, w *workload, reason, message string) error {
+	if err := c.failAtom(ctx, atom, w, reason, message); err != nil {
+		return err
+	}
+	return errors.New("rolling update stopped because previous runtime state is unconfirmed")
+}
+
+func (c *Controller) failRolling(ctx context.Context, atom *domain.Atom, target *workload, previous []*workload, rollout *domain.RolloutStatus, reason, message string) error {
+	if reason == "" {
+		reason = "StartFailed"
+	}
+	if message == "" {
+		message = "replacement failed"
+	}
+	rollout.Phase = "Failed"
+	rollout.Reason = reason
+	rollout.DesiredReplicas = atom.Spec.Replicas
+	rollout.UpdatedReplicas = len(target.instances)
+	rollout.ReadyReplicas = readyReplicas(atom, target)
+	rollout.OldReplicas = previousReplicas(previous)
+	rollout.UpdatedAt = time.Now().UTC()
+	available := rollout.ReadyReplicas
+	for _, old := range previous {
+		available += readyReplicasForSpec(old.spec, old)
+	}
+	if available > atom.Spec.Replicas {
+		available = atom.Spec.Replicas
+	}
+	if len(previous) > 0 {
+		message += "; previous replicas remain available where they are still running"
+	} else {
+		message += "; no previous replicas remain running"
+	}
+	if err := c.updateStatusWithRollout(ctx, atom, domain.PhaseFailed, reason, message, available, atom.Metadata.Generation, rollout); err != nil {
+		return err
+	}
+	_, err := c.rollbackFailedDeployment(ctx, atom, reason)
+	return err
+}
+
+func (c *Controller) probePreviousReadiness(ctx context.Context, atom *domain.Atom) error {
+	c.mu.RLock()
+	byGeneration := c.workloads[atom.Metadata.ID]
+	var previous []*workload
+	for generation, existing := range byGeneration {
+		if generation != atom.Metadata.Generation && len(existing.instances) > 0 && existing.spec.Health.Kind != "" {
+			previous = append(previous, existing)
+		}
+	}
+	c.mu.RUnlock()
+	type probeJob struct {
+		w       *workload
+		index   int
+		current instance
+	}
+	type probeResult struct {
+		job probeJob
+		err error
+	}
+	var jobs []probeJob
+	environments := make(map[*workload][]string, len(previous))
+	for _, w := range previous {
+		indices := make([]int, 0, len(w.instances))
+		for index := range w.instances {
+			indices = append(indices, index)
+		}
+		sort.Ints(indices)
+		for _, index := range indices {
+			current := w.instances[index]
+			now := time.Now()
+			if !current.lastHealthRun.IsZero() && now.Sub(current.lastHealthRun) < w.spec.Health.Interval {
+				continue
+			}
+			status, err := c.runtime.Inspect(ctx, current.handle)
+			if err != nil {
+				return c.failRolloutOnUnknown(ctx, atom, w, "RuntimeStateUnknown", fmt.Sprintf("cannot inspect previous generation %d replica %d before rollout: %v", w.generation, index, err))
+			}
+			if status.State != adapter.ProcessRunning {
+				if status.State != adapter.ProcessExited {
+					return c.failRolloutOnUnknown(ctx, atom, w, "RuntimeStateUnknown", fmt.Sprintf("previous generation %d replica %d has unknown runtime state", w.generation, index))
+				}
+				current.healthy = false
+				w.instances[index] = current
+				continue
+			}
+			if w.spec.Health.Kind == "exec" {
+				if _, exists := environments[w]; !exists {
+					launchSpec, resolveErr := c.resolveWorkloadSpec(ctx, w.spec, w)
+					if resolveErr != nil {
+						environments[w] = nil
+					} else {
+						environments[w] = workloadEnvironment(launchSpec.Environment)
+					}
+				}
+				if environments[w] == nil {
+					current.healthy = false
+					current.lastHealthRun = now
+					w.instances[index] = current
+					continue
+				}
+			}
+			jobs = append(jobs, probeJob{w: w, index: index, current: current})
+		}
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	results := make(chan probeResult, len(jobs))
+	semaphore := make(chan struct{}, maxConcurrentHealthProbes)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		job := job
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				results <- probeResult{job: job, err: ctx.Err()}
+				return
+			}
+			results <- probeResult{job: job, err: health.Check(ctx, job.w.spec.Health, true, environments[job.w], nil)}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for result := range results {
+		current := result.job.current
+		current.lastHealthRun = time.Now()
+		if result.err == nil {
+			current.healthy = true
+			current.healthFailures = 0
+		} else {
+			current.healthy = false
+			current.healthFailures++
+		}
+		result.job.w.instances[result.job.index] = current
+	}
+	return ctx.Err()
 }
 
 func replicaReady(atom *domain.Atom, replica instance) bool {
@@ -1243,6 +1436,9 @@ func (c *Controller) failAtom(ctx context.Context, atom *domain.Atom, w *workloa
 	}
 	if err := c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, readyReplicas(atom, w), observed); err != nil {
 		return err
+	}
+	if atom.Spec.Deployment.Strategy == "rolling" {
+		return nil // reconcileRolling persists rollout failure state before attempting rollback.
 	}
 	_, err := c.rollbackFailedDeployment(ctx, atom, reason)
 	return err
