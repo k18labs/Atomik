@@ -99,6 +99,17 @@ ATOMIK_SOURCE_REVISION="$(git rev-parse HEAD)" go run ./cmd/atomik-state-bench \
   -hardware "record CPU and memory here" > sqlite-audited-create.json
 ```
 
+Five 100-sample Linux AMD64 runs from commit `2545948` are recorded as
+`linux-amd64-docker-desktop-2545948-state-create-run1.json` through `run5.json`.
+For audited SQLite creates, median per-run p50 latency was 1.17 ms
+(range 1.07–1.28 ms), p95 was 1.61 ms (1.32–2.05 ms), and p99 was 2.50 ms
+(1.64–4.76 ms). Median throughput was 882 operations/second
+(760–1,006). These preliminary results use a temporary database inside the
+Docker Desktop Linux VM. They include SQLite WAL `synchronous=FULL` durable
+audited creates, but exclude the HTTP API, controller scheduling, and workload
+startup; the p99 spread also warrants repeats on quieter representative Linux
+hardware before capacity decisions.
+
 `linux-amd64-docker-desktop-7094299-native-lifecycle.json` is one 20-sample
 preliminary run on the same Docker Desktop Linux VM described above. Durable
 start measured 4.24 ms p50 / 8.94 ms p95; stop and cleanup measured 2.25 ms

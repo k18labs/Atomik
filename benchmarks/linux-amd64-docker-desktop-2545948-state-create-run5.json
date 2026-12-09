@@ -1,0 +1,19 @@
+{
+  "measured_at_utc": "2026-12-09T15:44:35Z",
+  "source_revision": "2545948",
+  "operation": "sqlite_audited_create",
+  "backend": "sqlite_wal_synchronous_full",
+  "hardware": "Docker Desktop Linux VM on AMD Ryzen 7 7800X3D host; 8 visible CPUs, 32 GiB reported memory",
+  "go_version": "go1.27.4",
+  "os": "linux",
+  "architecture": "amd64",
+  "cpu_count": 8,
+  "gomaxprocs": 8,
+  "samples": 100,
+  "warmup_operations": 10,
+  "p50_latency_us": 1280.694,
+  "p95_latency_us": 2053.992,
+  "p99_latency_us": 3237.833,
+  "mean_latency_us": 1236.10409,
+  "operations_per_second": 808.9300179110048
+}
