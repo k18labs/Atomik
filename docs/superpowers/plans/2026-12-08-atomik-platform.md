@@ -94,7 +94,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Test end-to-end assignment execution, restart adoption, stale fencing, administrator stop, and a control-plane partition after lease expiry; keep the reservation held until stop confirmation returns.
 - [x] Persist append-only, certificate-attributed agent recovery decisions and prevent recovered workload adoption until the decision is durably recorded.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
-- [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
+- [x] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests. General distributed capability remains disabled pending the shared-state and broader partition/recovery release gates below.
 - [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
 - [x] Add the OCI adapter with digest-pinned image lifecycle and truthful capability reporting; unsupported mandatory OCI features fail closed.
 - [ ] Evaluate microVM and optional K18 integrations without overstating their guarantees.
