@@ -41,6 +41,7 @@ var (
 	_                         AtomRevisionBackend = (*Store)(nil)
 	_                         AtomRevisionBackend = (*EtcdAtomBackend)(nil)
 	_                         ManagementBackend   = (*EtcdAtomBackend)(nil)
+	_                         DaemonBackend       = (*EtcdAtomBackend)(nil)
 )
 
 func NewEtcdAtomBackend(store *EtcdStore) (*EtcdAtomBackend, error) {
@@ -50,7 +51,16 @@ func NewEtcdAtomBackend(store *EtcdStore) (*EtcdAtomBackend, error) {
 	return &EtcdAtomBackend{store: store}, nil
 }
 
-func (b *EtcdAtomBackend) Ping(ctx context.Context) error { return b.store.Ping(ctx) }
+func (b *EtcdAtomBackend) Ping(ctx context.Context) error {
+	return b.store.VerifyOperationalReadiness(ctx)
+}
+
+func (b *EtcdAtomBackend) Close() error {
+	if b == nil || b.store == nil {
+		return nil
+	}
+	return b.store.Close()
+}
 
 type etcdAtomNameIndex struct {
 	AtomID string `json:"atom_id"`

@@ -26,12 +26,13 @@ const (
 )
 
 var (
-	ErrEtcdCompareFailed         = errors.New("etcd compare failed; reconcile deterministic keys before retrying because an earlier attempt may have committed")
-	ErrEtcdTxnTooLarge           = errors.New("etcd transaction exceeds configured limits")
-	ErrEtcdMigrationInProgress   = errors.New("etcd migration is in progress")
-	ErrEtcdMigrationStateInvalid = errors.New("etcd migration control state is invalid")
-	ErrEtcdRecoveryFenceActive   = errors.New("etcd recovery fence is active")
-	ErrEtcdRecoveryFenceInvalid  = errors.New("etcd recovery fence is invalid")
+	ErrEtcdCompareFailed           = errors.New("etcd compare failed; reconcile deterministic keys before retrying because an earlier attempt may have committed")
+	ErrEtcdTxnTooLarge             = errors.New("etcd transaction exceeds configured limits")
+	ErrEtcdMigrationInProgress     = errors.New("etcd migration is in progress")
+	ErrEtcdMigrationStateInvalid   = errors.New("etcd migration control state is invalid")
+	ErrEtcdRecoveryFenceActive     = errors.New("etcd recovery fence is active")
+	ErrEtcdRecoveryFenceInvalid    = errors.New("etcd recovery fence is invalid")
+	ErrEtcdClusterIdentityMismatch = errors.New("etcd cluster identity does not match the imported state")
 )
 
 const etcdMigrationMarkerKind = "migration_control"
@@ -39,6 +40,7 @@ const etcdMigrationMarkerKind = "migration_control"
 type etcdMigrationMarker struct {
 	Version         int                     `json:"version"`
 	State           string                  `json:"state"`
+	ClusterID       uint64                  `json:"cluster_id,omitempty"`
 	ImportID        string                  `json:"import_id,omitempty"`
 	SnapshotDigest  string                  `json:"snapshot_digest,omitempty"`
 	PlanDigest      string                  `json:"plan_digest,omitempty"`
@@ -55,16 +57,16 @@ func decodeEtcdMigrationMarker(raw []byte) (etcdMigrationMarker, error) {
 	if err := decodeEtcdValue(raw, etcdMigrationMarkerKind, &marker); err != nil {
 		return marker, fmt.Errorf("%w: %v", ErrEtcdMigrationStateInvalid, err)
 	}
-	if marker.Version != 1 || (marker.State != "ready" && marker.State != "importing") {
+	if marker.Version != 1 || (marker.State != "ready" && marker.State != "importing") || marker.State == "ready" && marker.ClusterID == 0 {
 		return marker, ErrEtcdMigrationStateInvalid
 	}
 	return marker, nil
 }
 
-func migrationReadyCompare(raw []byte, exists bool, modRevision int64) (clientv3.Cmp, error) {
+func migrationReadyCompare(raw []byte, exists bool, modRevision int64, clusterID uint64) (clientv3.Cmp, error) {
 	key := etcdMigrationMarkerKey()
 	if !exists {
-		return clientv3.Compare(clientv3.Version(key), "=", 0), nil
+		return clientv3.Cmp{}, ErrEtcdMigrationStateInvalid
 	}
 	marker, err := decodeEtcdMigrationMarker(raw)
 	if err != nil {
@@ -73,15 +75,18 @@ func migrationReadyCompare(raw []byte, exists bool, modRevision int64) (clientv3
 	if marker.State != "ready" {
 		return clientv3.Cmp{}, ErrEtcdMigrationInProgress
 	}
+	if clusterID == 0 || marker.ClusterID != clusterID {
+		return clientv3.Cmp{}, ErrEtcdClusterIdentityMismatch
+	}
 	if modRevision <= 0 {
 		return clientv3.Cmp{}, ErrEtcdMigrationStateInvalid
 	}
 	return clientv3.Compare(clientv3.ModRevision(key), "=", modRevision), nil
 }
 
-func checkMigrationMarker(raw []byte, exists bool) error {
+func checkMigrationMarker(raw []byte, exists bool, clusterID uint64) error {
 	if !exists {
-		return nil
+		return ErrEtcdMigrationStateInvalid
 	}
 	marker, err := decodeEtcdMigrationMarker(raw)
 	if err != nil {
@@ -89,6 +94,9 @@ func checkMigrationMarker(raw []byte, exists bool) error {
 	}
 	if marker.State != "ready" {
 		return ErrEtcdMigrationInProgress
+	}
+	if clusterID == 0 || marker.ClusterID != clusterID {
+		return ErrEtcdClusterIdentityMismatch
 	}
 	return nil
 }
@@ -119,11 +127,13 @@ type EtcdOptions struct {
 	MaxTxnBytes int
 }
 
-// EtcdStore provides linearizable reads and bounded atomic transactions. The
-// higher-level EtcdAtomBackend implements ManagementBackend; daemon wiring stays
-// gated until offline migration and backend-aware restore recovery are ready.
+// EtcdStore provides linearizable reads and bounded atomic transactions. Its
+// daemon-specific readiness check requires an imported ready marker and rejects
+// an active restore fence; low-level importer and recovery operations continue
+// to use Ping so they can access stores that are not yet ready for workloads.
 type EtcdStore struct {
 	client      *clientv3.Client
+	clusterID   uint64
 	maxTxnOps   int
 	maxTxnBytes int
 }
@@ -202,6 +212,12 @@ func OpenEtcd(ctx context.Context, options EtcdOptions) (*EtcdStore, error) {
 		return nil, fmt.Errorf("create etcd client: %w", err)
 	}
 	store := &EtcdStore{client: client, maxTxnOps: options.MaxTxnOps, maxTxnBytes: options.MaxTxnBytes}
+	clusterID, err := store.readClusterID(ctx)
+	if err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("read Etcd cluster identity: %w", err)
+	}
+	store.clusterID = clusterID
 	if err := store.Ping(ctx); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("connect to etcd with a linearizable read: %w", err)
@@ -216,17 +232,102 @@ func (s *EtcdStore) Close() error {
 	return s.client.Close()
 }
 
+func (s *EtcdStore) migrationClusterID() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.clusterID
+}
+
+// ClusterIDHex reports the Etcd cluster identity pinned when this store was
+// opened, in the canonical lowercase hexadecimal form used by recovery records.
+func (s *EtcdStore) ClusterIDHex() string {
+	if s == nil || s.clusterID == 0 {
+		return ""
+	}
+	return formatEtcdClusterID(s.clusterID)
+}
+
 // Ping uses etcd's default linearizable read semantics; it never requests a
 // serializable member-local read.
 func (s *EtcdStore) Ping(ctx context.Context) error {
 	if s == nil || s.client == nil || ctx == nil {
 		return fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
 	}
-	_, err := s.client.Get(ctx, etcdKeyPrefix+"health")
+	response, err := s.client.Get(ctx, etcdKeyPrefix+"health")
 	if err != nil {
 		return fmt.Errorf("linearizable etcd read: %w", err)
 	}
+	if response.Header == nil || response.Header.ClusterId == 0 || response.Header.ClusterId != s.clusterID {
+		return ErrEtcdClusterIdentityMismatch
+	}
 	return nil
+}
+
+func (s *EtcdStore) readClusterID(ctx context.Context) (uint64, error) {
+	if s == nil || s.client == nil || ctx == nil {
+		return 0, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
+	}
+	response, err := s.client.Get(ctx, etcdKeyPrefix+"health")
+	if err != nil {
+		return 0, fmt.Errorf("linearizable etcd read: %w", err)
+	}
+	if response.Header == nil || response.Header.ClusterId == 0 {
+		return 0, ErrEtcdClusterIdentityMismatch
+	}
+	return response.Header.ClusterId, nil
+}
+
+func (s *EtcdStore) pinnedClusterID(responseClusterID uint64) error {
+	if s == nil || s.clusterID == 0 || responseClusterID == 0 || responseClusterID != s.clusterID {
+		return ErrEtcdClusterIdentityMismatch
+	}
+	return nil
+}
+
+// VerifyOperationalReadiness checks that the imported-state marker is present
+// and ready and that no active or invalid restore fence blocks execution. It
+// reads both control records in one linearizable transaction. OpenEtcd and Ping
+// intentionally remain lower-level connection checks for offline migration and
+// recovery tools.
+func (s *EtcdStore) VerifyOperationalReadiness(ctx context.Context) error {
+	if s == nil || s.client == nil || ctx == nil {
+		return fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
+	}
+	response, err := s.client.Txn(ctx).Then(clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(etcdRecoveryFenceKey())).Commit()
+	if err != nil {
+		return fmt.Errorf("linearizable etcd operational readiness probe: %w", err)
+	}
+	if !response.Succeeded || len(response.Responses) != 2 {
+		return fmt.Errorf("%w: invalid operational readiness probe response", errInvalidEtcdEncoding)
+	}
+	markerResponse := response.Responses[0].GetResponseRange()
+	fenceResponse := response.Responses[1].GetResponseRange()
+	if markerResponse == nil || fenceResponse == nil || len(markerResponse.Kvs) > 1 || len(fenceResponse.Kvs) > 1 {
+		return fmt.Errorf("%w: invalid operational readiness control records", errInvalidEtcdEncoding)
+	}
+	var markerRaw, fenceRaw []byte
+	markerExists, fenceExists := len(markerResponse.Kvs) == 1, len(fenceResponse.Kvs) == 1
+	if markerExists {
+		markerRaw = markerResponse.Kvs[0].Value
+	}
+	if fenceExists {
+		fenceRaw = fenceResponse.Kvs[0].Value
+	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return err
+	}
+	return validateEtcdOperationalReadiness(markerRaw, markerExists, fenceRaw, fenceExists, response.Header.ClusterId)
+}
+
+func validateEtcdOperationalReadiness(markerRaw []byte, markerExists bool, fenceRaw []byte, fenceExists bool, clusterID uint64) error {
+	if err := checkEtcdRecoveryFence(fenceRaw, fenceExists); err != nil {
+		return err
+	}
+	if !markerExists {
+		return fmt.Errorf("%w: imported-state ready marker is missing", ErrEtcdMigrationStateInvalid)
+	}
+	return checkMigrationMarker(markerRaw, true, clusterID)
 }
 
 // Get performs a linearizable exact-key read and returns the value and its
@@ -293,6 +394,9 @@ func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]Etc
 	if !response.Succeeded || len(response.Responses) != len(keys)+2 {
 		return nil, 0, fmt.Errorf("%w: invalid exact-key read transaction response", errInvalidEtcdEncoding)
 	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return nil, 0, err
+	}
 	markerResponse := response.Responses[0].GetResponseRange()
 	fenceResponse := response.Responses[1].GetResponseRange()
 	if markerResponse == nil || fenceResponse == nil || len(markerResponse.Kvs) > 1 || len(fenceResponse.Kvs) > 1 {
@@ -302,14 +406,14 @@ func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]Etc
 	if len(markerResponse.Kvs) == 1 {
 		markerRaw = markerResponse.Kvs[0].Value
 	}
-	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1); err != nil {
-		return nil, 0, err
-	}
 	var fenceRaw []byte
 	if len(fenceResponse.Kvs) == 1 {
 		fenceRaw = fenceResponse.Kvs[0].Value
 	}
 	if err := checkEtcdRecoveryFence(fenceRaw, len(fenceResponse.Kvs) == 1); err != nil {
+		return nil, 0, err
+	}
+	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1, response.Header.ClusterId); err != nil {
 		return nil, 0, err
 	}
 	values := make(map[string]EtcdKV, len(keys))
@@ -378,6 +482,9 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 	if !response.Succeeded || len(response.Responses) != 3 {
 		return nil, 0, false, fmt.Errorf("%w: invalid guarded prefix response", errInvalidEtcdEncoding)
 	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return nil, 0, false, err
+	}
 	markerResponse := response.Responses[0].GetResponseRange()
 	fenceResponse := response.Responses[1].GetResponseRange()
 	dataResponse := response.Responses[2].GetResponseRange()
@@ -388,14 +495,14 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 	if len(markerResponse.Kvs) == 1 {
 		markerRaw = markerResponse.Kvs[0].Value
 	}
-	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1); err != nil {
-		return nil, 0, false, err
-	}
 	var fenceRaw []byte
 	if len(fenceResponse.Kvs) == 1 {
 		fenceRaw = fenceResponse.Kvs[0].Value
 	}
 	if err := checkEtcdRecoveryFence(fenceRaw, len(fenceResponse.Kvs) == 1); err != nil {
+		return nil, 0, false, err
+	}
+	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1, response.Header.ClusterId); err != nil {
 		return nil, 0, false, err
 	}
 	values := make([]EtcdKV, 0, len(dataResponse.Kvs))
@@ -434,6 +541,9 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if !guardResponse.Succeeded || len(guardResponse.Responses) != 2 {
 		return false, fmt.Errorf("%w: invalid Etcd maintenance state response", errInvalidEtcdEncoding)
 	}
+	if err := s.pinnedClusterID(guardResponse.Header.ClusterId); err != nil {
+		return false, err
+	}
 	markerRange := guardResponse.Responses[0].GetResponseRange()
 	fenceRange := guardResponse.Responses[1].GetResponseRange()
 	if markerRange == nil || fenceRange == nil || len(markerRange.Kvs) > 1 || len(fenceRange.Kvs) > 1 {
@@ -448,10 +558,6 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if markerExists {
 		markerModRevision = markerRange.Kvs[0].ModRevision
 	}
-	readyCompare, err := migrationReadyCompare(markerRaw, markerExists, markerModRevision)
-	if err != nil {
-		return false, err
-	}
 	fenceExists := len(fenceRange.Kvs) == 1
 	var fenceRaw []byte
 	var fenceModRevision int64
@@ -460,6 +566,10 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 		fenceModRevision = fenceRange.Kvs[0].ModRevision
 	}
 	if err := checkEtcdRecoveryFence(fenceRaw, fenceExists); err != nil {
+		return false, err
+	}
+	readyCompare, err := migrationReadyCompare(markerRaw, markerExists, markerModRevision, guardResponse.Header.ClusterId)
+	if err != nil {
 		return false, err
 	}
 	fenceCompare, err := etcdRecoveryFenceCompare(fenceExists, fenceModRevision)
@@ -521,6 +631,9 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if err != nil {
 		return false, fmt.Errorf("etcd transaction result may be uncertain; reconcile keys before retrying: %w", err)
 	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return false, err
+	}
 	if !response.Succeeded {
 		return false, ErrEtcdCompareFailed
 	}
@@ -540,6 +653,9 @@ func (s *EtcdStore) migrationGet(ctx context.Context, key string) ([]byte, int64
 	}
 	response, err := s.client.Get(ctx, key)
 	if err != nil {
+		return nil, 0, false, err
+	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
 		return nil, 0, false, err
 	}
 	if len(response.Kvs) == 0 {
@@ -581,6 +697,9 @@ func (s *EtcdStore) migrationGetMany(ctx context.Context, keys ...string) (map[s
 	}
 	if !response.Succeeded || len(response.Responses) != len(keys) {
 		return nil, 0, errInvalidEtcdEncoding
+	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return nil, 0, err
 	}
 	values := make(map[string]EtcdKV, len(keys))
 	for i, item := range response.Responses {
@@ -640,6 +759,9 @@ func (s *EtcdStore) migrationList(ctx context.Context, prefix, startAfter string
 	}
 	if !resp.Succeeded || len(resp.Responses) != 1 || resp.Responses[0].GetResponseRange() == nil {
 		return nil, 0, false, errInvalidEtcdEncoding
+	}
+	if err := s.pinnedClusterID(resp.Header.ClusterId); err != nil {
+		return nil, 0, false, err
 	}
 	rr := resp.Responses[0].GetResponseRange()
 	values := make([]EtcdKV, 0, len(rr.Kvs))
@@ -703,6 +825,9 @@ func (s *EtcdStore) migrationTransact(ctx context.Context, transaction EtcdTrans
 	resp, err := s.client.Txn(ctx).If(comparisons...).Then(ops...).Commit()
 	if err != nil {
 		return false, fmt.Errorf("importer transaction result may be uncertain: %w", err)
+	}
+	if err := s.pinnedClusterID(resp.Header.ClusterId); err != nil {
+		return false, err
 	}
 	if !resp.Succeeded {
 		return false, ErrEtcdCompareFailed

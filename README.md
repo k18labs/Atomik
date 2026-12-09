@@ -67,9 +67,24 @@ The command prints `secret://backend-api-v1`. Add it to the manifest as `[atom.s
 
 Authenticated `GET /metrics` exposes Prometheus request counts and latency histograms with bounded route, method, and status labels, plus fixed-label reconciliation and scheduling counters and duration histograms. In standalone mode it also reports local node availability and reserved CPU, memory, and PID gauges; these reservations guide placement and do not claim that native resource limits are enforced. Administrators can review the append-only management log at `GET /v1/audit`, admission and distributed placement decisions at `GET /v1/policy-decisions`, and node enrollment/revocation actions at `GET /v1/node-audit`. Policy records contain the actor, accepted/rejected outcome, a bounded reason code, and optional subject ID; they exclude manifests and request bodies. Accepted placement records are committed with assignment reservations, and pending placement records preserve the scheduler's stable reason code.
 
-### Etcd primitive integration checks
+### Experimental Etcd state backend
 
-The optional etcd v3 client primitives can be checked against a real three-member quorum. This suite uses short-lived, test-only TLS keys and a local Docker Compose cluster; it does not turn on HA management state or prove assignment-level failover.
+The daemon can use the implemented Etcd management backend when selected explicitly. SQLite remains the default and needs no external service. Etcd mode requires HTTPS endpoints and an operator-provisioned mTLS CA, client certificate, and key:
+
+```sh
+atomikd standalone \
+  --state-backend etcd \
+  --etcd-endpoints https://etcd-a.example:2379,https://etcd-b.example:2379,https://etcd-c.example:2379 \
+  --etcd-ca /etc/atomik/etcd-ca.crt \
+  --etcd-client-cert /etc/atomik/atomik-client.crt \
+  --etcd-client-key /etc/atomik/atomik-client.key
+```
+
+The daemon refuses to start unless the cluster has a completed migration ready marker bound to the live Etcd cluster ID and no active or invalid restore fence. `/readyz` repeats those checks, and every normal Etcd read/write requires the ready marker to remain present. Restoring a snapshot into Etcd creates a different cluster ID, so readiness stays blocked even if the restored snapshot has no recovery-fence key; the recovery acknowledgement must atomically clear the fence and rebind the marker. `OpenEtcd` alone only checks connectivity and is not a readiness signal. The backend remains experimental: daemon wiring does not enable `distributed_agents` or claim HA production readiness, and the offline migration/restore command workflow and quorum-loss release gates are not complete. Do not point live workloads at an Etcd cluster until those workflows and gates are complete. The fence acknowledgement records operator assertions; it cannot prove that credentials were actually rotated or old workloads were stopped.
+
+### Etcd integration checks
+
+The optional Etcd v3 backend can be checked against a real three-member quorum. This suite uses short-lived, test-only TLS keys and a local Docker Compose cluster; running it does not enable Etcd mode in the daemon or prove assignment-level failover.
 
 On Linux or macOS with Go, Docker Compose, and GNU Make installed, run:
 
@@ -91,7 +106,7 @@ For an operator-managed test cluster, the same suite can run directly with `ATOM
 go test -tags=etcdintegration ./internal/state -run '^TestEtcdStoreRealQuorum$' -count=1 -v
 ```
 
-The test checks the cluster member list and skips in ordinary builds unless the `etcdintegration` build tag is enabled. `EtcdStore` remains a primitive client and does not implement `ManagementBackend`.
+The test checks the cluster member list and skips in ordinary builds unless the `etcdintegration` build tag is enabled. It exercises `EtcdStore` primitives and backend conformance against a real quorum, but does not prove assignment-level failover or production HA readiness.
 
 To enable the heartbeat listener, provide an operator-managed server certificate, private key, and CA bundle for agent client certificates:
 

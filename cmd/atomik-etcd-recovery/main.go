@@ -40,8 +40,8 @@ func run(args []string) error {
 	var credentialsRotated, workloadsReconciled bool
 	if command == "fence" {
 		fs.StringVar(&recoveryID, "recovery-id", "", "unique recovery identifier")
-		fs.StringVar(&sourceID, "source-cluster-id", "", "pre-restore cluster identity")
-		fs.StringVar(&restoredID, "restored-cluster-id", "", "new Etcd cluster identity")
+		fs.StringVar(&sourceID, "source-cluster-id", "", "optional source cluster ID in lowercase hexadecimal, checked against imported state")
+		fs.StringVar(&restoredID, "restored-cluster-id", "", "optional restored cluster ID in lowercase hexadecimal, checked against Etcd")
 		fs.StringVar(&snapshot, "snapshot", "", "snapshot file used for restore")
 	} else if command == "acknowledge" {
 		fs.StringVar(&recoveryID, "recovery-id", "", "exact active recovery identifier")
@@ -60,10 +60,13 @@ func run(args []string) error {
 		return fmt.Errorf("Etcd endpoints and all TLS file paths are required")
 	}
 	if command == "fence" {
-		if recoveryID == "" || sourceID == "" || restoredID == "" || snapshot == "" {
-			return fmt.Errorf("fence requires recovery ID, source/restored cluster IDs, and snapshot path")
+		if recoveryID == "" || snapshot == "" {
+			return fmt.Errorf("fence requires a recovery ID and snapshot path")
 		}
-		if sourceID == restoredID {
+		if (sourceID == "") != (restoredID == "") {
+			return fmt.Errorf("source and restored cluster IDs must both be supplied or both omitted")
+		}
+		if sourceID != "" && sourceID == restoredID {
 			return fmt.Errorf("restored Etcd cluster identity must differ from the source identity")
 		}
 	} else if recoveryID == "" || !credentialsRotated || !workloadsReconciled {
@@ -84,7 +87,7 @@ func run(args []string) error {
 		if err := installAndVerifyFence(ctx, store, state.EtcdRecoveryFence{RecoveryID: recoveryID, SourceClusterID: sourceID, RestoredClusterID: restoredID, SnapshotDigest: digest, CreatedAt: time.Now().UTC()}); err != nil {
 			return err
 		}
-		fmt.Printf("Recovery fence %s is active on cluster %s. Keep Atomik stopped until credentials are rotated and old workloads reconciled.\n", recoveryID, restoredID)
+		fmt.Printf("Recovery fence %s is active on restored cluster %s. Keep Atomik stopped until credentials are rotated and old workloads reconciled.\n", recoveryID, store.ClusterIDHex())
 		return nil
 	}
 	if err := store.AcknowledgeEtcdRecovery(ctx, recoveryID, credentialsRotated, workloadsReconciled); err != nil {

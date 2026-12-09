@@ -6,25 +6,21 @@ import (
 )
 
 func TestEtcdMigrationMarkerReadinessAndCAS(t *testing.T) {
-	if err := checkMigrationMarker(nil, false); err != nil {
-		t.Fatalf("missing marker should be ready: %v", err)
+	if err := checkMigrationMarker(nil, false, 7); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+		t.Fatalf("missing marker error=%v, want invalid state", err)
 	}
-	missing, err := migrationReadyCompare(nil, false, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := missing.GetCompare(); got == nil || string(got.Key) != etcdMigrationMarkerKey() || got.GetVersion() != 0 {
-		t.Fatalf("missing marker compare=%v", got)
+	if _, err := migrationReadyCompare(nil, false, 0, 7); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+		t.Fatalf("missing marker compare error=%v, want invalid state", err)
 	}
 
-	readyBytes, err := encodeEtcdValue(etcdMigrationMarkerKind, etcdMigrationMarker{Version: 1, State: "ready"})
+	readyBytes, err := encodeEtcdValue(etcdMigrationMarkerKind, etcdMigrationMarker{Version: 1, State: "ready", ClusterID: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkMigrationMarker(readyBytes, true); err != nil {
+	if err := checkMigrationMarker(readyBytes, true, 7); err != nil {
 		t.Fatalf("ready marker rejected: %v", err)
 	}
-	readyCmp, err := migrationReadyCompare(readyBytes, true, 17)
+	readyCmp, err := migrationReadyCompare(readyBytes, true, 17, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,13 +32,16 @@ func TestEtcdMigrationMarkerReadinessAndCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(checkMigrationMarker(importingBytes, true), ErrEtcdMigrationInProgress) {
+	if !errors.Is(checkMigrationMarker(importingBytes, true, 7), ErrEtcdMigrationInProgress) {
 		t.Fatal("importing marker should reject normal reads")
 	}
-	if _, err := migrationReadyCompare(importingBytes, true, 18); !errors.Is(err, ErrEtcdMigrationInProgress) {
+	if _, err := migrationReadyCompare(importingBytes, true, 18, 7); !errors.Is(err, ErrEtcdMigrationInProgress) {
 		t.Fatalf("importing compare error=%v", err)
 	}
-	if err := checkMigrationMarker([]byte(`{"bad":true}`), true); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+	if err := checkMigrationMarker([]byte(`{"bad":true}`), true, 7); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
 		t.Fatalf("corrupt marker error=%v", err)
+	}
+	if _, err := migrationReadyCompare(readyBytes, true, 17, 8); !errors.Is(err, ErrEtcdClusterIdentityMismatch) {
+		t.Fatalf("restored marker cluster identity error=%v", err)
 	}
 }

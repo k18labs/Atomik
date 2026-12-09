@@ -104,6 +104,9 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 	if err := store.Ping(ctx); err != nil {
 		t.Fatalf("linearizable Ping: %v", err)
 	}
+	if err := store.VerifyOperationalReadiness(ctx); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+		t.Fatalf("operational readiness without imported state = %v, want missing ready marker", err)
+	}
 	members, err := store.client.MemberList(ctx)
 	if err != nil {
 		t.Fatalf("read etcd member list: %v", err)
@@ -133,6 +136,9 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		if err != nil || !exists {
 			t.Fatalf("read importer marker exists=%v err=%v", exists, err)
 		}
+		if err := store.VerifyOperationalReadiness(ctx); !errors.Is(err, ErrEtcdMigrationInProgress) {
+			t.Fatalf("operational readiness while importing = %v, want migration in progress", err)
+		}
 		if _, _, _, err := store.Get(ctx, key); !errors.Is(err, ErrEtcdMigrationInProgress) {
 			t.Fatalf("Get while importing err=%v", err)
 		}
@@ -145,10 +151,13 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		if _, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("blocked")}}}); !errors.Is(err, ErrEtcdMigrationInProgress) {
 			t.Fatalf("Transact while importing err=%v", err)
 		}
-		ready := etcdMigrationMarker{Version: 1, State: "ready"}
+		ready := etcdMigrationMarker{Version: 1, State: "ready", ClusterID: store.clusterID}
 		updated, err := store.migrationSetMarker(ctx, importingRevision, true, ready)
 		if err != nil || !updated {
 			t.Fatalf("leave importing succeeded=%v err=%v", updated, err)
+		}
+		if err := store.VerifyOperationalReadiness(ctx); err != nil {
+			t.Fatalf("operational readiness after import: %v", err)
 		}
 		if _, _, exists, err := store.Get(ctx, key); err != nil || exists {
 			t.Fatalf("Get once ready exists=%v err=%v", exists, err)
@@ -162,7 +171,7 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		if err != nil || !readyExists {
 			t.Fatalf("read ready marker exists=%v err=%v", readyExists, err)
 		}
-		staleReady, err := migrationReadyCompare(readyBytes, true, readyRevision)
+		staleReady, err := migrationReadyCompare(readyBytes, true, readyRevision, store.clusterID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,6 +216,18 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		_, _ = store.migrationTransact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(markerKey), "=", importingRevisionAgain)}, Then: []EtcdMutation{{Key: markerKey, Delete: true}}})
 		if value, _, _, err := store.migrationGet(ctx, key); err != nil || string(value) != "ready" {
 			t.Fatalf("stale guard changed data to %q err=%v", value, err)
+		}
+		if _, _, _, err := store.Get(ctx, key); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+			t.Fatalf("Get after ready marker deletion err=%v, want invalid migration state", err)
+		}
+		if _, _, err := store.GetMany(ctx, key); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+			t.Fatalf("GetMany after ready marker deletion err=%v, want invalid migration state", err)
+		}
+		if _, _, _, err := store.List(ctx, prefix, "", 0, 1); !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+			t.Fatalf("List after ready marker deletion err=%v, want invalid migration state", err)
+		}
+		if ok, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}, Then: []EtcdMutation{{Key: key, Value: []byte("must-not-write-without-marker")}}}); ok || !errors.Is(err, ErrEtcdMigrationStateInvalid) {
+			t.Fatalf("Transact after ready marker deletion succeeded=%v err=%v, want invalid migration state", ok, err)
 		}
 		etcdIntegrationCleanup(t, ctx, store, []string{key})
 	})
@@ -447,7 +468,7 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		boundedOps := &EtcdStore{client: store.client, maxTxnOps: 2, maxTxnBytes: options.MaxTxnBytes}
+		boundedOps := &EtcdStore{client: store.client, clusterID: store.clusterID, maxTxnOps: 2, maxTxnBytes: options.MaxTxnBytes}
 		_, err = boundedOps.Transact(ctx, EtcdTransaction{
 			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(keyA), "=", 0)},
 			Then: []EtcdMutation{{Key: keyA, Value: []byte("a")}, {Key: keyB, Value: []byte("b")}},
@@ -456,7 +477,7 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 			t.Fatalf("over-operation transaction error=%v, want ErrEtcdTxnTooLarge", err)
 		}
 
-		boundedBytes := &EtcdStore{client: store.client, maxTxnOps: 4, maxTxnBytes: 256}
+		boundedBytes := &EtcdStore{client: store.client, clusterID: store.clusterID, maxTxnOps: 4, maxTxnBytes: 256}
 		_, err = boundedBytes.Transact(ctx, EtcdTransaction{
 			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(keyC), "=", 0)},
 			Then: []EtcdMutation{{Key: keyC, Value: make([]byte, 512)}},
@@ -499,12 +520,34 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 	})
 
 	t.Run("restore execution fence blocks state access until explicit recovery approval", func(t *testing.T) {
-		fence := EtcdRecoveryFence{RecoveryID: "itest-recovery-" + etcdIntegrationCollection(t), SourceClusterID: "source-cluster", RestoredClusterID: "new-cluster", SnapshotDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", CreatedAt: time.Now().UTC()}
+		markerRaw, markerRevision, markerExists, err := store.migrationGet(ctx, etcdMigrationMarkerKey())
+		if err != nil || !markerExists {
+			t.Fatalf("read ready marker before restore simulation exists=%v err=%v", markerExists, err)
+		}
+		marker, err := decodeEtcdMigrationMarker(markerRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceClusterID := store.clusterID ^ 1
+		if sourceClusterID == 0 {
+			sourceClusterID = 2
+		}
+		marker.ClusterID = sourceClusterID
+		if changed, err := store.migrationSetMarker(ctx, markerRevision, true, marker); err != nil || !changed {
+			t.Fatalf("simulate restored snapshot marker change changed=%v err=%v", changed, err)
+		}
+		if err := store.VerifyOperationalReadiness(ctx); !errors.Is(err, ErrEtcdClusterIdentityMismatch) {
+			t.Fatalf("readiness on restored cluster before fence = %v, want identity mismatch", err)
+		}
+		fence := EtcdRecoveryFence{RecoveryID: "itest-recovery-" + etcdIntegrationCollection(t), SourceClusterID: formatEtcdClusterID(sourceClusterID), RestoredClusterID: formatEtcdClusterID(store.clusterID), SnapshotDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", CreatedAt: time.Now().UTC()}
 		if err := store.InstallEtcdRecoveryFence(ctx, fence); err != nil {
 			t.Fatalf("install recovery fence: %v", err)
 		}
 		if err := store.VerifyEtcdRecoveryFence(ctx, fence.RecoveryID); err != nil {
 			t.Fatalf("verify CLI-style recovery fence probe: %v", err)
+		}
+		if err := store.VerifyOperationalReadiness(ctx); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
+			t.Fatalf("operational readiness while restore fenced = %v, want active fence", err)
 		}
 		defer func() { _ = store.AcknowledgeEtcdRecovery(context.Background(), fence.RecoveryID, true, true) }()
 		if _, _, _, err := store.Get(ctx, "/atomik/v1/health"); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
@@ -525,6 +568,9 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		}
 		if err := store.AcknowledgeEtcdRecovery(ctx, fence.RecoveryID, true, true); err != nil {
 			t.Fatalf("explicit recovery acknowledgement: %v", err)
+		}
+		if err := store.VerifyOperationalReadiness(ctx); err != nil {
+			t.Fatalf("operational readiness after recovery acknowledgement: %v", err)
 		}
 		if _, _, _, err := store.Get(ctx, "/atomik/v1/health"); err != nil {
 			t.Fatalf("Get after recovery approval=%v", err)
@@ -678,11 +724,11 @@ func etcdIntegrationPut(t *testing.T, ctx context.Context, store *EtcdStore, key
 func etcdIntegrationCleanup(t *testing.T, ctx context.Context, store *EtcdStore, keys []string) {
 	t.Helper()
 	for _, key := range keys {
-		_, revision, exists, err := store.Get(ctx, key)
+		_, revision, exists, err := store.migrationGet(ctx, key)
 		if err != nil || !exists {
 			continue
 		}
-		_, _ = store.Transact(ctx, EtcdTransaction{
+		_, _ = store.migrationTransact(ctx, EtcdTransaction{
 			If:   []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", revision)},
 			Then: []EtcdMutation{{Key: key, Delete: true}},
 		})

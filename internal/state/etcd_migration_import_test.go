@@ -42,6 +42,7 @@ func (s *memoryEtcdMigrationStore) transactionByteLimit() int {
 	}
 	return s.maxBytes - etcdMigrationGuardByteOverhead()
 }
+func (s *memoryEtcdMigrationStore) migrationClusterID() uint64 { return 42 }
 func (s *memoryEtcdMigrationStore) migrationGet(ctx context.Context, key string) ([]byte, int64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, false, err
@@ -243,7 +244,7 @@ func TestEtcdMigrationImportResumeAndUncertainChunk(t *testing.T) {
 	if err != nil || marker.State != "importing" || marker.NextChunk != 1 {
 		t.Fatalf("interrupted marker=%#v err=%v", marker, err)
 	}
-	if err := checkMigrationMarker(markerRaw, true); !errors.Is(err, ErrEtcdMigrationInProgress) {
+	if err := checkMigrationMarker(markerRaw, true, 42); !errors.Is(err, ErrEtcdMigrationInProgress) {
 		t.Fatalf("normal availability during partial import err=%v", err)
 	}
 	fake.loseNextChunkResponse = true

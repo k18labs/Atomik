@@ -68,9 +68,20 @@ type AgentAssignmentBackend interface {
 	RecordAgentRecoveryDecision(context.Context, string, string, string, int64, string, string) (AgentRecoveryDecision, error)
 }
 
+// DaemonBackend combines the persistence contracts needed by the management
+// API, standalone controller, and authenticated agent endpoints.
+type DaemonBackend interface {
+	ManagementBackend
+	ControllerBackend
+	AgentHeartbeatBackend
+	AgentAssignmentBackend
+	Close() error
+}
+
 var (
 	_ ManagementBackend      = (*Store)(nil)
 	_ ControllerBackend      = (*Store)(nil)
 	_ AgentHeartbeatBackend  = (*Store)(nil)
 	_ AgentAssignmentBackend = (*Store)(nil)
+	_ DaemonBackend          = (*Store)(nil)
 )

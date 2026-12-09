@@ -85,14 +85,21 @@ normal state access until credential rotation and old-workload reconciliation
 are explicitly acknowledged. A durable agent-local journal also retries
 confirmed stops after restart without releasing reservations early.
 
-These are implementation slices, not an HA release declaration. Etcd remains
-unwired from daemon configuration, the HA capability remains disabled, and the
-operator must install the recovery fence before starting Atomik after restore.
-The helper records operator assertions; it does not prove credentials were
-rotated or old workloads were stopped. Quorum-loss coverage for assignment
-creation, stop confirmation, node revocation, and audit commits, plus an
-end-to-end restore/recovery run against a real three-member cluster, remain
-release gates.
+These are implementation slices, not an HA release declaration. The daemon can
+now explicitly select Etcd with `--state-backend etcd` and mTLS settings. It
+requires an imported ready marker and refuses startup when a restore fence is
+active or invalid; `/readyz` repeats this operational readiness probe. The
+default SQLite path and its zero-service standalone mode are unchanged. The
+Etcd backend does not enable distributed-agent capability or claim production
+HA readiness. The offline migration/restore command workflow remains
+incomplete, as do quorum-loss tests for assignment creation, stop confirmation,
+node revocation, and audit commits and an end-to-end restore/recovery run
+against a real three-member cluster. The restore helper records operator
+assertions; it does not prove credentials were rotated or old workloads were
+stopped. Snapshot identity is also bound in the migration marker: after a
+restore into a different Etcd cluster, readiness and normal state operations
+remain blocked even if the recovery-fence key is missing. The fence
+acknowledgement atomically rebinds the marker to the restored cluster ID.
 
 ## Alternatives considered
 
@@ -112,7 +119,8 @@ release gates.
 ## Implementation gates
 
 1. Define a backend-neutral state-operation interface and conformance suite,
-   keeping SQLite behavior unchanged.
+   keeping SQLite behavior unchanged. (Implemented for the current daemon
+   operation surfaces.)
 2. Implement versioned etcd key encodings and transactions, and prove the
    complete replica-set and reservation operations fit configured server
    limits.
@@ -121,8 +129,8 @@ release gates.
 4. Demonstrate quorum loss during assignment creation, stop confirmation,
    revocation, and audit commit without duplicate execution or released
    reservations.
-5. Keep the HA capability disabled until partition, restore, and recovery tests
-   pass against a real three-member etcd cluster.
+5. Keep HA and distributed-agent capabilities disabled until partition, restore,
+   and recovery tests pass against a real three-member etcd cluster.
 
 ## References
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,10 @@ type EtcdRecoveryFence struct {
 }
 
 func etcdRecoveryFenceKey() string { return etcdKeyPrefix + "recovery-control/ZmVuY2U" }
+
+func formatEtcdClusterID(clusterID uint64) string {
+	return strconv.FormatUint(clusterID, 16)
+}
 
 func validateEtcdRecoveryFenceRecord(f EtcdRecoveryFence) error {
 	digest := strings.TrimPrefix(f.SnapshotDigest, "sha256:")
@@ -90,23 +95,56 @@ func (s *EtcdStore) InstallEtcdRecoveryFence(ctx context.Context, fence EtcdReco
 	fence.Version, fence.State = 1, "fenced"
 	fence.ClearedAt = time.Time{}
 	fence.CredentialsRotated, fence.WorkloadsReconciled = false, false
-	if err := validateEtcdRecoveryFenceRecord(fence); err != nil {
-		return err
-	}
-	encoded, err := encodeEtcdValue(etcdRecoveryFenceKind, fence)
-	if err != nil {
-		return err
-	}
 	key := etcdRecoveryFenceKey()
+	markerKey := etcdMigrationMarkerKey()
 	for attempts := 0; attempts < 3; attempts++ {
-		response, err := s.client.Get(ctx, key)
+		response, err := s.client.Txn(ctx).Then(clientv3.OpGet(markerKey), clientv3.OpGet(key)).Commit()
 		if err != nil {
-			return fmt.Errorf("read recovery fence: %w", err)
+			return fmt.Errorf("read migration marker and recovery fence: %w", err)
 		}
-		exists := len(response.Kvs) == 1
+		if !response.Succeeded || len(response.Responses) != 2 {
+			return fmt.Errorf("%w: invalid recovery control read", errInvalidEtcdEncoding)
+		}
+		if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+			return err
+		}
+		markerRange := response.Responses[0].GetResponseRange()
+		fenceRange := response.Responses[1].GetResponseRange()
+		if markerRange == nil || fenceRange == nil || len(markerRange.Kvs) > 1 || len(fenceRange.Kvs) > 1 {
+			return fmt.Errorf("%w: invalid recovery control records", errInvalidEtcdEncoding)
+		}
+		if len(markerRange.Kvs) != 1 {
+			return ErrEtcdMigrationStateInvalid
+		}
+		marker, err := decodeEtcdMigrationMarker(markerRange.Kvs[0].Value)
+		if err != nil {
+			return err
+		}
+		if marker.State != "ready" {
+			return ErrEtcdMigrationInProgress
+		}
+		if marker.ClusterID == s.clusterID {
+			return fmt.Errorf("%w: recovery fencing requires a restored Etcd cluster identity", ErrEtcdRecoveryFenceInvalid)
+		}
+		sourceID, restoredID := formatEtcdClusterID(marker.ClusterID), formatEtcdClusterID(s.clusterID)
+		if fence.SourceClusterID != "" && fence.SourceClusterID != sourceID {
+			return fmt.Errorf("%w: supplied source cluster ID does not match imported state", ErrEtcdRecoveryFenceInvalid)
+		}
+		if fence.RestoredClusterID != "" && fence.RestoredClusterID != restoredID {
+			return fmt.Errorf("%w: supplied restored cluster ID does not match the live Etcd cluster", ErrEtcdRecoveryFenceInvalid)
+		}
+		fence.SourceClusterID, fence.RestoredClusterID = sourceID, restoredID
+		if err := validateEtcdRecoveryFenceRecord(fence); err != nil {
+			return err
+		}
+		encoded, err := encodeEtcdValue(etcdRecoveryFenceKind, fence)
+		if err != nil {
+			return err
+		}
+		fenceExists := len(fenceRange.Kvs) == 1
 		var compare clientv3.Cmp
-		if exists {
-			current, decodeErr := decodeEtcdRecoveryFence(response.Kvs[0].Value)
+		if fenceExists {
+			current, decodeErr := decodeEtcdRecoveryFence(fenceRange.Kvs[0].Value)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -116,16 +154,20 @@ func (s *EtcdStore) InstallEtcdRecoveryFence(ctx context.Context, fence EtcdReco
 			if current.State != "cleared" {
 				return ErrEtcdRecoveryFenceActive
 			}
-			compare, err = etcdRecoveryFenceCompare(true, response.Kvs[0].ModRevision)
+			compare, err = etcdRecoveryFenceCompare(true, fenceRange.Kvs[0].ModRevision)
 		} else {
 			compare, err = etcdRecoveryFenceCompare(false, 0)
 		}
 		if err != nil {
 			return err
 		}
-		result, err := s.client.Txn(ctx).If(compare).Then(clientv3.OpPut(key, string(encoded))).Commit()
+		markerCompare := clientv3.Compare(clientv3.ModRevision(markerKey), "=", markerRange.Kvs[0].ModRevision)
+		result, err := s.client.Txn(ctx).If(markerCompare, compare).Then(clientv3.OpPut(key, string(encoded))).Commit()
 		if err != nil {
 			return fmt.Errorf("install recovery fence result may be uncertain; reconcile recovery ID %q: %w", fence.RecoveryID, err)
+		}
+		if err := s.pinnedClusterID(result.Header.ClusterId); err != nil {
+			return err
 		}
 		if result.Succeeded {
 			return nil
@@ -145,6 +187,9 @@ func (s *EtcdStore) VerifyEtcdRecoveryFence(ctx context.Context, recoveryID stri
 	response, err := s.client.Get(ctx, etcdRecoveryFenceKey())
 	if err != nil {
 		return fmt.Errorf("read recovery fence probe: %w", err)
+	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return err
 	}
 	if len(response.Kvs) != 1 {
 		return fmt.Errorf("%w: recovery fence is missing", ErrEtcdRecoveryFenceInvalid)
@@ -170,14 +215,26 @@ func (s *EtcdStore) AcknowledgeEtcdRecovery(ctx context.Context, recoveryID stri
 		return fmt.Errorf("%w: recovery approval requires the exact recovery ID, rotated credentials, and reconciled old workloads", ErrInvalid)
 	}
 	key := etcdRecoveryFenceKey()
-	response, err := s.client.Get(ctx, key)
+	markerKey := etcdMigrationMarkerKey()
+	response, err := s.client.Txn(ctx).Then(clientv3.OpGet(markerKey), clientv3.OpGet(key)).Commit()
 	if err != nil {
-		return fmt.Errorf("read recovery fence: %w", err)
+		return fmt.Errorf("read migration marker and recovery fence: %w", err)
 	}
-	if len(response.Kvs) != 1 {
+	if !response.Succeeded || len(response.Responses) != 2 || response.Responses[0].GetResponseRange() == nil || response.Responses[1].GetResponseRange() == nil {
+		return fmt.Errorf("%w: invalid recovery control read", errInvalidEtcdEncoding)
+	}
+	if err := s.pinnedClusterID(response.Header.ClusterId); err != nil {
+		return err
+	}
+	markerRange, fenceRange := response.Responses[0].GetResponseRange(), response.Responses[1].GetResponseRange()
+	if len(markerRange.Kvs) != 1 || len(fenceRange.Kvs) != 1 {
 		return fmt.Errorf("%w: no active recovery fence", ErrEtcdRecoveryFenceInvalid)
 	}
-	fence, err := decodeEtcdRecoveryFence(response.Kvs[0].Value)
+	marker, err := decodeEtcdMigrationMarker(markerRange.Kvs[0].Value)
+	if err != nil {
+		return err
+	}
+	fence, err := decodeEtcdRecoveryFence(fenceRange.Kvs[0].Value)
 	if err != nil {
 		return err
 	}
@@ -185,8 +242,15 @@ func (s *EtcdStore) AcknowledgeEtcdRecovery(ctx context.Context, recoveryID stri
 		return fmt.Errorf("%w: recovery ID does not match active fence", ErrEtcdRecoveryFenceInvalid)
 	}
 	if fence.State == "cleared" {
+		if marker.ClusterID != s.clusterID || fence.RestoredClusterID != formatEtcdClusterID(s.clusterID) {
+			return ErrEtcdClusterIdentityMismatch
+		}
 		return nil
 	}
+	if marker.State != "ready" || marker.ClusterID == 0 || fence.SourceClusterID != formatEtcdClusterID(marker.ClusterID) || fence.RestoredClusterID != formatEtcdClusterID(s.clusterID) {
+		return ErrEtcdClusterIdentityMismatch
+	}
+	marker.ClusterID = s.clusterID
 	fence.State, fence.CredentialsRotated, fence.WorkloadsReconciled = "cleared", true, true
 	fence.ClearedAt = time.Now().UTC()
 	if err := validateEtcdRecoveryFenceRecord(fence); err != nil {
@@ -196,16 +260,21 @@ func (s *EtcdStore) AcknowledgeEtcdRecovery(ctx context.Context, recoveryID stri
 	if err != nil {
 		return err
 	}
-	compare, err := etcdRecoveryFenceCompare(true, response.Kvs[0].ModRevision)
+	encodedMarker, err := encodeEtcdValue(etcdMigrationMarkerKind, marker)
 	if err != nil {
 		return err
 	}
-	result, err := s.client.Txn(ctx).If(compare).Then(clientv3.OpPut(key, string(encoded))).Commit()
+	markerCompare := clientv3.Compare(clientv3.ModRevision(markerKey), "=", markerRange.Kvs[0].ModRevision)
+	fenceCompare := clientv3.Compare(clientv3.ModRevision(key), "=", fenceRange.Kvs[0].ModRevision)
+	result, err := s.client.Txn(ctx).If(markerCompare, fenceCompare).Then(clientv3.OpPut(markerKey, string(encodedMarker)), clientv3.OpPut(key, string(encoded))).Commit()
 	if err != nil {
 		return fmt.Errorf("clear recovery fence result may be uncertain; reconcile recovery ID %q: %w", recoveryID, err)
 	}
 	if !result.Succeeded {
 		return ErrEtcdCompareFailed
+	}
+	if err := s.pinnedClusterID(result.Header.ClusterId); err != nil {
+		return err
 	}
 	return nil
 }

@@ -32,7 +32,6 @@ import (
 	"github.com/k18labs/atomik/internal/runtime/wasm"
 	"github.com/k18labs/atomik/internal/sealverify"
 	"github.com/k18labs/atomik/internal/secrets"
-	"github.com/k18labs/atomik/internal/state"
 )
 
 var version = "dev"
@@ -71,6 +70,11 @@ func run(args []string) error {
 		return err
 	}
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
+	stateBackendName := flags.String("state-backend", "sqlite", "desired-state backend: sqlite or etcd")
+	etcdEndpoints := flags.String("etcd-endpoints", "", "comma-separated HTTPS Etcd endpoints (required with --state-backend etcd)")
+	etcdCAFile := flags.String("etcd-ca", "", "CA bundle for verifying Etcd server certificates")
+	etcdClientCert := flags.String("etcd-client-cert", "", "client certificate for Etcd mutual TLS")
+	etcdClientKey := flags.String("etcd-client-key", "", "client private key for Etcd mutual TLS")
 	signatureTrustDir := flags.String("signature-trust-dir", "", "operator-managed directory of trusted OpenSSH Ed25519 .pub keys for Seal signatures")
 	ociEngine := flags.String("oci-engine", "", "enable OCI workloads using this Docker or Podman CLI executable")
 	volumeRoot := flags.String("volume-root", "", "private existing Linux directory for standalone OCI persistent volume claims")
@@ -88,6 +92,9 @@ func run(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	}
+	if err := validateStateBackendOptions(*stateBackendName, *etcdEndpoints, *etcdCAFile, *etcdClientCert, *etcdClientKey); err != nil {
+		return err
 	}
 	if strings.TrimSpace(*volumeRoot) != "" && strings.TrimSpace(*ociEngine) == "" {
 		return errors.New("--volume-root requires --oci-engine")
@@ -132,7 +139,9 @@ func run(args []string) error {
 	if len(credentials.List()) == 0 {
 		return errors.New("no local operator credential exists; run `atomik init` first")
 	}
-	store, err := state.Open(filepath.Join(*dataDir, "atomik.db"))
+	stateOpenCtx, stateOpenCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	store, err := openStateBackend(stateOpenCtx, *stateBackendName, filepath.Join(*dataDir, "atomik.db"), *etcdEndpoints, *etcdCAFile, *etcdClientCert, *etcdClientKey)
+	stateOpenCancel()
 	if err != nil {
 		return err
 	}

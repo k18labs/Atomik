@@ -36,9 +36,10 @@ go run ./cmd/atomik-etcd-recovery fence `
   --endpoints "https://etcd-recovery-1:2379,https://etcd-recovery-2:2379,https://etcd-recovery-3:2379" `
   --tls-ca ./operator/ca.crt --tls-cert ./operator/client.crt --tls-key ./operator/client.key `
   --recovery-id restore-2026-12-09-01 `
-  --source-cluster-id atomik-prod-2026-a --restored-cluster-id atomik-recovery-2026-b `
   --snapshot ./backups/atomik.db.snapshot
 ```
+
+The import marker binds the saved state to the source Etcd cluster ID. After snapshot restore, Etcd has a different cluster ID, so daemon readiness and normal reads/writes fail closed even before the fence is installed. The `fence` command compares the imported source ID with the live restored ID, writes both IDs into the recovery record, and verifies that ordinary operations are blocked. Optional `--source-cluster-id` and `--restored-cluster-id` flags are accepted only as lowercase hexadecimal cross-checks; the command derives the IDs from the imported marker and live Etcd response.
 
 While active, the fence blocks all normal EtcdStore state reads and writes, including assignment reads and mutations. It is stored outside domain keys and survives restarts. The `fence` command verifies a normal read is blocked before reporting success.
 
@@ -56,5 +57,5 @@ The acknowledgement is an explicit operator action recorded in the recovery mark
 ## Limits
 
 - The save/restore PowerShell helper checks the Etcd snapshot hash/status and requires a new cluster token. It does not provision membership, configure TLS, start Etcd, or rotate credentials.
-- The operator must install the fence before starting Atomik. The runtime fail-closed guarantee begins when that marker is installed; keep Atomik stopped between restore and fence installation.
+- The operator must install and acknowledge the fence before starting Atomik. The imported marker remains bound to the source cluster ID until acknowledgement atomically clears the fence and rebinds it to the restored ID. Keep Atomik stopped through both operator checks.
 - Atomik HA daemon wiring remains gated. This procedure does not establish production HA readiness or prove that every agent implementation enforces credential rotation.

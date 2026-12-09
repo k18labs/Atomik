@@ -3,10 +3,25 @@ package main
 import (
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/k18labs/atomik/internal/controller"
 )
+
+func TestStandaloneEtcdModeRequiresMTLSConfiguration(t *testing.T) {
+	err := run([]string{"standalone", "--state-backend", "etcd"})
+	if err == nil || !strings.Contains(err.Error(), "requires --etcd-endpoints") {
+		t.Fatalf("run() error = %v, want missing Etcd configuration", err)
+	}
+}
+
+func TestStandaloneSQLiteModeRejectsEtcdFlags(t *testing.T) {
+	err := run([]string{"standalone", "--etcd-endpoints", "https://etcd.example:2379"})
+	if err == nil || !strings.Contains(err.Error(), "require --state-backend etcd") {
+		t.Fatalf("run() error = %v, want explicit backend selection", err)
+	}
+}
 
 func TestIsLoopbackAddress(t *testing.T) {
 	for _, address := range []string{"127.0.0.1:7681", "[::1]:7681"} {

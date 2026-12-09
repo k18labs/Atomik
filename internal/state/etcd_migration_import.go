@@ -38,6 +38,7 @@ type etcdMigrationImportStore interface {
 	migrationList(context.Context, string, string, int64, int64) ([]EtcdKV, int64, bool, error)
 	migrationTransact(context.Context, EtcdTransaction) (bool, error)
 	migrationSetMarker(context.Context, int64, bool, etcdMigrationMarker) (bool, error)
+	migrationClusterID() uint64
 	operationLimit() int
 	transactionByteLimit() int
 }
@@ -163,6 +164,9 @@ func importEtcdMigrationSnapshot(ctx context.Context, store etcdMigrationImportS
 			return ErrEtcdMigrationConflict
 		}
 		if marker.State == "ready" {
+			if marker.ClusterID != store.migrationClusterID() {
+				return ErrEtcdClusterIdentityMismatch
+			}
 			if marker.NextChunk != int64(len(chunks)) || marker.LastChunkDigest != etcdMigrationChunkDigest(chunks[len(chunks)-1]) {
 				return fmt.Errorf("%w: ready marker cursor or final chunk digest is invalid", ErrEtcdMigrationStateInvalid)
 			}
@@ -215,6 +219,10 @@ func importEtcdMigrationSnapshot(ctx context.Context, store etcdMigrationImportS
 	}
 	ready := marker
 	ready.State = "ready"
+	ready.ClusterID = store.migrationClusterID()
+	if ready.ClusterID == 0 {
+		return ErrEtcdClusterIdentityMismatch
+	}
 	ready.NextChunk = int64(len(chunks))
 	ready.LastChunkDigest = etcdMigrationChunkDigest(chunks[len(chunks)-1])
 	activated, activateErr := store.migrationSetMarker(ctx, markerRevision, true, ready)
@@ -224,7 +232,7 @@ func importEtcdMigrationSnapshot(ctx context.Context, store etcdMigrationImportS
 			return fmt.Errorf("%w: readiness transition result cannot be confirmed: %v", ErrEtcdMigrationVerification, activateErr)
 		}
 		finalMarker := markerFromBytes(finalRaw)
-		if !sameEtcdMigrationPlan(finalMarker, ready) || finalMarker.State != "ready" {
+		if !sameEtcdMigrationPlan(finalMarker, ready) || finalMarker.State != "ready" || finalMarker.ClusterID != ready.ClusterID {
 			return fmt.Errorf("%w: readiness transition did not complete: %v", ErrEtcdMigrationConflict, activateErr)
 		}
 	}
