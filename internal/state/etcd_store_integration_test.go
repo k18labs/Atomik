@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k18labs/atomik/internal/domain"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -110,6 +111,25 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 	if len(members.Members) < 3 {
 		t.Fatalf("fixture reports %d etcd members; a real quorum test needs at least 3", len(members.Members))
 	}
+
+	t.Run("atom revision backend conformance", func(t *testing.T) {
+		backend, err := NewEtcdAtomBackend(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nameID, err := newID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		atoms := runAtomRevisionAuditConformance(t, backend, "backend-contract-"+nameID)
+		etcdIntegrationCleanup(t, ctx, store, etcdAtomConformanceCleanupKeys(atoms))
+		concurrentID, err := newID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		concurrent := runConcurrentSpecUpdateConformance(t, backend, "backend-concurrent-"+concurrentID)
+		etcdIntegrationCleanup(t, ctx, store, etcdAtomConformanceCleanupKeys([]domain.Atom{concurrent}))
+	})
 
 	t.Run("linearizable get and snapshot pagination", func(t *testing.T) {
 		collection := etcdIntegrationCollection(t)

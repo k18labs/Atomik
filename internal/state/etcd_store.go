@@ -20,6 +20,7 @@ const (
 	maxSupportedEtcdTxnOps   = 100
 	maxSupportedEtcdTxnBytes = 1 << 20
 	maxEtcdPageEntries       = 4
+	maxEtcdReadKeys          = 8
 	maxEtcdPageResponseBytes = 5 << 20
 )
 
@@ -168,6 +169,56 @@ func (s *EtcdStore) Get(ctx context.Context, key string) ([]byte, int64, bool, e
 	}
 	kv := response.Kvs[0]
 	return append([]byte(nil), kv.Value...), kv.ModRevision, true, nil
+}
+
+// GetMany reads a bounded set of exact keys in one read-only etcd transaction.
+// Every value and missing-key result belongs to the same linearizable revision.
+func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]EtcdKV, int64, error) {
+	if s == nil || s.client == nil || ctx == nil {
+		return nil, 0, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
+	}
+	if len(keys) == 0 || len(keys) > maxEtcdReadKeys || len(keys) > s.maxTxnOps {
+		return nil, 0, fmt.Errorf("%w: exact-key read transaction must contain 1..%d keys and fit the configured operation bound", ErrInvalid, maxEtcdReadKeys)
+	}
+	seen := make(map[string]struct{}, len(keys))
+	ops := make([]clientv3.Op, 0, len(keys))
+	request := &etcdserverpb.TxnRequest{Success: make([]*etcdserverpb.RequestOp, 0, len(keys))}
+	for _, key := range keys {
+		if err := validateEtcdKey(key); err != nil {
+			return nil, 0, err
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return nil, 0, fmt.Errorf("%w: duplicate exact key in read transaction", ErrInvalid)
+		}
+		seen[key] = struct{}{}
+		ops = append(ops, clientv3.OpGet(key))
+		request.Success = append(request.Success, &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(key)}}})
+	}
+	if requestBytes := proto.Size(request); requestBytes > s.maxTxnBytes {
+		return nil, 0, fmt.Errorf("%w: encoded read transaction is %d bytes, limit is %d", ErrEtcdTxnTooLarge, requestBytes, s.maxTxnBytes)
+	}
+	response, err := s.client.Txn(ctx).Then(ops...).Commit()
+	if err != nil {
+		return nil, 0, fmt.Errorf("linearizable exact-key read transaction: %w", err)
+	}
+	if !response.Succeeded || len(response.Responses) != len(keys) {
+		return nil, 0, fmt.Errorf("%w: invalid exact-key read transaction response", errInvalidEtcdEncoding)
+	}
+	values := make(map[string]EtcdKV, len(keys))
+	for i, item := range response.Responses {
+		rangeResponse := item.GetResponseRange()
+		if rangeResponse == nil || len(rangeResponse.Kvs) > 1 {
+			return nil, 0, fmt.Errorf("%w: invalid exact-key range response", errInvalidEtcdEncoding)
+		}
+		if len(rangeResponse.Kvs) == 1 {
+			kv := rangeResponse.Kvs[0]
+			if string(kv.Key) != keys[i] || len(kv.Value) > maxEtcdValueBytes {
+				return nil, 0, fmt.Errorf("%w: exact-key response does not match request", errInvalidEtcdEncoding)
+			}
+			values[keys[i]] = EtcdKV{Key: keys[i], Value: append([]byte(nil), kv.Value...), ModRevision: kv.ModRevision}
+		}
+	}
+	return values, response.Header.Revision, nil
 }
 
 // List performs a linearizable prefix read, capped to prevent an unbounded

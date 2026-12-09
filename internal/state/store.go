@@ -696,6 +696,9 @@ func (s *Store) updateSpec(ctx context.Context, actorID, auditAction, id string,
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE atoms SET namespace=?, name=?, spec_json=?, generation=generation+1, resource_version=resource_version+1, updated_at=? WHERE id=? AND generation=? AND resource_version=?`, namespace, spec.Name, specJSON, timestamp(now), id, expectedGeneration, expectedResourceVersion)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.Atom{}, fmt.Errorf("%w: %s/%s", ErrAlreadyExists, namespace, spec.Name)
+		}
 		return domain.Atom{}, fmt.Errorf("update atom spec: %w", err)
 	}
 	changed, err := res.RowsAffected()
