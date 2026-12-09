@@ -143,6 +143,18 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		runEtcdControllerBackendConformance(t, store)
 	})
 
+	t.Run("agent recovery decision backend conformance", func(t *testing.T) {
+		runEtcdAgentRecoveryDecisionBackendConformance(t, store)
+	})
+
+	t.Run("assignment reservation backend conformance", func(t *testing.T) {
+		runEtcdAssignmentBackendConformance(t, store, ctx)
+	})
+
+	t.Run("assignment lifecycle backend conformance", func(t *testing.T) {
+		runEtcdAssignmentLifecycleConformance(t, store, ctx)
+	})
+
 	t.Run("linearizable get and snapshot pagination", func(t *testing.T) {
 		collection := etcdIntegrationCollection(t)
 		prefix, err := etcdCollectionPrefix(collection)
