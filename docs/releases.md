@@ -41,13 +41,13 @@ build provenance:
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify atomik_v1.2.3_linux_amd64.tar.gz -R k18labs/Atomik
+gh attestation verify atomik_1.2.3_linux_amd64.tar.gz -R k18labs/Atomik
 ```
 
 To verify the SPDX SBOM attestation associated with an archive:
 
 ```sh
-gh attestation verify atomik_v1.2.3_linux_amd64.tar.gz \
+gh attestation verify atomik_1.2.3_linux_amd64.tar.gz \
   -R k18labs/Atomik \
   --predicate-type https://spdx.dev/Document/v2.3
 ```
