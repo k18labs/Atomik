@@ -96,7 +96,8 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
-- [ ] Add a supported OCI adapter and evaluate microVM and optional K18 integrations without overstating their guarantees.
+- [x] Add the OCI adapter with digest-pinned image lifecycle and truthful capability reporting; unsupported mandatory OCI features fail closed.
+- [ ] Evaluate microVM and optional K18 integrations without overstating their guarantees.
 - [x] Verify Seal v1 detached Ed25519 signatures for Linux native and WASI file artifacts against operator-managed public keys; recheck the admitted digest at execution and keep unsupported runtimes fail-closed.
 - [ ] Implement enforceable Bonds using an authenticated provider that confirms assignment-scoped install, recovery, and cleanup.
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
