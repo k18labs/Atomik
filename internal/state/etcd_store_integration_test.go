@@ -498,6 +498,38 @@ func TestEtcdStoreRealQuorum(t *testing.T) {
 		}
 	})
 
+	t.Run("restore execution fence blocks state access until explicit recovery approval", func(t *testing.T) {
+		fence := EtcdRecoveryFence{RecoveryID: "itest-recovery-" + etcdIntegrationCollection(t), SourceClusterID: "source-cluster", RestoredClusterID: "new-cluster", SnapshotDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", CreatedAt: time.Now().UTC()}
+		if err := store.InstallEtcdRecoveryFence(ctx, fence); err != nil {
+			t.Fatalf("install recovery fence: %v", err)
+		}
+		if err := store.VerifyEtcdRecoveryFence(ctx, fence.RecoveryID); err != nil {
+			t.Fatalf("verify CLI-style recovery fence probe: %v", err)
+		}
+		defer func() { _ = store.AcknowledgeEtcdRecovery(context.Background(), fence.RecoveryID, true, true) }()
+		if _, _, _, err := store.Get(ctx, "/atomik/v1/health"); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
+			t.Fatalf("Get while fenced=%v", err)
+		}
+		if _, _, err := store.GetMany(ctx, "/atomik/v1/health"); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
+			t.Fatalf("GetMany while fenced=%v", err)
+		}
+		fencePrefix, _ := etcdCollectionPrefix("recovery-fence-test")
+		if _, _, _, err := store.List(ctx, fencePrefix, "", 0, 1); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
+			t.Fatalf("List while fenced=%v", err)
+		}
+		if _, err := store.Transact(ctx, EtcdTransaction{If: []clientv3.Cmp{clientv3.Compare(clientv3.Version("/atomik/v1/recovery-fence-write"), "=", 0)}, Then: []EtcdMutation{{Key: "/atomik/v1/recovery-fence-write", Value: []byte("blocked")}}}); !errors.Is(err, ErrEtcdRecoveryFenceActive) {
+			t.Fatalf("Transact while fenced=%v", err)
+		}
+		if err := store.AcknowledgeEtcdRecovery(ctx, fence.RecoveryID, false, true); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("approval without credential rotation=%v", err)
+		}
+		if err := store.AcknowledgeEtcdRecovery(ctx, fence.RecoveryID, true, true); err != nil {
+			t.Fatalf("explicit recovery acknowledgement: %v", err)
+		}
+		if _, _, _, err := store.Get(ctx, "/atomik/v1/health"); err != nil {
+			t.Fatalf("Get after recovery approval=%v", err)
+		}
+	})
 	t.Run("linearizable operations fail closed without a quorum", func(t *testing.T) {
 		if os.Getenv(etcdIntegrationQuorumLossEnv) != "1" {
 			t.Skipf("set %s=1 to stop and restart two local fixture members", etcdIntegrationQuorumLossEnv)

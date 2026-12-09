@@ -78,7 +78,7 @@ func runAgent(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	worker, err := agentruntime.NewAssignmentWorker(ctx, *nodeID, client, nativeRuntime, artifacts, secretStore)
+	worker, err := agentruntime.NewAssignmentWorkerWithStopJournal(ctx, *nodeID, client, nativeRuntime, artifacts, filepath.Join(agentDir, "stop-confirmations.json"), secretStore)
 	if err != nil {
 		_ = nativeRuntime.Close()
 		return err

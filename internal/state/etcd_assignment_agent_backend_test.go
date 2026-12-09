@@ -34,7 +34,7 @@ func TestEtcdAssignmentLeaseRenewalAtExactGuardedOperationBound(t *testing.T) {
 	}
 	items := createAgentProtocolAssignments(t, backend, atom, updatedNode)
 	forceEtcdAssignmentState(t, fake, items[0], AssignmentRunning)
-	fake.maxOps = 9 // eight lease-renewal operations plus the readiness compare
+	fake.maxOps = 10 // eight lease-renewal operations plus two Etcd safety guards
 	renewed, err := backend.RenewAssignmentLease(ctx, items[0].ID, node.ID, testFingerprint, items[0].FencingEpoch, 2*time.Minute)
 	if err != nil || !renewed.LeaseExpiresAt.After(items[0].LeaseExpiresAt) {
 		t.Fatalf("renew at exact guarded bound=%#v err=%v", renewed, err)
@@ -42,7 +42,7 @@ func TestEtcdAssignmentLeaseRenewalAtExactGuardedOperationBound(t *testing.T) {
 }
 
 func TestEtcdAssignmentLeaseRenewalRejectsInsufficientBoundBeforeRead(t *testing.T) {
-	fake := newMemoryEtcdAssignmentStore(8, 1<<20) // renewal needs 8 application ops plus guard
+	fake := newMemoryEtcdAssignmentStore(9, 1<<20) // renewal needs 8 application ops plus two guards
 	_, err := renewEtcdAssignmentLease(context.Background(), fake, "assignment-bound", "node-bound", testFingerprint, 1, time.Minute)
 	if !errors.Is(err, ErrEtcdTxnTooLarge) {
 		t.Fatalf("renewal with insufficient guarded bound err=%v", err)

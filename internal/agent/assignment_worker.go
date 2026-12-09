@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,9 +82,23 @@ type AssignmentWorker struct {
 	processes       map[string]*managedAssignment
 	blocked         map[string]struct{}
 	pendingRecovery map[string]pendingRecoveryDecision
+	stopJournal     *stopConfirmationJournal
 }
 
 func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
+	return newAssignmentWorker(ctx, nodeID, control, runtime, artifacts, "", resolvers...)
+}
+
+// NewAssignmentWorkerWithStopJournal creates a worker whose confirmed local
+// stops are durably retried against the control plane after a restart.
+func NewAssignmentWorkerWithStopJournal(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, journalPath string, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
+	if strings.TrimSpace(journalPath) == "" || !filepath.IsAbs(journalPath) || filepath.Clean(journalPath) != journalPath {
+		return nil, errors.New("assignment stop journal path must be an absolute clean path")
+	}
+	return newAssignmentWorker(ctx, nodeID, control, runtime, artifacts, journalPath, resolvers...)
+}
+
+func newAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, journalPath string, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
 	if ctx == nil || !validToken(nodeID, 128, false) || control == nil || runtime == nil || artifacts == nil {
 		return nil, errors.New("assignment worker requires a context, valid node ID, control client, native runtime, and artifact store")
 	}
@@ -90,10 +106,18 @@ func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentC
 	if len(resolvers) > 0 {
 		secretResolver = resolvers[0]
 	}
+	var stopJournal *stopConfirmationJournal
+	if journalPath != "" {
+		var err error
+		stopJournal, err = openStopConfirmationJournal(journalPath, nodeID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &AssignmentWorker{
 		ctx: ctx, nodeID: nodeID, control: control, runtime: runtime, artifacts: artifacts,
 		secretResolver: secretResolver,
-		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}), pendingRecovery: make(map[string]pendingRecoveryDecision),
+		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}), pendingRecovery: make(map[string]pendingRecoveryDecision), stopJournal: stopJournal,
 	}, nil
 }
 
@@ -107,6 +131,9 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 	defer w.mu.Unlock()
 	if err := w.ctx.Err(); err != nil {
 		return err
+	}
+	if stopErrs := w.flushStopConfirmations(ctx); len(stopErrs) != 0 {
+		return errors.Join(stopErrs...)
 	}
 	var errs []error
 	errs = append(errs, w.flushPendingRecoveryDecisions(ctx)...)
@@ -371,6 +398,71 @@ func (w *AssignmentWorker) flushPendingRecoveryDecisions(ctx context.Context) []
 	return errs
 }
 
+func (w *AssignmentWorker) persistStopConfirmation(process *managedAssignment, cleanupComplete bool) error {
+	if w.stopJournal == nil {
+		return nil
+	}
+	reason := ""
+	if process.recovered && process.recoveryDecision == state.AgentRecoveryDecisionBlocked {
+		reason = process.recoveryReason
+	}
+	return w.stopJournal.put(stopConfirmation{AssignmentID: process.assignmentID, FencingEpoch: process.fencingEpoch, CleanupComplete: cleanupComplete, RecoveryReason: reason})
+}
+
+func (w *AssignmentWorker) removeStopConfirmation(assignmentID string, fencingEpoch int64) error {
+	if w.stopJournal == nil {
+		return nil
+	}
+	return w.stopJournal.remove(assignmentID, fencingEpoch)
+}
+
+func (w *AssignmentWorker) flushStopConfirmations(ctx context.Context) []error {
+	if w.stopJournal == nil {
+		return nil
+	}
+	var errs []error
+	for _, entry := range w.stopJournal.snapshot() {
+		if !entry.CleanupComplete {
+			key := assignmentKey(entry.AssignmentID, entry.FencingEpoch)
+			if process := w.processes[key]; process != nil {
+				if process.stopped {
+					entry.CleanupComplete = true
+					if err := w.stopJournal.put(entry); err != nil {
+						errs = append(errs, fmt.Errorf("persist completed cleanup for assignment %s: %w", entry.AssignmentID, err))
+						continue
+					}
+				} else {
+					// Let this live worker retry stop/cleanup below. On a fresh
+					// process there is no handle to trust, so an incomplete journal
+					// entry blocks all assignment reconciliation.
+					continue
+				}
+			} else {
+				errs = append(errs, fmt.Errorf("confirmed stop for assignment %s is journaled before runtime cleanup completed", entry.AssignmentID))
+				continue
+			}
+		}
+		if err := w.control.MarkAssignmentStopped(ctx, w.nodeID, entry.AssignmentID, entry.FencingEpoch); err != nil {
+			errs = append(errs, fmt.Errorf("retry confirmed stop for assignment %s: %w", entry.AssignmentID, err))
+			continue
+		}
+		if entry.RecoveryReason != "" {
+			if err := w.control.RecordRecoveryDecision(ctx, w.nodeID, entry.AssignmentID, entry.FencingEpoch, state.AgentRecoveryDecisionBlocked, entry.RecoveryReason); err != nil {
+				errs = append(errs, fmt.Errorf("retry blocked recovery audit for assignment %s: %w", entry.AssignmentID, err))
+				continue
+			}
+			if err := w.control.RecordRecoveryDecision(ctx, w.nodeID, entry.AssignmentID, entry.FencingEpoch, state.AgentRecoveryDecisionStopped, entry.RecoveryReason); err != nil {
+				errs = append(errs, fmt.Errorf("retry stopped recovery audit for assignment %s: %w", entry.AssignmentID, err))
+				continue
+			}
+		}
+		if err := w.stopJournal.remove(entry.AssignmentID, entry.FencingEpoch); err != nil {
+			errs = append(errs, fmt.Errorf("remove confirmed stop journal entry for assignment %s: %w", entry.AssignmentID, err))
+		}
+	}
+	return errs
+}
+
 func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
 	needsSecretRedaction := len(spec.SecretRefs) > 0
 	file, err := w.artifacts.OpenDigest(spec.Digest)
@@ -510,8 +602,14 @@ func (w *AssignmentWorker) listContextUntilLeaseExpiry(parent context.Context) (
 func (w *AssignmentWorker) confirmUnlaunchedProposal(ctx context.Context, key string, assignment state.AssignmentRecord) error {
 	process := &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, stopped: true}
 	w.processes[key] = process
+	if err := w.persistStopConfirmation(process, true); err != nil {
+		return fmt.Errorf("persist unlaunched assignment stop %s: %w", assignment.ID, err)
+	}
 	if err := w.control.MarkAssignmentStopped(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
 		return fmt.Errorf("confirm unlaunched proposal %s stopped: %w", assignment.ID, err)
+	}
+	if err := w.removeStopConfirmation(assignment.ID, assignment.FencingEpoch); err != nil {
+		return fmt.Errorf("remove unlaunched assignment stop journal entry %s: %w", assignment.ID, err)
 	}
 	delete(w.processes, key)
 	return nil
@@ -529,12 +627,25 @@ func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process 
 			}
 			return fmt.Errorf("confirm stopped assignment process %s: %w", key, err)
 		}
+		if remoteExists {
+			if err := w.persistStopConfirmation(process, false); err != nil {
+				return fmt.Errorf("persist confirmed stop for assignment %s: %w", process.assignmentID, err)
+			}
+		}
 		if err := w.runtime.Cleanup(ctx, process.handle); err != nil {
 			return fmt.Errorf("clean up stopped assignment process %s: %w", key, err)
 		}
 		process.stopped = true
+		if remoteExists {
+			if err := w.persistStopConfirmation(process, true); err != nil {
+				return fmt.Errorf("persist completed cleanup for assignment %s: %w", process.assignmentID, err)
+			}
+		}
 	}
 	if remoteExists {
+		if err := w.persistStopConfirmation(process, true); err != nil {
+			return fmt.Errorf("persist confirmed stop for assignment %s: %w", process.assignmentID, err)
+		}
 		if err := w.control.MarkAssignmentStopped(ctx, w.nodeID, process.assignmentID, process.fencingEpoch); err != nil {
 			return fmt.Errorf("confirm stopped assignment %s: %w", process.assignmentID, err)
 		}
@@ -542,24 +653,41 @@ func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process 
 	if err := w.recordStoppedRecoveryDecision(ctx, process); err != nil {
 		return err
 	}
+	if remoteExists {
+		if err := w.removeStopConfirmation(process.assignmentID, process.fencingEpoch); err != nil {
+			return fmt.Errorf("remove confirmed stop journal entry for assignment %s: %w", process.assignmentID, err)
+		}
+	}
 	delete(w.processes, key)
 	return nil
 }
 
 func (w *AssignmentWorker) cleanupExited(ctx context.Context, key string, process *managedAssignment, assignment state.AssignmentRecord) error {
+	if err := w.persistStopConfirmation(process, false); err != nil {
+		return fmt.Errorf("persist confirmed exit for assignment %s: %w", assignment.ID, err)
+	}
 	if err := w.runtime.Cleanup(ctx, process.handle); err != nil {
 		return fmt.Errorf("clean up exited assignment %s: %w", assignment.ID, err)
 	}
 	process.stopped = true
+	if err := w.persistStopConfirmation(process, true); err != nil {
+		return fmt.Errorf("persist completed cleanup for assignment %s: %w", assignment.ID, err)
+	}
 	return w.confirmStopped(ctx, key, process, assignment)
 }
 
 func (w *AssignmentWorker) confirmStopped(ctx context.Context, key string, process *managedAssignment, assignment state.AssignmentRecord) error {
+	if err := w.persistStopConfirmation(process, true); err != nil {
+		return fmt.Errorf("persist confirmed exit for assignment %s: %w", assignment.ID, err)
+	}
 	if err := w.control.MarkAssignmentStopped(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
 		return fmt.Errorf("confirm stopped assignment %s: %w", assignment.ID, err)
 	}
 	if err := w.recordStoppedRecoveryDecision(ctx, process); err != nil {
 		return err
+	}
+	if err := w.removeStopConfirmation(assignment.ID, assignment.FencingEpoch); err != nil {
+		return fmt.Errorf("remove confirmed stop journal entry for assignment %s: %w", assignment.ID, err)
 	}
 	delete(w.processes, key)
 	return nil

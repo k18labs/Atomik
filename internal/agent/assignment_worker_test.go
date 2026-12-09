@@ -383,6 +383,69 @@ func TestAssignmentWorkerRetriesRemoteStoppedConfirmation(t *testing.T) {
 	}
 }
 
+func TestAssignmentWorkerReplaysConfirmedStopAfterRestart(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	journalPath := filepath.Join(t.TempDir(), "stop-confirmations.json")
+	journal, err := openStopConfirmationJournal(journalPath, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.stopJournal = journal
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.status.State = native.ProcessExited
+	control.stopErrs = 1
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected stop confirmation failure")
+	}
+	if control.items[0].Assignment.State != state.AssignmentRunning {
+		t.Fatalf("local exit released reservation before control-plane confirmation: %s", control.items[0].Assignment.State)
+	}
+	if len(journal.snapshot()) != 1 || journal.snapshot()[0].AssignmentID != assignment.ID || journal.snapshot()[0].FencingEpoch != assignment.FencingEpoch {
+		t.Fatalf("confirmed stop was not durably journaled: %#v", journal.snapshot())
+	}
+	if runtime.cleanupCall != 1 {
+		t.Fatalf("runtime cleanup calls=%d, want 1 before restart", runtime.cleanupCall)
+	}
+
+	secondRuntime := &workerRuntime{}
+	second, err := NewAssignmentWorkerWithStopJournal(context.Background(), "node-a", control, secondRuntime, worker.artifacts, journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Reconcile(context.Background()); err != nil {
+		t.Fatalf("replay pending confirmed stop after restart: %v", err)
+	}
+	if control.items[0].Assignment.State != state.AssignmentStopped || control.stopped != 2 {
+		t.Fatalf("replayed stop state=%s confirmations=%d", control.items[0].Assignment.State, control.stopped)
+	}
+	if len(second.stopJournal.snapshot()) != 0 {
+		t.Fatalf("confirmed journal entry remained after remote confirmation: %#v", second.stopJournal.snapshot())
+	}
+	if secondRuntime.startCalls() != 0 {
+		t.Fatalf("worker relaunched stopped assignment %d times", secondRuntime.startCalls())
+	}
+}
+
+func TestAssignmentWorkerDoesNotReplayStopBeforeCleanupCompletes(t *testing.T) {
+	worker, control, _, assignment := workerFixture(t)
+	journal, err := openStopConfirmationJournal(filepath.Join(t.TempDir(), "stop-confirmations.json"), "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.stopJournal = journal
+	if err := journal.put(stopConfirmation{AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch, CleanupComplete: false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("incomplete cleanup journal unexpectedly allowed reconciliation")
+	}
+	if control.stopped != 0 {
+		t.Fatalf("incomplete cleanup journal released assignment %d times", control.stopped)
+	}
+}
+
 func TestAssignmentWorkerRenewsAndStopsOnRenewalFailure(t *testing.T) {
 	worker, control, runtime, _ := workerFixture(t)
 	if err := worker.Reconcile(context.Background()); err != nil {

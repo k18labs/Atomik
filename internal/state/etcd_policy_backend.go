@@ -41,12 +41,11 @@ type etcdPolicyDecisionStore interface {
 }
 
 func (s *EtcdStore) operationLimit() int {
-	// Return the caller-visible operation budget after reserving one compare
-	// slot for the migration readiness fence added by EtcdStore.Transact.
-	if s == nil || s.maxTxnOps <= 1 {
+	// Reserve comparisons for both migration readiness and recovery fencing.
+	if s == nil || s.maxTxnOps <= 2 {
 		return 0
 	}
-	return s.maxTxnOps - 1
+	return s.maxTxnOps - 2
 }
 
 // AppendPolicyDecision records a redacted policy result as an append-only

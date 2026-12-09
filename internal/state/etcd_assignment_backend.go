@@ -38,17 +38,17 @@ type etcdAssignmentStore interface {
 	GetMany(context.Context, ...string) (map[string]EtcdKV, int64, error)
 	List(context.Context, string, string, int64, int64) ([]EtcdKV, int64, bool, error)
 	Transact(context.Context, EtcdTransaction) (bool, error)
-	// operationLimit is the application operation budget after reserving one
-	// transaction comparison for EtcdStore's migration readiness fence.
+	// operationLimit is the application budget after reserving the migration
+	// readiness comparison and recovery execution-fence comparison.
 	operationLimit() int
 	transactionByteLimit() int
 }
 
 func (s *EtcdStore) transactionByteLimit() int {
-	if s == nil || s.maxTxnBytes <= etcdMigrationGuardByteOverhead() {
+	if s == nil || s.maxTxnBytes <= etcdStoreGuardByteOverhead() {
 		return 0
 	}
-	return s.maxTxnBytes - etcdMigrationGuardByteOverhead()
+	return s.maxTxnBytes - etcdStoreGuardByteOverhead()
 }
 
 var (

@@ -21,7 +21,7 @@ const (
 	maxSupportedEtcdTxnBytes = 1 << 20
 	maxEtcdPageEntries       = 4
 	maxEtcdReadKeys          = 8
-	maxEtcdReadDataKeys      = maxEtcdReadKeys - 1
+	maxEtcdReadDataKeys      = maxEtcdReadKeys - 2
 	maxEtcdPageResponseBytes = 5 << 20
 )
 
@@ -30,6 +30,8 @@ var (
 	ErrEtcdTxnTooLarge           = errors.New("etcd transaction exceeds configured limits")
 	ErrEtcdMigrationInProgress   = errors.New("etcd migration is in progress")
 	ErrEtcdMigrationStateInvalid = errors.New("etcd migration control state is invalid")
+	ErrEtcdRecoveryFenceActive   = errors.New("etcd recovery fence is active")
+	ErrEtcdRecoveryFenceInvalid  = errors.New("etcd recovery fence is invalid")
 )
 
 const etcdMigrationMarkerKind = "migration_control"
@@ -94,6 +96,15 @@ func checkMigrationMarker(raw []byte, exists bool) error {
 func etcdMigrationGuardByteOverhead() int {
 	comparison := clientv3.Compare(clientv3.ModRevision(etcdMigrationMarkerKey()), "=", int64(^uint64(0)>>1))
 	return proto.Size(&etcdserverpb.TxnRequest{Compare: []*etcdserverpb.Compare{comparison.GetCompare()}})
+}
+
+func etcdRecoveryFenceGuardByteOverhead() int {
+	comparison := clientv3.Compare(clientv3.Version(etcdRecoveryFenceKey()), "=", 0)
+	return proto.Size(&etcdserverpb.TxnRequest{Compare: []*etcdserverpb.Compare{comparison.GetCompare()}})
+}
+
+func etcdStoreGuardByteOverhead() int {
+	return etcdMigrationGuardByteOverhead() + etcdRecoveryFenceGuardByteOverhead()
 }
 
 // EtcdOptions bound every state transaction below etcd's documented default
@@ -247,20 +258,23 @@ func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]Etc
 	if len(keys) == 0 || len(keys) > maxEtcdReadDataKeys {
 		return nil, 0, fmt.Errorf("%w: exact-key read transaction must contain 1..%d data keys", ErrInvalid, maxEtcdReadDataKeys)
 	}
-	if len(keys)+1 > s.maxTxnOps {
-		return nil, 0, fmt.Errorf("%w: guarded exact-key read requires %d operations, configured limit is %d", ErrEtcdTxnTooLarge, len(keys)+1, s.maxTxnOps)
+	if len(keys)+2 > s.maxTxnOps {
+		return nil, 0, fmt.Errorf("%w: guarded exact-key read requires %d operations, configured limit is %d", ErrEtcdTxnTooLarge, len(keys)+2, s.maxTxnOps)
 	}
 	seen := make(map[string]struct{}, len(keys))
-	ops := make([]clientv3.Op, 0, len(keys)+1)
-	ops = append(ops, clientv3.OpGet(etcdMigrationMarkerKey()))
-	request := &etcdserverpb.TxnRequest{Success: make([]*etcdserverpb.RequestOp, 0, len(keys)+1)}
-	request.Success = append(request.Success, &etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(etcdMigrationMarkerKey())}}})
+	ops := make([]clientv3.Op, 0, len(keys)+2)
+	ops = append(ops, clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(etcdRecoveryFenceKey()))
+	request := &etcdserverpb.TxnRequest{Success: make([]*etcdserverpb.RequestOp, 0, len(keys)+2)}
+	request.Success = append(request.Success,
+		&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(etcdMigrationMarkerKey())}}},
+		&etcdserverpb.RequestOp{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(etcdRecoveryFenceKey())}}},
+	)
 	for _, key := range keys {
 		if err := validateEtcdKey(key); err != nil {
 			return nil, 0, err
 		}
-		if key == etcdMigrationMarkerKey() {
-			return nil, 0, fmt.Errorf("%w: migration control key is reserved", ErrInvalid)
+		if key == etcdMigrationMarkerKey() || key == etcdRecoveryFenceKey() {
+			return nil, 0, fmt.Errorf("%w: control key is reserved", ErrInvalid)
 		}
 		if _, duplicate := seen[key]; duplicate {
 			return nil, 0, fmt.Errorf("%w: duplicate exact key in read transaction", ErrInvalid)
@@ -276,11 +290,12 @@ func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]Etc
 	if err != nil {
 		return nil, 0, fmt.Errorf("linearizable exact-key read transaction: %w", err)
 	}
-	if !response.Succeeded || len(response.Responses) != len(keys)+1 {
+	if !response.Succeeded || len(response.Responses) != len(keys)+2 {
 		return nil, 0, fmt.Errorf("%w: invalid exact-key read transaction response", errInvalidEtcdEncoding)
 	}
 	markerResponse := response.Responses[0].GetResponseRange()
-	if markerResponse == nil || len(markerResponse.Kvs) > 1 {
+	fenceResponse := response.Responses[1].GetResponseRange()
+	if markerResponse == nil || fenceResponse == nil || len(markerResponse.Kvs) > 1 || len(fenceResponse.Kvs) > 1 {
 		return nil, 0, fmt.Errorf("%w: invalid migration marker response", errInvalidEtcdEncoding)
 	}
 	var markerRaw []byte
@@ -290,8 +305,15 @@ func (s *EtcdStore) GetMany(ctx context.Context, keys ...string) (map[string]Etc
 	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1); err != nil {
 		return nil, 0, err
 	}
+	var fenceRaw []byte
+	if len(fenceResponse.Kvs) == 1 {
+		fenceRaw = fenceResponse.Kvs[0].Value
+	}
+	if err := checkEtcdRecoveryFence(fenceRaw, len(fenceResponse.Kvs) == 1); err != nil {
+		return nil, 0, err
+	}
 	values := make(map[string]EtcdKV, len(keys))
-	for i, item := range response.Responses[1:] {
+	for i, item := range response.Responses[2:] {
 		rangeResponse := item.GetResponseRange()
 		if rangeResponse == nil || len(rangeResponse.Kvs) > 1 {
 			return nil, 0, fmt.Errorf("%w: invalid exact-key range response", errInvalidEtcdEncoding)
@@ -334,15 +356,16 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 	if revision > 0 {
 		options = append(options, clientv3.WithRev(revision))
 	}
-	if s.maxTxnOps < 2 {
-		return nil, 0, false, fmt.Errorf("%w: guarded prefix read requires 2 operations, configured limit is %d", ErrEtcdTxnTooLarge, s.maxTxnOps)
+	if s.maxTxnOps < 3 {
+		return nil, 0, false, fmt.Errorf("%w: guarded prefix read requires 3 operations, configured limit is %d", ErrEtcdTxnTooLarge, s.maxTxnOps)
 	}
 	// Read the current availability marker in this transaction even when the
 	// caller pins page data to an older snapshot revision. Otherwise a pagination
 	// cursor from before maintenance could continue through a partial import.
-	readOps := []clientv3.Op{clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(startKey, options...)}
+	readOps := []clientv3.Op{clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(etcdRecoveryFenceKey()), clientv3.OpGet(startKey, options...)}
 	request := &etcdserverpb.TxnRequest{Success: []*etcdserverpb.RequestOp{
 		{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(etcdMigrationMarkerKey())}}},
+		{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(etcdRecoveryFenceKey())}}},
 		{Request: &etcdserverpb.RequestOp_RequestRange{RequestRange: &etcdserverpb.RangeRequest{Key: []byte(startKey), RangeEnd: []byte(clientv3.GetPrefixRangeEnd(prefix)), Limit: limit, Revision: revision}}},
 	}}
 	if requestBytes := proto.Size(request); requestBytes > s.maxTxnBytes {
@@ -352,12 +375,13 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("linearizable etcd prefix read: %w", err)
 	}
-	if !response.Succeeded || len(response.Responses) != 2 {
+	if !response.Succeeded || len(response.Responses) != 3 {
 		return nil, 0, false, fmt.Errorf("%w: invalid guarded prefix response", errInvalidEtcdEncoding)
 	}
 	markerResponse := response.Responses[0].GetResponseRange()
-	dataResponse := response.Responses[1].GetResponseRange()
-	if markerResponse == nil || dataResponse == nil || len(markerResponse.Kvs) > 1 {
+	fenceResponse := response.Responses[1].GetResponseRange()
+	dataResponse := response.Responses[2].GetResponseRange()
+	if markerResponse == nil || fenceResponse == nil || dataResponse == nil || len(markerResponse.Kvs) > 1 || len(fenceResponse.Kvs) > 1 {
 		return nil, 0, false, fmt.Errorf("%w: invalid guarded prefix range response", errInvalidEtcdEncoding)
 	}
 	var markerRaw []byte
@@ -365,6 +389,13 @@ func (s *EtcdStore) List(ctx context.Context, prefix, startAfter string, revisio
 		markerRaw = markerResponse.Kvs[0].Value
 	}
 	if err := checkMigrationMarker(markerRaw, len(markerResponse.Kvs) == 1); err != nil {
+		return nil, 0, false, err
+	}
+	var fenceRaw []byte
+	if len(fenceResponse.Kvs) == 1 {
+		fenceRaw = fenceResponse.Kvs[0].Value
+	}
+	if err := checkEtcdRecoveryFence(fenceRaw, len(fenceResponse.Kvs) == 1); err != nil {
 		return nil, 0, false, err
 	}
 	values := make([]EtcdKV, 0, len(dataResponse.Kvs))
@@ -389,32 +420,54 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	if s == nil || s.client == nil || ctx == nil {
 		return false, fmt.Errorf("%w: etcd store and request context are required", ErrInvalid)
 	}
-	operationCount := len(transaction.If) + len(transaction.Then) + 1
+	operationCount := len(transaction.If) + len(transaction.Then) + 2
 	if len(transaction.If) == 0 || len(transaction.Then) == 0 {
 		return false, fmt.Errorf("%w: a guarded transaction requires at least one compare and one mutation", ErrInvalid)
 	}
 	if operationCount > s.maxTxnOps {
 		return false, fmt.Errorf("%w: operation count %d exceeds limit %d", ErrEtcdTxnTooLarge, operationCount, s.maxTxnOps)
 	}
-	markerResponse, err := s.client.Get(ctx, etcdMigrationMarkerKey())
+	guardResponse, err := s.client.Txn(ctx).Then(clientv3.OpGet(etcdMigrationMarkerKey()), clientv3.OpGet(etcdRecoveryFenceKey())).Commit()
 	if err != nil {
-		return false, fmt.Errorf("read migration state before transaction: %w", err)
+		return false, fmt.Errorf("read Etcd maintenance state before transaction: %w", err)
 	}
-	markerExists := len(markerResponse.Kvs) == 1
+	if !guardResponse.Succeeded || len(guardResponse.Responses) != 2 {
+		return false, fmt.Errorf("%w: invalid Etcd maintenance state response", errInvalidEtcdEncoding)
+	}
+	markerRange := guardResponse.Responses[0].GetResponseRange()
+	fenceRange := guardResponse.Responses[1].GetResponseRange()
+	if markerRange == nil || fenceRange == nil || len(markerRange.Kvs) > 1 || len(fenceRange.Kvs) > 1 {
+		return false, fmt.Errorf("%w: invalid Etcd maintenance state response", errInvalidEtcdEncoding)
+	}
+	markerExists := len(markerRange.Kvs) == 1
 	var markerRaw []byte
 	if markerExists {
-		markerRaw = append([]byte(nil), markerResponse.Kvs[0].Value...)
+		markerRaw = append([]byte(nil), markerRange.Kvs[0].Value...)
 	}
 	var markerModRevision int64
 	if markerExists {
-		markerModRevision = markerResponse.Kvs[0].ModRevision
+		markerModRevision = markerRange.Kvs[0].ModRevision
 	}
 	readyCompare, err := migrationReadyCompare(markerRaw, markerExists, markerModRevision)
 	if err != nil {
 		return false, err
 	}
+	fenceExists := len(fenceRange.Kvs) == 1
+	var fenceRaw []byte
+	var fenceModRevision int64
+	if fenceExists {
+		fenceRaw = append([]byte(nil), fenceRange.Kvs[0].Value...)
+		fenceModRevision = fenceRange.Kvs[0].ModRevision
+	}
+	if err := checkEtcdRecoveryFence(fenceRaw, fenceExists); err != nil {
+		return false, err
+	}
+	fenceCompare, err := etcdRecoveryFenceCompare(fenceExists, fenceModRevision)
+	if err != nil {
+		return false, err
+	}
 	request := &etcdserverpb.TxnRequest{}
-	comparisons := make([]clientv3.Cmp, 0, len(transaction.If)+1)
+	comparisons := make([]clientv3.Cmp, 0, len(transaction.If)+2)
 	comparedKeys := make(map[string]struct{}, len(transaction.If))
 	for _, comparison := range transaction.If {
 		if err := validateEtcdKey(string(comparison.KeyBytes())); err != nil {
@@ -430,8 +483,8 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 		if compareRequest.GetResult() != etcdserverpb.Compare_EQUAL || compareRequest.GetTargetUnion() == nil || (compareRequest.GetTarget() != etcdserverpb.Compare_VERSION && compareRequest.GetTarget() != etcdserverpb.Compare_MOD && compareRequest.GetTarget() != etcdserverpb.Compare_VALUE) {
 			return false, fmt.Errorf("%w: transaction guards must use equality on version, mod revision, or value", ErrInvalid)
 		}
-		if string(compareRequest.Key) == etcdMigrationMarkerKey() {
-			return false, fmt.Errorf("%w: migration control compare is reserved for importer operations", ErrInvalid)
+		if string(compareRequest.Key) == etcdMigrationMarkerKey() || string(compareRequest.Key) == etcdRecoveryFenceKey() {
+			return false, fmt.Errorf("%w: control key compare is reserved for operator operations", ErrInvalid)
 		}
 		comparedKeys[string(compareRequest.Key)] = struct{}{}
 		comparisons = append(comparisons, comparison.Clone())
@@ -439,6 +492,8 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	}
 	comparisons = append(comparisons, readyCompare)
 	request.Compare = append(request.Compare, readyCompare.GetCompare())
+	comparisons = append(comparisons, fenceCompare)
+	request.Compare = append(request.Compare, fenceCompare.GetCompare())
 	thenOps, err := makeEtcdMutations(transaction.Then)
 	if err != nil {
 		return false, err
@@ -446,8 +501,8 @@ func (s *EtcdStore) Transact(ctx context.Context, transaction EtcdTransaction) (
 	request.Success = make([]*etcdserverpb.RequestOp, 0, len(transaction.Then))
 	mutatedKeys := make(map[string]struct{}, len(transaction.Then))
 	for _, mutation := range transaction.Then {
-		if mutation.Key == etcdMigrationMarkerKey() {
-			return false, fmt.Errorf("%w: migration control mutation is reserved for importer operations", ErrInvalid)
+		if mutation.Key == etcdMigrationMarkerKey() || mutation.Key == etcdRecoveryFenceKey() {
+			return false, fmt.Errorf("%w: control key mutation is reserved for operator operations", ErrInvalid)
 		}
 		if _, ok := comparedKeys[mutation.Key]; !ok {
 			return false, fmt.Errorf("%w: mutation of %q lacks an exact-key compare", ErrInvalid, mutation.Key)

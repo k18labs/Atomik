@@ -25,7 +25,7 @@ func TestEtcdAssignmentCancelAtExactGuardedOperationBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := createAgentProtocolAssignments(t, backend, atom, updatedNode)
-	fake.maxOps = 9 // eight cancellation operations plus the readiness compare
+	fake.maxOps = 10 // eight cancellation operations plus two Etcd safety guards
 	cancelled, err := backend.CancelProposedAssignment(ctx, "operator", items[0].ID, items[0].FencingEpoch)
 	if err != nil || cancelled.State != AssignmentStopped {
 		t.Fatalf("cancel at exact guarded bound=%#v err=%v", cancelled, err)
@@ -33,7 +33,7 @@ func TestEtcdAssignmentCancelAtExactGuardedOperationBound(t *testing.T) {
 }
 
 func TestEtcdAssignmentLifecycleRejectsInsufficientBoundBeforeRead(t *testing.T) {
-	fake := newMemoryEtcdAssignmentStore(8, 1<<20) // cancel needs 8 application ops plus guard
+	fake := newMemoryEtcdAssignmentStore(9, 1<<20) // cancel needs 8 application ops plus two guards
 	_, err := transitionEtcdAssignment(context.Background(), fake, etcdAssignmentTransition{kind: etcdTransitionCancel, actorID: "operator", assignmentID: "assignment-bound", fencingEpoch: 1})
 	if !errors.Is(err, ErrEtcdTxnTooLarge) {
 		t.Fatalf("cancel with insufficient guarded bound err=%v", err)
