@@ -143,9 +143,13 @@ func TestHeartbeatRejectsOversizeAndStoreErrors(t *testing.T) {
 
 func TestHeartbeatTokensMatchPersistedNodeTokenRules(t *testing.T) {
 	for _, value := range []string{"node-a", "0node", "a.b_c-d"} {
-		if !validToken(value, 128, false) { t.Errorf("validToken(%q)=false", value) }
+		if !validToken(value, 128, false) {
+			t.Errorf("validToken(%q)=false", value)
+		}
 	}
 	for _, value := range []string{".node", "_node", "-node", "../node", ""} {
-		if validToken(value, 128, false) { t.Errorf("validToken(%q)=true", value) }
+		if validToken(value, 128, false) {
+			t.Errorf("validToken(%q)=true", value)
+		}
 	}
 }
