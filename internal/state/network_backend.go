@@ -464,12 +464,7 @@ func evidenceEqual(a, b *network.Evidence) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	left, right := *a, *b
-	if !left.VerifiedAt.Equal(right.VerifiedAt) {
-		return false
-	}
-	left.VerifiedAt, right.VerifiedAt = time.Time{}, time.Time{}
-	return left == right
+	return a.Equal(*b)
 }
 
 func endpointPublicationProofLive(endpoint EndpointRecord, now time.Time) bool {

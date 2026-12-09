@@ -187,7 +187,7 @@ func (c *Client) PublishBondEndpoint(ctx context.Context, nodeID string, publica
 	var record state.EndpointRecord
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version < publication.ExpectedVersion || record.PublishedAt.IsZero() || record.ValidUntil.IsZero() || !time.Now().UTC().Before(record.ValidUntil) || record.Evidence == nil || *record.Evidence != publication.Evidence {
+	if err := dec.Decode(&record); err != nil || record.Endpoint != publication.Endpoint || !record.Ready || record.Version < publication.ExpectedVersion || record.PublishedAt.IsZero() || record.ValidUntil.IsZero() || !time.Now().UTC().Before(record.ValidUntil) || record.Evidence == nil || !record.Evidence.Equal(publication.Evidence) {
 		return state.EndpointRecord{}, errors.New("invalid Bond endpoint response")
 	}
 	var extra any

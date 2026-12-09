@@ -247,6 +247,17 @@ type Evidence struct {
 	VerifiedAt      time.Time          `json:"verified_at"`
 }
 
+// Equal compares provider evidence across serialization boundaries. JSON
+// round trips preserve the timestamp instant but discard time.Time monotonic
+// metadata, so VerifiedAt must use Equal instead of struct comparison.
+func (e Evidence) Equal(other Evidence) bool {
+	if !e.VerifiedAt.Equal(other.VerifiedAt) {
+		return false
+	}
+	e.VerifiedAt, other.VerifiedAt = time.Time{}, time.Time{}
+	return e == other
+}
+
 // ValidateFor checks the evidence structure and its exact assignment binding.
 func (e Evidence) ValidateFor(identity AssignmentIdentity) error {
 	if err := identity.Validate(); err != nil {

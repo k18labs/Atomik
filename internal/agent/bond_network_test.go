@@ -473,7 +473,7 @@ func TestBondNetworkClientUsesVerifiedMTLSForViewAndEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: view.Version, VerifiedAt: time.Now().UTC()}
+	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 88, WorkloadAddress: netip.MustParseAddr("10.20.0.1"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: view.Version, VerifiedAt: time.Now()}
 	publication := BondEndpointPublicationRequest{ExpectedVersion: 0, Endpoint: endpoint, Evidence: evidence, Healthy: boolPointer(true)}
 	published, err := client.PublishBondEndpoint(ctx, "node-a", publication)
 	if err != nil || published.Version != 1 || !published.Ready {
@@ -481,7 +481,7 @@ func TestBondNetworkClientUsesVerifiedMTLSForViewAndEndpoint(t *testing.T) {
 	}
 	publication.ExpectedVersion = published.Version
 	ack, err := client.PublishBondEndpoint(ctx, "node-a", publication)
-	if err != nil || ack.Version != published.Version || ack.Evidence == nil || *ack.Evidence != evidence {
+	if err != nil || ack.Version != published.Version || ack.Evidence == nil || !ack.Evidence.Equal(evidence) {
 		t.Fatalf("same-version idempotent acknowledgment=%#v err=%v", ack, err)
 	}
 }
