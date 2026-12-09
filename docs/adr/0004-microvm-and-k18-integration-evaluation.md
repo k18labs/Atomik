@@ -1,6 +1,6 @@
 # ADR 0004: MicroVM and K18 integration evaluation
 
-**Status:** Evaluated; no microVM or new K18 runtime adapter selected  
+**Status:** Evaluated; no microVM or new K18 runtime adapter selected
 **Date:** 2026-12-09
 
 ## Context
