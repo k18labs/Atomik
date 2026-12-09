@@ -1,6 +1,7 @@
 package network
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/netip"
 	"testing"
@@ -24,6 +25,7 @@ func bondRequest() InstallRequest {
 		Identity: local, NodeID: "node-a", ViewVersion: 4,
 		LocalEndpoint:        Endpoint{Identity: local, Service: source, NodeID: "node-a", OverlayAddress: netip.MustParseAddr("10.18.0.5")},
 		DestinationEndpoints: []Endpoint{{Identity: remote, Service: destination, NodeID: "node-db", OverlayAddress: netip.MustParseAddr("10.19.0.5")}},
+		Peers:                []NodePeer{{NodeID: "node-db", UnderlayAddress: netip.MustParseAddr("203.0.113.3"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.19.0.0/24"), PublicKey: base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))}},
 	}
 }
 
@@ -129,6 +131,32 @@ func TestEvidenceRejectsOtherEpochAndIncompleteProof(t *testing.T) {
 			tc.mutate(&broken)
 			if err := broken.ValidateFor(request.Identity); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("incomplete evidence error = %v, want invalid evidence", err)
+			}
+		})
+	}
+}
+
+func TestInstallRequestValidatesPeerAndCrossNodeRoutes(t *testing.T) {
+	base := bondRequest()
+	if err := base.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*InstallRequest)
+		want   error
+	}{{"self peer", func(r *InstallRequest) { r.Peers[0].NodeID = r.NodeID }, ErrInvalid}, {"zero UDP port", func(r *InstallRequest) { r.Peers[0].ListenPort = 0 }, ErrInvalid}, {"malformed public key", func(r *InstallRequest) { r.Peers[0].PublicKey = "not-a-key" }, ErrInvalid}, {"endpoint outside peer allocation", func(r *InstallRequest) { r.DestinationEndpoints[0].OverlayAddress = netip.MustParseAddr("10.20.0.5") }, ErrInvalid}, {"duplicate peer", func(r *InstallRequest) { r.Peers = append(r.Peers, r.Peers[0]) }, ErrInvalid}, {"overlapping peers", func(r *InstallRequest) {
+		peer := r.Peers[0]
+		peer.NodeID = "node-db-2"
+		peer.OverlayCIDR = netip.MustParsePrefix("10.19.0.0/25")
+		peer.PublicKey = base64.StdEncoding.EncodeToString([]byte("abcdef01234567890123456789012345"))
+		r.Peers = append(r.Peers, peer)
+	}, ErrInvalid}} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := bondRequest()
+			tc.mutate(&request)
+			if err := request.Validate(); !errors.Is(err, tc.want) {
+				t.Fatalf("Validate()=%v want %v", err, tc.want)
 			}
 		})
 	}

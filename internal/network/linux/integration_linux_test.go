@@ -1,0 +1,546 @@
+//go:build linux
+
+package linux
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+	network "github.com/k18labs/atomik/internal/network"
+	"github.com/miekg/dns"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+// TestLinuxPrivilegedIntegration exercises a real A-to-B WireGuard path and
+// workload namespace policy. It never enables host forwarding or changes
+// host firewall policy; runners must prepare those prerequisites explicitly.
+func TestLinuxPrivilegedIntegration(t *testing.T) {
+	if os.Getenv("ATOMIK_NETWORK_INTEGRATION") != "1" {
+		t.Skip("set ATOMIK_NETWORK_INTEGRATION=1 on a privileged Linux runner")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux kernel networking required")
+	}
+	if reason := integrationPrerequisite(); reason != "" {
+		t.Skip(reason)
+	}
+
+	ctx := context.Background()
+	suffix := strconv.FormatInt(time.Now().UnixNano()%0xffffff, 16)
+	nodeAUnderlay, nodeBUnderlay := "192.0.2.21", "192.0.2.22"
+	nodeAOverlay, nodeBOverlay, remoteWorkload := "10.240.1.0/24", "10.240.2.0/24", "10.240.2.2"
+	nodeBNS, underlayVeth, underlayPeer := "akb"+suffix, "aku"+suffix, "akv"+suffix
+	nodeBWG, remoteNS, remoteHostVeth, remotePeerVeth := "akw"+suffix, "akr"+suffix, "akh"+suffix, "akp"+suffix
+	remoteOwner := "atomik-test:" + suffix
+
+	t.Cleanup(func() { deleteTestLink(underlayVeth, remoteOwner); _ = netns.DeleteNamed(nodeBNS) })
+	if err := createNodeBUnderlay(nodeBNS, underlayVeth, underlayPeer, remoteOwner, nodeAUnderlay, nodeBUnderlay); err != nil {
+		t.Fatal(err)
+	}
+
+	keyB, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	portA, portB := 40000+os.Getpid()%10000*2, 40001+os.Getpid()%10000*2
+
+	stateDir, err := os.MkdirTemp("/dev/shm", "atomik-network-integration-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(stateDir, 0700)
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	store, err := NewFileStateStore(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeAID, nodeBID := "integration-a-"+suffix, "integration-b-"+suffix
+	provider, err := NewLinuxProvider(Config{NodeID: nodeAID, UnderlayAddress: netip.MustParseAddr(nodeAUnderlay), ListenPort: uint16(portA), OverlayCIDR: netip.MustParsePrefix(nodeAOverlay), StateDir: stateDir}, store, NewKernelOps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if link, err := netlink.LinkByName("akwg0"); err == nil && link.Attrs().Alias == "atomik-node:"+nodeAID {
+			_ = netlink.LinkDel(link)
+		}
+	})
+	publicA, err := provider.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createTestWireGuard(nodeBNS, nodeBWG, remoteOwner, keyB, portB, nodeAUnderlay, portA, publicA, nodeAOverlay); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netns.DeleteNamed(remoteNS) })
+	if err := createRemoteWorkload(nodeBNS, remoteNS, remoteHostVeth, remotePeerVeth, remoteOwner, remoteWorkload); err != nil {
+		t.Fatal(err)
+	}
+
+	request := integrationRequest()
+	request.Identity.AssignmentID += "-" + suffix
+	request.LocalEndpoint.Identity = request.Identity
+	request.Peers = []network.NodePeer{{NodeID: nodeBID, UnderlayAddress: netip.MustParseAddr(nodeBUnderlay), ListenPort: uint16(portB), OverlayCIDR: netip.MustParsePrefix(nodeBOverlay), PublicKey: keyB.PublicKey().String()}}
+	request.DestinationEndpoints[0].Identity.AssignmentID += "-" + suffix
+	request.DestinationEndpoints[0].OverlayAddress = netip.MustParseAddr(remoteWorkload)
+	request.NodeID = nodeAID
+	request.LocalEndpoint.NodeID = request.NodeID
+	address, err := provider.ReserveEndpoint(ctx, request.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.LocalEndpoint.OverlayAddress = address
+	prepared, err := provider.Prepare(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := provider.Install(ctx, prepared)
+	if err != nil {
+		t.Fatalf("install real provider dataplane: %v", err)
+	}
+	removed := false
+	t.Cleanup(func() {
+		if !removed {
+			_ = provider.Remove(ctx, request.Identity, evidence)
+		}
+	})
+
+	stopServers, err := serveIntegrationPorts(remoteNS, remoteWorkload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stopServers)
+	launchFD, err := prepared.Launch.OpenNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer launchFD.Close()
+
+	for _, networkName := range []string{"tcp", "udp"} {
+		t.Run(networkName+"_allowed", func(t *testing.T) {
+			if err := fromNamespace(launchFD, func() error {
+				conn, err := net.DialTimeout(networkName, net.JoinHostPort(remoteWorkload, "443"), 3*time.Second)
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				_, err = conn.Write([]byte("bond-ok"))
+				if err != nil {
+					return err
+				}
+				buf := make([]byte, 7)
+				_, err = io.ReadFull(conn, buf)
+				if err == nil && string(buf) != "bond-ok" {
+					return fmt.Errorf("unexpected reply %q", buf)
+				}
+				return err
+			}); err != nil {
+				t.Errorf("allowed %s traffic failed: %v", networkName, err)
+			}
+		})
+	}
+	for _, networkName := range []string{"tcp", "udp"} {
+		t.Run(networkName+"_denied_port", func(t *testing.T) {
+			err := fromNamespace(launchFD, func() error {
+				conn, err := net.DialTimeout(networkName, net.JoinHostPort(remoteWorkload, "444"), 700*time.Millisecond)
+				if err == nil {
+					defer conn.Close()
+					if networkName == "tcp" {
+						return fmt.Errorf("unauthorized port 444 connected")
+					}
+					_ = conn.SetDeadline(time.Now().Add(350 * time.Millisecond))
+					_, _ = conn.Write([]byte("denied"))
+					buf := make([]byte, 16)
+					if _, readErr := conn.Read(buf); readErr == nil {
+						return fmt.Errorf("unauthorized UDP port 444 received a reply")
+					}
+					return nil
+				}
+				return nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err := fromNamespace(launchFD, func() error {
+		client := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+		query := new(dns.Msg)
+		query.SetQuestion("db.shop.svc.atomik.", dns.TypeA)
+		gateway, err := store.Gateway(request.Identity)
+		if err != nil {
+			return err
+		}
+		reply, _, err := client.Exchange(query, net.JoinHostPort(gateway.String(), "53"))
+		if err != nil {
+			return err
+		}
+		if len(reply.Answer) != 1 || reply.Answer[0].String() == "" || !strings.Contains(reply.Answer[0].String(), remoteWorkload) {
+			return fmt.Errorf("unexpected authorized DNS answer: %v", reply.Answer)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("real endpoint DNS query failed: %v", err)
+	}
+
+	if err := provider.Remove(ctx, request.Identity, evidence); err != nil {
+		t.Fatalf("remove exact assignment: %v", err)
+	}
+	removed = true
+	for _, object := range installationObjects(provider.config, Reservation{Identity: request.Identity, Name: OpaqueName("ns", request.Identity), Address: address, Gateway: mustGateway(t, store, request.Identity), Request: request}, mustPlan(request)) {
+		if object.Kind == "wireguard" || object.Kind == "route" {
+			continue
+		}
+		_, exists, err := provider.ops.Inspect(ctx, object)
+		if err != nil {
+			t.Fatalf("inspect cleanup %s: %v", object.Kind, err)
+		}
+		if exists {
+			t.Errorf("assignment-owned %s object survived Remove", object.Kind)
+		}
+	}
+	if _, ok := DNSAddressForAssignment(request.Identity); ok {
+		t.Error("assignment DNS listener survived Remove")
+	}
+}
+
+func integrationPrerequisite() string {
+	status, err := os.Open("/proc/self/status")
+	if err != nil {
+		return fmt.Sprintf("cannot inspect effective capabilities: %v", err)
+	}
+	defer status.Close()
+	var value string
+	scanner := bufio.NewScanner(status)
+	for scanner.Scan() {
+		if strings.HasPrefix(scanner.Text(), "CapEff:") {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) == 2 {
+				value = fields[1]
+			}
+			break
+		}
+	}
+	if value == "" {
+		return "CapEff was unavailable"
+	}
+	caps, err := strconv.ParseUint(value, 16, 64)
+	if err != nil {
+		return fmt.Sprintf("invalid CapEff %q", value)
+	}
+	for _, capability := range []struct {
+		bit  uint
+		name string
+	}{{12, "CAP_NET_ADMIN"}, {21, "CAP_SYS_ADMIN"}} {
+		bit, name := capability.bit, capability.name
+		if caps&(uint64(1)<<bit) == 0 {
+			return fmt.Sprintf("privileged Bond dataplane integration skipped: effective %s missing (CapEff=%s)", name, value)
+		}
+	}
+	for _, path := range []string{"/proc/sys/net/ipv4/ip_forward"} {
+		raw, err := os.ReadFile(path)
+		if err != nil || strings.TrimSpace(string(raw)) != "1" {
+			return fmt.Sprintf("privileged Bond dataplane integration skipped: operator-enabled IPv4 forwarding required at %s", path)
+		}
+	}
+	return ""
+}
+
+func integrationRequest() network.InstallRequest {
+	id := network.AssignmentIdentity{AtomID: "api", Generation: 1, Replica: 0, AssignmentID: "integration-assignment", FencingEpoch: 1}
+	service := domain.ServiceIdentity{Namespace: "shop", Name: "api"}
+	dest := network.Endpoint{Identity: network.AssignmentIdentity{AtomID: "db", Generation: 1, Replica: 0, AssignmentID: "integration-db", FencingEpoch: 1}, Service: domain.ServiceIdentity{Namespace: "shop", Name: "db"}, NodeID: "integration-b", OverlayAddress: netip.MustParseAddr("10.240.2.2")}
+	local := network.Endpoint{Identity: id, Service: service, NodeID: "integration-a", OverlayAddress: netip.MustParseAddr("10.240.1.2")}
+	return network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "api", Namespace: "shop", Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443}}, {Source: "shop/api", Destination: "shop/db", Protocol: "udp", Ports: []uint16{443}}}}}, Identity: id, NodeID: "integration-a", LocalEndpoint: local, DestinationEndpoints: []network.Endpoint{dest}, ViewVersion: 1}
+}
+
+func createNodeBUnderlay(namespace, hostName, peerName, owner, addressA, addressB string) error {
+	ns, err := netns.NewNamed(namespace)
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	attrs := netlink.NewLinkAttrs()
+	attrs.Name = hostName
+	attrs.Alias = owner
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: peerName}); err != nil {
+		return err
+	}
+	host, err := netlink.LinkByName(hostName)
+	if err != nil {
+		return err
+	}
+	if err := netlink.LinkSetAlias(host, owner); err != nil {
+		return err
+	}
+	hostAddr, _ := netlink.ParseAddr(addressA + "/30")
+	if err := netlink.AddrReplace(host, hostAddr); err != nil {
+		return err
+	}
+	if err := netlink.LinkSetUp(host); err != nil {
+		return err
+	}
+	peer, err := netlink.LinkByName(peerName)
+	if err != nil {
+		return err
+	}
+	if err := netlink.LinkSetNsFd(peer, int(ns)); err != nil {
+		return err
+	}
+	h, err := netlink.NewHandleAt(ns)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	inside, err := h.LinkByName(peerName)
+	if err != nil {
+		return err
+	}
+	if err := h.LinkSetAlias(inside, owner); err != nil {
+		return err
+	}
+	peerAddr, _ := netlink.ParseAddr(addressB + "/30")
+	if err := h.AddrReplace(inside, peerAddr); err != nil {
+		return err
+	}
+	if err := h.LinkSetUp(inside); err != nil {
+		return err
+	}
+	loop, err := h.LinkByName("lo")
+	if err != nil {
+		return err
+	}
+	return h.LinkSetUp(loop)
+}
+
+func createTestWireGuard(namespace, name, owner string, key wgtypes.Key, port int, peerAddress string, peerPort int, peerPublic, localPrefix string) error {
+	return withNamedNamespace(namespace, func() error {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = name
+		attrs.Alias = owner
+		if err := netlink.LinkAdd(&netlink.GenericLink{LinkAttrs: attrs, LinkType: "wireguard"}); err != nil {
+			return err
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetAlias(link, owner); err != nil {
+			return err
+		}
+		public, err := wgtypes.ParseKey(peerPublic)
+		if err != nil {
+			return err
+		}
+		allowed, _ := netip.ParsePrefix(localPrefix)
+		peerEP := &net.UDPAddr{IP: net.ParseIP(peerAddress), Port: peerPort}
+		client, err := wgctrl.New()
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		if err := client.ConfigureDevice(name, wgtypes.Config{PrivateKey: &key, ListenPort: &port, ReplacePeers: true, Peers: []wgtypes.PeerConfig{{PublicKey: public, Endpoint: peerEP, AllowedIPs: []net.IPNet{*prefixIPNet(allowed)}}}}); err != nil {
+			return err
+		}
+		link, err = netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			return err
+		}
+		return netlink.RouteReplace(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: prefixIPNet(allowed)})
+	})
+}
+
+func createRemoteWorkload(nodeNamespace, namespace, hostName, peerName, owner, address string) error {
+	ns, err := netns.NewNamed(namespace)
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	if err := withNamedNamespace(nodeNamespace, func() error {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = hostName
+		attrs.Alias = owner
+		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: peerName}); err != nil {
+			return err
+		}
+		host, err := netlink.LinkByName(hostName)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetAlias(host, owner); err != nil {
+			return err
+		}
+		hostAddr, _ := netlink.ParseAddr("172.31.255.1/24")
+		if err := netlink.AddrReplace(host, hostAddr); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(host); err != nil {
+			return err
+		}
+		peer, err := netlink.LinkByName(peerName)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetNsFd(peer, int(ns)); err != nil {
+			return err
+		}
+		if err := netlink.RouteReplace(&netlink.Route{LinkIndex: host.Attrs().Index, Dst: prefixIPNet(netip.MustParsePrefix(address + "/32"))}); err != nil {
+			return err
+		}
+		if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644); err != nil {
+			return fmt.Errorf("enable forwarding only in disposable node namespace: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return withNamedNamespace(namespace, func() error {
+		h, err := netlink.LinkByName(peerName)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetAlias(h, owner); err != nil {
+			return err
+		}
+		addr, _ := netlink.ParseAddr(address + "/32")
+		if err := netlink.AddrReplace(h, addr); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(h); err != nil {
+			return err
+		}
+		lo, err := netlink.LinkByName("lo")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(lo); err != nil {
+			return err
+		}
+		gateway := netip.MustParseAddr("172.31.255.1")
+		if err := netlink.RouteReplace(&netlink.Route{LinkIndex: h.Attrs().Index, Dst: prefixIPNet(netip.PrefixFrom(gateway, 32)), Scope: netlink.SCOPE_LINK}); err != nil {
+			return err
+		}
+		return netlink.RouteReplace(&netlink.Route{LinkIndex: h.Attrs().Index, Dst: prefixIPNet(netip.MustParsePrefix("0.0.0.0/0")), Gw: net.IP(gateway.AsSlice())})
+	})
+}
+func deleteTestLink(name, owner string) {
+	if link, err := netlink.LinkByName(name); err == nil && link.Attrs().Alias == owner {
+		_ = netlink.LinkDel(link)
+	}
+}
+func serveIntegrationPorts(namespace, address string) (func(), error) {
+	var listeners []net.Listener
+	var packets []net.PacketConn
+	err := withNamedNamespace(namespace, func() error {
+		for _, port := range []string{"443", "444"} {
+			tcp, err := net.Listen("tcp", net.JoinHostPort(address, port))
+			if err != nil {
+				return err
+			}
+			udp, err := net.ListenPacket("udp", net.JoinHostPort(address, port))
+			if err != nil {
+				tcp.Close()
+				return err
+			}
+			listeners = append(listeners, tcp)
+			packets = append(packets, udp)
+		}
+		return nil
+	})
+	if err != nil {
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+		for _, p := range packets {
+			_ = p.Close()
+		}
+		return nil, err
+	}
+	for _, tcp := range listeners {
+		go func(tcp net.Listener) {
+			for {
+				c, err := tcp.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) { defer c.Close(); _, _ = io.Copy(c, c) }(c)
+			}
+		}(tcp)
+	}
+	for _, udp := range packets {
+		go func(udp net.PacketConn) {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, err := udp.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = udp.WriteTo(buf[:n], addr)
+			}
+		}(udp)
+	}
+	return func() {
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+		for _, p := range packets {
+			_ = p.Close()
+		}
+	}, nil
+}
+func withNamedNamespace(name string, fn func() error) error {
+	ns, err := netns.GetFromName(name)
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	return withNamespaceHandle(ns, fn)
+}
+func withNamespaceHandle(target netns.NsHandle, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	original, err := netns.Get()
+	if err != nil {
+		return err
+	}
+	defer original.Close()
+	if err := netns.Set(target); err != nil {
+		return err
+	}
+	defer func() { _ = netns.Set(original) }()
+	return fn()
+}
+func fromNamespace(file *os.File, fn func() error) error {
+	ns, err := netns.GetFromPath(file.Name())
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+	return withNamespaceHandle(ns, fn)
+}
+func mustGateway(t *testing.T, store StateStore, id network.AssignmentIdentity) netip.Addr {
+	t.Helper()
+	address, err := store.Gateway(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return address
+}

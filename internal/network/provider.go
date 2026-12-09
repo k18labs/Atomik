@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -99,7 +100,45 @@ type InstallRequest struct {
 	NodeID               string
 	LocalEndpoint        Endpoint
 	DestinationEndpoints []Endpoint
+	Peers                []NodePeer
 	ViewVersion          int64
+	ViewValidUntil       time.Time
+}
+
+// NodePeer is the authenticated, public-only WireGuard configuration from a
+// versioned Bond network view. Private keys must never be represented here.
+type NodePeer struct {
+	NodeID          string       `json:"node_id"`
+	UnderlayAddress netip.Addr   `json:"underlay_address"`
+	ListenPort      uint16       `json:"listen_port"`
+	OverlayCIDR     netip.Prefix `json:"overlay_cidr"`
+	PublicKey       string       `json:"public_key"`
+}
+
+func (p NodePeer) Validate(localNodeID string, localAddress netip.Addr) error {
+	decoded, err := base64.StdEncoding.DecodeString(p.PublicKey)
+	if err != nil || len(decoded) != 32 || allZero(decoded) {
+		return fmt.Errorf("%w: invalid WireGuard peer public key", ErrInvalid)
+	}
+	if !idPattern.MatchString(p.NodeID) || p.NodeID == localNodeID || !validAddress(p.UnderlayAddress) || p.ListenPort == 0 {
+		return fmt.Errorf("%w: invalid WireGuard peer node, address or port", ErrInvalid)
+	}
+	if err := ValidateOverlayPrefix(p.OverlayCIDR); err != nil {
+		return err
+	}
+	if p.OverlayCIDR.Contains(localAddress) {
+		return fmt.Errorf("%w: peer overlay overlaps the local endpoint", ErrInvalid)
+	}
+	return nil
+}
+
+func allZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (r InstallRequest) Validate() error {
@@ -187,6 +226,37 @@ func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]
 			return nil, nil, fmt.Errorf("%w: missing endpoint for %s", ErrInvalid, service)
 		}
 	}
+	peerByNode := make(map[string]NodePeer, len(r.Peers))
+	peerByKey := make(map[string]string, len(r.Peers))
+	for _, peer := range r.Peers {
+		if err := peer.Validate(r.NodeID, r.LocalEndpoint.OverlayAddress); err != nil {
+			return nil, nil, err
+		}
+		if old, exists := peerByNode[peer.NodeID]; exists {
+			if old != peer {
+				return nil, nil, fmt.Errorf("%w: conflicting peer node", ErrIdentityMismatch)
+			}
+			return nil, nil, fmt.Errorf("%w: duplicate peer node", ErrInvalid)
+		}
+		if oldNode, exists := peerByKey[peer.PublicKey]; exists && oldNode != peer.NodeID {
+			return nil, nil, fmt.Errorf("%w: one WireGuard public key identifies multiple nodes", ErrIdentityMismatch)
+		}
+		for _, old := range peerByNode {
+			if old.OverlayCIDR.Overlaps(peer.OverlayCIDR) {
+				return nil, nil, fmt.Errorf("%w: peer overlay prefixes overlap", ErrInvalid)
+			}
+		}
+		peerByNode[peer.NodeID] = peer
+		peerByKey[peer.PublicKey] = peer.NodeID
+	}
+	for _, endpoint := range endpoints {
+		if endpoint.NodeID != r.NodeID {
+			peer, ok := peerByNode[endpoint.NodeID]
+			if !ok || !peer.OverlayCIDR.Contains(endpoint.OverlayAddress) {
+				return nil, nil, fmt.Errorf("%w: destination endpoint has no matching authorized peer", ErrInvalid)
+			}
+		}
+	}
 	return portsByRule, endpoints, nil
 }
 
@@ -222,12 +292,15 @@ func PolicyDigest(request InstallRequest) (string, error) {
 	for _, id := range ids {
 		destinations = append(destinations, endpoints[id])
 	}
+	peers := slices.Clone(request.Peers)
+	slices.SortFunc(peers, func(a, b NodePeer) int { return cmp.Compare(a.NodeID, b.NodeID) })
 	payload, err := json.Marshal(struct {
 		Version      int
 		Local        Endpoint
 		Rules        []policyRule
 		Destinations []Endpoint
-	}{Version: 1, Local: request.LocalEndpoint, Rules: rules, Destinations: destinations})
+		Peers        []NodePeer
+	}{Version: 2, Local: request.LocalEndpoint, Rules: rules, Destinations: destinations, Peers: peers})
 	if err != nil {
 		return "", fmt.Errorf("encode network policy: %w", err)
 	}
@@ -278,6 +351,7 @@ func (e Evidence) ValidateFor(identity AssignmentIdentity) error {
 // installation and verification. The caller owns and closes the returned handle.
 type NetworkLaunch interface {
 	OpenNamespace() (*os.File, error)
+	OpenResolverConfig() (*os.File, error)
 }
 
 // PreparedNetwork carries an opaque launch target owned by the provider.
@@ -288,8 +362,11 @@ type PreparedNetwork struct {
 // Provider manages network state without owning workload process lifecycle.
 type Provider interface {
 	Capabilities(context.Context) (ProviderCapabilities, error)
+	PublicKey() (string, error)
+	ReserveEndpoint(context.Context, AssignmentIdentity) (netip.Addr, error)
 	Prepare(context.Context, InstallRequest) (PreparedNetwork, error)
 	Install(context.Context, PreparedNetwork) (Evidence, error)
+	Reconcile(context.Context, InstallRequest, Evidence) (Evidence, error)
 	Verify(context.Context, InstallRequest, Evidence) (Evidence, error)
 	Recover(context.Context, InstallRequest, Evidence) (PreparedNetwork, Evidence, error)
 	Withdraw(context.Context, AssignmentIdentity, Evidence) error
