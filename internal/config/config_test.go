@@ -48,6 +48,32 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	}
 }
 
+func TestParseOCIManifestOnlyWhenCapabilitiesEnableOCI(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	manifest := strings.Replace(validManifest, "runtime = \"native\"", "runtime = \"oci\"", 1)
+	manifest = strings.Replace(manifest, "artifact = \"./server\"", "artifact = \"registry.example/team/server@"+digest+"\"\ndigest = \""+digest+"\"", 1)
+	manifest = strings.Replace(manifest, "isolation = \"trusted\"", "isolation = \"restricted\"", 1)
+	manifest = strings.Replace(manifest, "[network]\nprovider = \"vnet\"\nnetwork = \"production\"\nrequired = false\n", "", 1)
+	if _, err := Parse(strings.NewReader(manifest)); err == nil {
+		t.Fatal("OCI manifest validated without explicitly enabled OCI capabilities")
+	}
+	caps := admission.WithRuntimeCapabilities(admission.NativeCapabilities(), domain.RuntimeOCI, admission.RuntimeCapabilities{
+		Available: true,
+		IsolationClasses: map[domain.IsolationClass]bool{
+			domain.IsolationTrusted: true, domain.IsolationRestricted: true,
+		},
+		EnforcesCPU: true, EnforcesMemory: true, EnforcesPIDs: true,
+		HealthChecks: map[string]bool{"process": true},
+	})
+	result, err := parseWithCapabilities(strings.NewReader(manifest), caps)
+	if err != nil {
+		t.Fatalf("OCI manifest with explicit runtime capabilities: %v", err)
+	}
+	if result.Spec.Runtime != domain.RuntimeOCI || result.Spec.Digest != digest {
+		t.Fatalf("OCI manifest was not preserved: %#v", result.Spec)
+	}
+}
+
 func FuzzParseManifest(f *testing.F) {
 	f.Add(validManifest)
 	f.Add("[atom]\nname = [\n")

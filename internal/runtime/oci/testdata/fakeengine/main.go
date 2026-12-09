@@ -44,6 +44,12 @@ func main() {
 		os.Exit(2)
 	}
 	switch args[0] {
+	case "info":
+		if os.Getenv("ATOMIK_OCI_FAKE_MODE") == "unavailable" {
+			fmt.Fprintln(os.Stderr, "fake engine is unavailable")
+			os.Exit(3)
+		}
+		fmt.Println("fake OCI engine")
 	case "create":
 		if os.Getenv("ATOMIK_OCI_FAKE_MODE") == "malformed" {
 			fmt.Print("container id with spaces\n")
@@ -101,6 +107,7 @@ func main() {
 			os.Exit(2)
 		}
 		fmt.Println("fake workload output")
+		fmt.Fprintln(os.Stderr, "fake workload error")
 	case "ps":
 		filter := ""
 		for i := 1; i+1 < len(args); i++ {

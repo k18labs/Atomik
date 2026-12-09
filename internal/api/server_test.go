@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
@@ -1365,6 +1366,38 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {
 		t.Fatalf("native health check kinds are missing from capabilities: %s", w.Body.String())
+	}
+}
+
+func TestInjectedOCICapabilitiesEnableOCIAdmissionAndReporting(t *testing.T) {
+	server, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	runtimeCapabilities := admission.WithRuntimeCapabilities(admission.NativeCapabilities(), domain.RuntimeOCI, admission.RuntimeCapabilities{
+		Available: true,
+		IsolationClasses: map[domain.IsolationClass]bool{
+			domain.IsolationTrusted: true, domain.IsolationRestricted: true,
+		},
+		EnforcesCPU: true, EnforcesMemory: true, EnforcesPIDs: true,
+		HealthChecks: map[string]bool{"process": true},
+	})
+	server = NewWithCapabilities(server.store, server.credentials, server.metrics, runtimeCapabilities)
+	capabilities := request(server, http.MethodGet, "/v1/capabilities", token, "")
+	var result struct {
+		Runtimes map[string]map[string]any `json:"runtimes"`
+	}
+	if capabilities.Code != http.StatusOK || json.Unmarshal(capabilities.Body.Bytes(), &result) != nil || result.Runtimes["oci"]["available"] != true {
+		t.Fatalf("OCI capability report status=%d body=%s", capabilities.Code, capabilities.Body.String())
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	spec := validSpec()
+	spec.Runtime, spec.Security.Isolation = domain.RuntimeOCI, domain.IsolationRestricted
+	spec.Artifact, spec.Digest = "registry.example/team/api@"+digest, digest
+	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := request(server, http.MethodPost, "/v1/deployments", token, string(body))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("OCI create with enabled capabilities status=%d body=%s", created.Code, created.Body.String())
 	}
 }
 

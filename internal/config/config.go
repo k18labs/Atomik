@@ -116,12 +116,18 @@ type deploymentManifest struct {
 
 // LoadFile reads, strictly decodes, and validates a TOML manifest.
 func LoadFile(path string) (Result, error) {
+	return LoadFileWithCapabilities(path, admission.NativeCapabilities())
+}
+
+// LoadFileWithCapabilities reads and validates a manifest against the
+// explicitly selected runtime capabilities available to its caller.
+func LoadFileWithCapabilities(path string, capabilities admission.Capabilities) (Result, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Result{}, fmt.Errorf("open manifest %q: %w", path, err)
 	}
 	defer f.Close()
-	return Parse(f)
+	return parseWithCapabilities(f, capabilities)
 }
 
 // Parse decodes and validates one TOML manifest. Unknown keys are errors so

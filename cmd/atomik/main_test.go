@@ -108,6 +108,26 @@ func TestValidateDoesNotPrintEnvironmentValues(t *testing.T) {
 	}
 }
 
+func TestValidateOCIRequiresExplicitRuntimeFlag(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	manifest := strings.Replace(cliManifest, `runtime = "native"`, `runtime = "oci"`, 1)
+	manifest = strings.Replace(manifest, `artifact = "/usr/local/bin/backend"`, `artifact = "registry.example/team/backend@`+digest+`"`+"\ndigest = \""+digest+"\"", 1)
+	manifest = strings.Replace(manifest, `isolation = "trusted"`, `isolation = "restricted"`, 1)
+	path := filepath.Join(t.TempDir(), "oci.toml")
+	if err := os.WriteFile(path, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"validate", path}, &out, &errOut); code == 0 {
+		t.Fatal("OCI manifest validated without explicit runtime selection")
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"validate", "--oci", path}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "Runtime: oci") {
+		t.Fatalf("OCI validation with explicit selection: code=%d stderr=%s output=%s", code, errOut.String(), out.String())
+	}
+}
+
 func TestPlanStatesNativeEnforcementLimitsHonestly(t *testing.T) {
 	manifest := writeManifest(t)
 	var out, errOut bytes.Buffer

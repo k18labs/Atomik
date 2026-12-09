@@ -108,6 +108,19 @@ func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime) (*Runtime, error) {
 	return &Runtime{native: nativeRuntime, oci: ociRuntime}, nil
 }
 
+// Available reports whether this adapter has a concrete implementation for a
+// runtime. Callers use it to publish only schedulable runtime choices.
+func (r *Runtime) Available(kind domain.RuntimeKind) bool {
+	switch kind {
+	case domain.RuntimeNative:
+		return r.native != nil
+	case domain.RuntimeOCI:
+		return r.oci != nil
+	default:
+		return false
+	}
+}
+
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
 	switch spec.Runtime {
 	case domain.RuntimeNative:
@@ -208,6 +221,15 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 		if r.oci == nil {
 			return LogOutput{}, ErrRuntimeUnavailable
 		}
+		if streamReader, ok := r.oci.(interface {
+			LogStreams(context.Context, oci.Handle) (oci.LogOutput, error)
+		}); ok {
+			logs, err := streamReader.LogStreams(ctx, handle.oci)
+			if err != nil {
+				return LogOutput{}, err
+			}
+			return LogOutput{Stdout: tail(logs.Stdout, MaxLogBytes), Stderr: tail(logs.Stderr, MaxLogBytes), Limit: MaxLogBytes}, nil
+		}
 		reader, err := r.oci.Logs(ctx, handle.oci)
 		if err != nil {
 			return LogOutput{}, err
@@ -217,13 +239,17 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 		if err != nil {
 			return LogOutput{}, fmt.Errorf("read OCI logs: %w", err)
 		}
-		if len(limited) > MaxLogBytes {
-			limited = limited[len(limited)-MaxLogBytes:]
-		}
-		return LogOutput{Stdout: string(limited), Limit: MaxLogBytes}, nil
+		return LogOutput{Stdout: tail(string(limited), MaxLogBytes), Limit: MaxLogBytes}, nil
 	default:
 		return LogOutput{}, errors.New("process handle has no supported runtime identity")
 	}
+}
+
+func tail(value string, maxBytes int) string {
+	if len(value) > maxBytes {
+		return value[len(value)-maxBytes:]
+	}
+	return value
 }
 
 func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) error {

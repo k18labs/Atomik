@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/artifact"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/backup"
@@ -413,13 +414,14 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 	}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	ociEnabled := fs.Bool("oci", false, "validate for the supported OCI runtime policy")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: atomik %s <manifest.toml>", command)
 	}
-	result, err := config.LoadFile(fs.Arg(0))
+	result, err := config.LoadFileWithCapabilities(fs.Arg(0), manifestCapabilities(*ociEnabled))
 	if err != nil {
 		return err
 	}
@@ -434,10 +436,18 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 		}
 	}
 	if plan {
-		fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
+		if spec.Runtime == domain.RuntimeOCI {
+			fmt.Fprintln(c.out, "Plan: local OCI image container, digest-pinned, network disabled")
+		} else {
+			fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
+		}
 		fmt.Fprintln(c.out, "[resources] values are scheduling requests, not hard limits.")
 		if spec.Resources.Limits != nil {
-			fmt.Fprintf(c.out, "[resources.limits] requests hard cgroup v2 ceilings: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
+			if spec.Runtime == domain.RuntimeOCI {
+				fmt.Fprintf(c.out, "[resources.limits] requests container-engine limits: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
+			} else {
+				fmt.Fprintf(c.out, "[resources.limits] requests hard cgroup v2 ceilings: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
+			}
 		}
 		fmt.Fprintln(c.out, "Network policy and Bonds are not enforced without a configured provider.")
 		if result.ReadinessBlocked {
@@ -448,9 +458,26 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 	return nil
 }
 
+func manifestCapabilities(ociEnabled bool) admission.Capabilities {
+	capabilities := admission.NativeCapabilities()
+	if !ociEnabled {
+		return capabilities
+	}
+	return admission.WithRuntimeCapabilities(capabilities, domain.RuntimeOCI, admission.RuntimeCapabilities{
+		Available: true,
+		IsolationClasses: map[domain.IsolationClass]bool{
+			domain.IsolationTrusted:    true,
+			domain.IsolationRestricted: true,
+		},
+		EnforcesCPU: true, EnforcesMemory: true, EnforcesPIDs: true,
+		HealthChecks: map[string]bool{"process": true},
+	})
+}
+
 func (c *cli) deployCommand(args []string) error {
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	ociEnabled := fs.Bool("oci", false, "validate for the OCI runtime enabled on the daemon")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -460,7 +487,7 @@ func (c *cli) deployCommand(args []string) error {
 	if err := c.requireToken(); err != nil {
 		return err
 	}
-	result, err := config.LoadFile(fs.Arg(0))
+	result, err := config.LoadFileWithCapabilities(fs.Arg(0), manifestCapabilities(*ociEnabled))
 	if err != nil {
 		return err
 	}

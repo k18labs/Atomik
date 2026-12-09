@@ -78,6 +78,12 @@ type ProcessStatus struct {
 	ExitCode int          `json:"exit_code"`
 }
 
+// LogOutput contains bounded stdout and stderr tails from an OCI container.
+type LogOutput struct {
+	Stdout string
+	Stderr string
+}
+
 // Runtime manages containers using the Docker/Podman-compatible CLI.
 type Runtime struct {
 	mu           sync.Mutex
@@ -200,6 +206,26 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 	}, nil
 }
 
+// VerifyAvailable confirms that the selected CLI can reach its engine before
+// the daemon advertises OCI workloads as runnable.
+func (r *Runtime) VerifyAvailable(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("OCI availability context is required")
+	}
+	if _, err := r.run(ctx, "info"); err != nil {
+		return fmt.Errorf("verify OCI engine availability: %w", err)
+	}
+	return nil
+}
+
+// Close prevents new container starts after daemon shutdown.
+func (r *Runtime) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return nil
+}
+
 // Prepare rejects requirements that this CLI adapter cannot prove or enforce.
 // Every accepted image reference is pinned to the same SHA-256 in spec.Digest.
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
@@ -227,11 +253,11 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if spec.Security.Isolation != "" && spec.Security.Isolation != domain.IsolationTrusted && spec.Security.Isolation != domain.IsolationRestricted {
 		return Prepared{}, fmt.Errorf("unknown isolation class %q: %w", spec.Security.Isolation, ErrUnsupportedPolicy)
 	}
-	if spec.Security.MemoryRequired || spec.Security.MemoryProvider != "" || spec.Security.NetworkRequired || spec.Security.NetworkProvider != "" || spec.Network.Required || spec.Network.Provider != "" || spec.Network.Public || len(spec.Network.Bonds) != 0 {
-		return Prepared{}, fmt.Errorf("memory hardening, network providers, public exposure, and Bonds are unsupported: %w", ErrUnsupportedPolicy)
+	if spec.Security.MemoryRequired || spec.Security.NetworkRequired || spec.Network.Required {
+		return Prepared{}, fmt.Errorf("required memory hardening or network policy is unsupported: %w", ErrUnsupportedPolicy)
 	}
-	if spec.Security.AllowedProviders != nil {
-		return Prepared{}, fmt.Errorf("provider allowlists are unsupported: %w", ErrUnsupportedPolicy)
+	if len(spec.Network.Bonds) > 0 {
+		return Prepared{}, fmt.Errorf("network Bonds cannot be enforced: %w", ErrUnsupportedPolicy)
 	}
 	if !validObjectName(spec.Name) || spec.Namespace != "" && !validObjectName(spec.Namespace) {
 		return Prepared{}, errors.New("OCI workload name and namespace must be lowercase DNS-style labels")
@@ -533,16 +559,46 @@ func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 }
 
 func (r *Runtime) Logs(ctx context.Context, handle Handle) (io.ReadCloser, error) {
-	if !r.knownHandle(handle) {
-		return nil, ErrUnknownHandle
-	}
-	// Fetch a bounded recent snapshot. The runtime-neutral adapter applies its
-	// own byte tail limit before returning logs through the management API.
-	output, err := r.run(ctx, "logs", "--tail", "1000", handle.ID)
+	logs, err := r.LogStreams(ctx, handle)
 	if err != nil {
-		return nil, fmt.Errorf("read OCI container logs: %w", err)
+		return nil, err
 	}
-	return io.NopCloser(strings.NewReader(output)), nil
+	combined := logs.Stdout
+	if logs.Stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += "[stderr]\n" + logs.Stderr
+	}
+	return io.NopCloser(strings.NewReader(combined)), nil
+}
+
+// LogStreams returns independently bounded stream tails for the adapter layer.
+func (r *Runtime) LogStreams(ctx context.Context, handle Handle) (LogOutput, error) {
+	if !r.knownHandle(handle) {
+		return LogOutput{}, ErrUnknownHandle
+	}
+	if ctx == nil {
+		return LogOutput{}, errors.New("OCI log context is required")
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(commandCtx, r.engine, "logs", "--tail", "1000", handle.ID)
+	var stdout, stderr tailBuffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil {
+		cause := err
+		if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+			cause = commandCtx.Err()
+		}
+		message := strings.TrimSpace(stderr.String())
+		if message != "" {
+			return LogOutput{}, fmt.Errorf("read OCI container logs: %w: %s", cause, message)
+		}
+		return LogOutput{}, fmt.Errorf("read OCI container logs: %w", cause)
+	}
+	return LogOutput{Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }
 
 func (r *Runtime) knownHandle(handle Handle) bool {
@@ -601,3 +657,20 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (b *boundedBuffer) String() string { return string(b.data) }
+
+type tailBuffer struct{ data []byte }
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	if len(p) >= maxOutputBytes {
+		b.data = append(b.data[:0], p[len(p)-maxOutputBytes:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.data) + len(p) - maxOutputBytes; overflow > 0 {
+		copy(b.data, b.data[overflow:])
+		b.data = b.data[:len(b.data)-overflow]
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string { return string(b.data) }

@@ -152,6 +152,9 @@ func New(store Store, runtime Runtime, options ...Option) *Controller {
 		nodeProvider: localNode,
 		workloads:    make(map[string]*workload),
 	}
+	if runtimes, ok := runtime.(interface{ Available(domain.RuntimeKind) bool }); ok && runtimes.Available(domain.RuntimeOCI) {
+		c.nodeProvider = localNodeWithOCI
+	}
 	for _, option := range options {
 		if option != nil {
 			option(c)
@@ -1076,6 +1079,16 @@ func localNode() (scheduler.Node, error) {
 		return node, nil
 	}
 	node.Capacity = domain.ResourceRequest{CPUMilli: int64(runtime.NumCPU()) * 1000, MemoryBytes: memory, PIDs: 4096}
+	return node, nil
+}
+
+func localNodeWithOCI() (scheduler.Node, error) {
+	node, err := localNode()
+	if err != nil {
+		return node, err
+	}
+	node.Runtimes = append(node.Runtimes, domain.RuntimeOCI)
+	node.IsolationClasses = append(node.IsolationClasses, domain.IsolationRestricted)
 	return node, nil
 }
 

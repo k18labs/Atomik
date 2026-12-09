@@ -154,3 +154,20 @@ func TestRuntimeBoundsOCIOutputAndPreservesNativeStreams(t *testing.T) {
 		t.Fatalf("native logs=%#v err=%v", nativeLogs, err)
 	}
 }
+
+func TestAdapterReportsOnlyConfiguredRuntimes(t *testing.T) {
+	nativeOnly, err := New(&nativeRecorder{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nativeOnly.Available(domain.RuntimeNative) || nativeOnly.Available(domain.RuntimeOCI) {
+		t.Fatal("native-only adapter advertised an unavailable OCI runtime")
+	}
+	withOCI, err := New(&nativeRecorder{}, &ociRecorder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !withOCI.Available(domain.RuntimeNative) || !withOCI.Available(domain.RuntimeOCI) {
+		t.Fatal("configured runtime adapter did not report both available runtimes")
+	}
+}

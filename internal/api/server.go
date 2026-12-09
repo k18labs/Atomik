@@ -55,11 +55,12 @@ type Store interface {
 }
 
 type Server struct {
-	store       Store
-	credentials *auth.Manager
-	metrics     *observability.Metrics
-	localNode   map[string]any
-	processes   interface {
+	store        Store
+	credentials  *auth.Manager
+	metrics      *observability.Metrics
+	capabilities admission.Capabilities
+	localNode    map[string]any
+	processes    interface {
 		SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
 	}
 }
@@ -154,10 +155,18 @@ func New(store Store, credentials *auth.Manager, processes ...interface {
 func NewWithMetrics(store Store, credentials *auth.Manager, metrics *observability.Metrics, processes ...interface {
 	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
 }) *Server {
+	return NewWithCapabilities(store, credentials, metrics, admission.NativeCapabilities(), processes...)
+}
+
+// NewWithCapabilities lets daemon startup pass facts from the selected,
+// initialized runtime while keeping native-only defaults for existing callers.
+func NewWithCapabilities(store Store, credentials *auth.Manager, metrics *observability.Metrics, capabilities admission.Capabilities, processes ...interface {
+	SnapshotReplica(context.Context, string, int, int) (controller.ProcessSnapshot, error)
+}) *Server {
 	if metrics == nil {
 		metrics = observability.NewMetrics()
 	}
-	server := &Server{store: store, credentials: credentials, metrics: metrics}
+	server := &Server{store: store, credentials: credentials, metrics: metrics, capabilities: capabilities}
 	if len(processes) > 0 {
 		server.processes = processes[0]
 	}
@@ -287,7 +296,8 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
-		nativeCaps := admission.NativeCapabilities().Runtimes[domain.RuntimeNative]
+		nativeCaps := s.capabilities.Runtimes[domain.RuntimeNative]
+		ociCaps := s.capabilities.Runtimes[domain.RuntimeOCI]
 		hardResourceLimits := nativeCaps.EnforcesCPU && nativeCaps.EnforcesMemory && nativeCaps.EnforcesPIDs
 		writeJSON(w, http.StatusOK, map[string]any{
 			"api_version": "v1",
@@ -299,13 +309,18 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 					"enforces_cpu_limits": nativeCaps.EnforcesCPU, "enforces_memory_limits": nativeCaps.EnforcesMemory,
 					"enforces_pid_limits": nativeCaps.EnforcesPIDs,
 				},
-				"oci":     map[string]any{"available": false},
+				"oci": map[string]any{
+					"available": ociCaps.Available, "isolation_classes": ociCaps.IsolationClasses,
+					"health_checks":       ociCaps.HealthChecks,
+					"enforces_cpu_limits": ociCaps.EnforcesCPU, "enforces_memory_limits": ociCaps.EnforcesMemory,
+					"enforces_pid_limits": ociCaps.EnforcesPIDs,
+				},
 				"wasm":    map[string]any{"available": false},
 				"microvm": map[string]any{"available": false},
 			},
 			"features": map[string]bool{
 				"standalone": true, "distributed_agents": false, "network_policy": false,
-				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
+				"signature_verification": s.capabilities.ArtifactSignatureVerifier, "hard_resource_limits": hardResourceLimits || ociCaps.Available && ociCaps.EnforcesCPU && ociCaps.EnforcesMemory && ociCaps.EnforcesPIDs,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
 				"agent_enrollment": true, "durable_assignments": true,
@@ -981,7 +996,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if spec.Namespace == "" && identity.Role != auth.RoleAdmin && identity.Namespace != "" {
 		spec.Namespace = identity.Namespace
 	}
-	admitted, err := admission.Validate(spec, admission.NativeCapabilities())
+	admitted, err := admission.Validate(spec, s.capabilities)
 	if err != nil {
 		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), "") {
 			return
@@ -1205,7 +1220,7 @@ func (s *Server) scaleDeployment(w http.ResponseWriter, r *http.Request, id stri
 	}
 	updatedSpec := atom.Spec
 	updatedSpec.Replicas = body.Replicas
-	admitted, err := admission.Validate(updatedSpec, admission.NativeCapabilities())
+	admitted, err := admission.Validate(updatedSpec, s.capabilities)
 	if err != nil {
 		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), id) {
 			return
@@ -1310,7 +1325,7 @@ func (s *Server) rollbackDeployment(w http.ResponseWriter, r *http.Request, id s
 	// Older manifests may omit namespace. Keep rollback scoped to the current
 	// object rather than allowing admission defaults to move it elsewhere.
 	restored.Namespace = atom.Metadata.Namespace
-	admitted, err := admission.Validate(restored, admission.NativeCapabilities())
+	admitted, err := admission.Validate(restored, s.capabilities)
 	if err != nil {
 		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, admissionPolicyCode(err), id) {
 			return

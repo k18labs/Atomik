@@ -17,15 +17,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/k18labs/atomik/internal/admission"
 	"github.com/k18labs/atomik/internal/agent"
 	"github.com/k18labs/atomik/internal/api"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
+	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/logstore"
 	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/runtime/oci"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -65,6 +68,7 @@ func run(args []string) error {
 		return err
 	}
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
+	ociEngine := flags.String("oci-engine", "", "enable OCI workloads using this Docker or Podman CLI executable")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
 	agentListen := flags.String("agent-listen", "", "optional mTLS agent heartbeat listener address")
 	agentServerCert := flags.String("agent-tls-cert", "", "server certificate for the mTLS agent listener")
@@ -149,9 +153,33 @@ func run(args []string) error {
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
 	)
-	executionRuntime, err := adapter.New(nativeRuntime, nil)
+	var ociRuntime *oci.Runtime
+	capabilities := admission.NativeCapabilities()
+	if *ociEngine != "" {
+		ociRuntime, err = oci.NewWithEngineAndRecoveryFile(*ociEngine, filepath.Join(*dataDir, "containers.json"))
+		if err != nil {
+			return errors.Join(fmt.Errorf("initialize OCI runtime: %w", err), nativeRuntime.Close(), logStore.Close())
+		}
+		if err := ociRuntime.VerifyAvailable(context.Background()); err != nil {
+			return errors.Join(err, ociRuntime.Close(), nativeRuntime.Close(), logStore.Close())
+		}
+		ociCaps, err := ociRuntime.Capabilities(context.Background())
+		if err != nil {
+			return errors.Join(err, ociRuntime.Close(), nativeRuntime.Close(), logStore.Close())
+		}
+		capabilities = admission.WithRuntimeCapabilities(capabilities, ociCaps.Runtime, admission.RuntimeCapabilities{
+			Available: true,
+			IsolationClasses: map[domain.IsolationClass]bool{
+				domain.IsolationTrusted:    true,
+				domain.IsolationRestricted: true,
+			},
+			EnforcesCPU: ociCaps.EnforcesCPU, EnforcesMemory: ociCaps.EnforcesMemory, EnforcesPIDs: ociCaps.EnforcesPIDs,
+			HealthChecks: map[string]bool{"process": true},
+		})
+	}
+	executionRuntime, err := adapter.New(nativeRuntime, ociRuntime)
 	if err != nil {
-		return errors.Join(err, nativeRuntime.Close(), logStore.Close())
+		return errors.Join(err, nativeRuntime.Close(), closeOCIRuntime(ociRuntime), logStore.Close())
 	}
 	metrics := observability.NewMetrics()
 	reconciler := controller.New(store, executionRuntime, controller.WithMetrics(metrics))
@@ -165,12 +193,12 @@ func run(args []string) error {
 		return nil
 	})
 	if err != nil {
-		return errors.Join(fmt.Errorf("listen or initial reconciliation: %w", err), nativeRuntime.Close(), logStore.Close())
+		return errors.Join(fmt.Errorf("listen or initial reconciliation: %w", err), executionRuntime.Close(), logStore.Close())
 	}
 	defer listener.Close()
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           api.NewWithMetrics(store, credentials, metrics, reconciler).Handler(),
+		Handler:           api.NewWithCapabilities(store, credentials, metrics, capabilities, reconciler).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -202,7 +230,7 @@ func run(args []string) error {
 		shutdownErr := shutdownServers(shutdownCtx, server, agentServer)
 		cancel()
 		controllerErr := <-controllerDone
-		runtimeErr := nativeRuntime.Close()
+		runtimeErr := executionRuntime.Close()
 		logErr := logStore.Close()
 		if errors.Is(result.err, http.ErrServerClosed) {
 			result.err = nil
@@ -216,7 +244,7 @@ func run(args []string) error {
 		cancel()
 		stop()
 		controllerErr := <-controllerDone
-		runtimeErr := nativeRuntime.Close()
+		runtimeErr := executionRuntime.Close()
 		logErr := logStore.Close()
 		if shutdownErr != nil {
 			shutdownErr = fmt.Errorf("graceful API shutdown: %w", shutdownErr)
@@ -242,6 +270,13 @@ func shutdownServers(ctx context.Context, servers ...*http.Server) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func closeOCIRuntime(runtime *oci.Runtime) error {
+	if runtime == nil {
+		return nil
+	}
+	return runtime.Close()
 }
 
 func defaultDataDir() (string, error) {

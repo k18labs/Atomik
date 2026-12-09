@@ -331,6 +331,34 @@ func TestControllerUsesRuntimeNeutralAdapterForOCIWorkloads(t *testing.T) {
 	}
 }
 
+func TestControllerSchedulesOnlyConfiguredRuntimeAdapters(t *testing.T) {
+	nativeOnly, err := adapter.New(&fakeNativeAdapter{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := New(newMemoryStore(testAtom()), nativeOnly)
+	node, err := controller.nodeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsRuntime(node.Runtimes, domain.RuntimeOCI) {
+		t.Fatalf("native-only controller advertised OCI: %#v", node.Runtimes)
+	}
+
+	withOCI, err := adapter.New(&fakeNativeAdapter{}, &fakeOCIRuntime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller = New(newMemoryStore(testAtom()), withOCI)
+	node, err = controller.nodeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsRuntime(node.Runtimes, domain.RuntimeOCI) || !containsIsolation(node.IsolationClasses, domain.IsolationRestricted) {
+		t.Fatalf("configured OCI adapter was not schedulable: %#v", node)
+	}
+}
+
 func testAtom() domain.Atom {
 	return domain.Atom{
 		Metadata: domain.ObjectMeta{ID: "atom-1", Namespace: "apps", Name: "backend"},
@@ -859,6 +887,34 @@ func TestUnsupportedLocalPlatformDoesNotStartNativeProcess(t *testing.T) {
 			t.Fatalf("unsupported platform reason missing: %#v", status.Conditions)
 		}
 	}
+}
+
+func TestLocalNodeWithOCIAdvertisesRestrictedContainerRuntime(t *testing.T) {
+	node, err := localNodeWithOCI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsRuntime(node.Runtimes, domain.RuntimeOCI) || !containsIsolation(node.IsolationClasses, domain.IsolationRestricted) {
+		t.Fatalf("OCI runtime or isolation missing from standalone node: %#v", node)
+	}
+}
+
+func containsRuntime(values []domain.RuntimeKind, wanted domain.RuntimeKind) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func containsIsolation(values []domain.IsolationClass, wanted domain.IsolationClass) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRetryBudgetSurvivesControllerRestart(t *testing.T) {

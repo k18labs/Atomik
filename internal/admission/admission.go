@@ -129,6 +129,23 @@ func NativeCapabilities() Capabilities {
 	}
 }
 
+// WithRuntimeCapabilities returns a copy of the configured capability set with
+// one explicitly selected runtime added or replaced. Callers must supply facts
+// from the initialized runtime; this helper never infers support.
+func WithRuntimeCapabilities(base Capabilities, kind domain.RuntimeKind, runtimeCaps RuntimeCapabilities) Capabilities {
+	if base.Runtimes == nil {
+		base.Runtimes = make(map[domain.RuntimeKind]RuntimeCapabilities)
+	} else {
+		runtimes := make(map[domain.RuntimeKind]RuntimeCapabilities, len(base.Runtimes)+1)
+		for existingKind, existingCaps := range base.Runtimes {
+			runtimes[existingKind] = existingCaps
+		}
+		base.Runtimes = runtimes
+	}
+	base.Runtimes[kind] = runtimeCaps
+	return base
+}
+
 // Validate applies structural and semantic admission rules. Unknown TOML or
 // JSON keys must be rejected by the decoder before calling this function.
 // Optional provider gaps return conditions; required capability gaps return a
@@ -195,6 +212,9 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	if (limits.CPUMilli > 0 || limits.MemoryBytes > 0 || limits.PIDs > 0) &&
 		(!capabilities.Runtimes[spec.Runtime].EnforcesCPU || !capabilities.Runtimes[spec.Runtime].EnforcesMemory || !capabilities.Runtimes[spec.Runtime].EnforcesPIDs) {
+		if spec.Runtime == domain.RuntimeOCI {
+			return Result{}, unsupported("resources.limits", "the selected OCI runtime cannot enforce all requested hard limits")
+		}
 		return Result{}, unsupported("resources.limits", "hard resource limits require a delegated cgroup v2 root with CPU, memory, PID, and clone3 support")
 	}
 	seenArchitectures := make(map[string]struct{}, len(spec.Placement.Architectures))

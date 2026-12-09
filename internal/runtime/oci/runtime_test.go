@@ -136,14 +136,21 @@ func TestOCIRuntimeLifecycleUsesSafeArgumentArraysAndHardLimits(t *testing.T) {
 	if err != nil || status.State != ProcessRunning {
 		t.Fatalf("inspect running: %#v %v", status, err)
 	}
-	logs, err := r.Logs(context.Background(), handle)
+	logs, err := r.LogStreams(context.Background(), handle)
 	if err != nil {
 		t.Fatalf("read OCI logs: %v", err)
 	}
-	logBytes, err := io.ReadAll(logs)
-	_ = logs.Close()
-	if err != nil || string(logBytes) != "fake workload output" {
-		t.Fatalf("OCI logs = %q, error = %v", logBytes, err)
+	if logs.Stdout != "fake workload output\n" || logs.Stderr != "fake workload error\n" {
+		t.Fatalf("OCI stdout/stderr logs = %#v", logs)
+	}
+	combinedReader, err := r.Logs(context.Background(), handle)
+	if err != nil {
+		t.Fatalf("read combined OCI logs: %v", err)
+	}
+	combined, err := io.ReadAll(combinedReader)
+	_ = combinedReader.Close()
+	if err != nil || string(combined) != "fake workload output\n[stderr]\nfake workload error\n" {
+		t.Fatalf("combined OCI logs = %q, error = %v", combined, err)
 	}
 	if err := r.Stop(context.Background(), handle, 2*time.Second); err != nil {
 		t.Fatal(err)
@@ -173,7 +180,7 @@ func TestOCIPrepareRequiresPinnedDigestAndRejectsUnsupportedRequirements(t *test
 		{"strong isolation", func(s *domain.AtomSpec) { s.Security.Isolation = domain.IsolationStrong }},
 		{"privileged", func(s *domain.AtomSpec) { s.Security.Privileged = true }},
 		{"required network", func(s *domain.AtomSpec) { s.Network.Required = true }},
-		{"bond", func(s *domain.AtomSpec) {
+		{"bond readiness policy", func(s *domain.AtomSpec) {
 			s.Network.Bonds = []domain.Bond{{Source: "worker", Destination: "db", Protocol: "tcp", Ports: []uint16{5432}}}
 		}},
 		{"memory provider", func(s *domain.AtomSpec) { s.Security.MemoryRequired = true }},
@@ -188,6 +195,30 @@ func TestOCIPrepareRequiresPinnedDigestAndRejectsUnsupportedRequirements(t *test
 				t.Fatal("unsupported or invalid spec was accepted")
 			}
 		})
+	}
+}
+
+func TestOCIAllowsOptionalUnsupportedProvidersWithoutGrantingNetwork(t *testing.T) {
+	r, path := newFake(t)
+	spec := ociSpec()
+	spec.Network.Provider, spec.Network.Network, spec.Network.Public = "vnet", "production", true
+	spec.Security.MemoryProvider = "memguard"
+	prepared, err := r.Prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("optional unsupported provider intent prevented execution: %v", err)
+	}
+	if _, err := r.Start(context.Background(), prepared); err != nil {
+		t.Fatal(err)
+	}
+	record := readFake(t, path)
+	create := record.Calls[0]
+	for i := 0; i+1 < len(create); i++ {
+		if create[i] == "--network" && create[i+1] != "none" {
+			t.Fatalf("unsupported optional network intent enabled network access: %v", create)
+		}
+	}
+	if !strings.Contains(strings.Join(create, " "), "--network none") {
+		t.Fatalf("container did not remain network-isolated: %v", create)
 	}
 }
 
@@ -235,6 +266,30 @@ func TestOCIRuntimeRejectsMalformedInspectState(t *testing.T) {
 	}
 	if !caps.SupportsHealth || !reflect.DeepEqual(caps.HealthChecks, []string{"process"}) || !caps.SupportsLogCapture {
 		t.Fatalf("advertised OCI capabilities do not match implementation: %#v", caps)
+	}
+}
+
+func TestOCIRuntimeMustReachEngineBeforeItCanBeAdvertised(t *testing.T) {
+	r, _ := newFake(t)
+	if err := r.VerifyAvailable(context.Background()); err != nil {
+		t.Fatalf("available engine rejected: %v", err)
+	}
+	t.Setenv("ATOMIK_OCI_FAKE_MODE", "unavailable")
+	if err := r.VerifyAvailable(context.Background()); err == nil || !strings.Contains(err.Error(), "fake engine is unavailable") {
+		t.Fatalf("unavailable engine was accepted: %v", err)
+	}
+}
+
+func TestOCILogBuffersRetainOnlyBoundedRecentTail(t *testing.T) {
+	var buffer tailBuffer
+	if _, err := buffer.Write([]byte(strings.Repeat("x", maxOutputBytes))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buffer.Write([]byte("tail")); err != nil {
+		t.Fatal(err)
+	}
+	if len(buffer.data) != maxOutputBytes || !strings.HasSuffix(buffer.String(), "tail") {
+		t.Fatalf("OCI log buffer did not preserve a bounded recent tail: len=%d suffix=%q", len(buffer.data), buffer.String()[len(buffer.data)-4:])
 	}
 }
 
