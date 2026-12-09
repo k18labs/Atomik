@@ -26,7 +26,7 @@ var errInvalidEtcdEncoding = errors.New("invalid etcd state encoding")
 // component is encoded as one opaque URL-safe segment so IDs cannot inject
 // path separators or collide with the namespace structure.
 func etcdKey(collection string, parts ...string) (string, error) {
-	if collection == "" || strings.ContainsAny(collection, "/\\") {
+	if !validEtcdCollection(collection) {
 		return "", fmt.Errorf("%w: invalid collection", errInvalidEtcdEncoding)
 	}
 	var key strings.Builder
@@ -40,6 +40,25 @@ func etcdKey(collection string, parts ...string) (string, error) {
 		key.WriteString(base64.RawURLEncoding.EncodeToString([]byte(part)))
 	}
 	return key.String(), nil
+}
+
+func etcdCollectionPrefix(collection string) (string, error) {
+	if !validEtcdCollection(collection) {
+		return "", fmt.Errorf("%w: invalid collection", errInvalidEtcdEncoding)
+	}
+	return etcdKeyPrefix + collection + "/", nil
+}
+
+func validEtcdCollection(collection string) bool {
+	if collection == "" || len(collection) > 64 || strings.ContainsAny(collection, "/\\") {
+		return false
+	}
+	for i, r := range collection {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') || (i == 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
 }
 
 type etcdValueEnvelope struct {
