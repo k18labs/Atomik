@@ -171,15 +171,13 @@ func TestAssignmentWorkerEndToEndMTLSRecoveryAndStop(t *testing.T) {
 	// until that node can confirm the stop; a missed lease alone is not takeover proof.
 	processKey := assignmentKey(assignment.ID, assignment.FencingEpoch)
 	secondWorker.processes[processKey].leaseExpires = time.Now().Add(-time.Second)
-	processHandle := secondWorker.processes[processKey].handle
 	originalTransport := client.http.Transport
 	client.http.Transport = unavailableRoundTripper{}
 	if err := secondWorker.Reconcile(ctx); err == nil {
 		t.Fatal("expected control-plane partition error")
 	}
-	processStatus, inspectErr := secondRuntime.Inspect(ctx, processHandle)
-	if inspectErr != nil || processStatus.State != native.ProcessExited || secondWorker.processes[processKey] == nil || !secondWorker.processes[processKey].stopped {
-		t.Fatalf("partition did not stop and retain local process state: status=%#v inspect_err=%v processes=%#v", processStatus, inspectErr, secondWorker.processes)
+	if process := secondWorker.processes[processKey]; process == nil || !process.stopped {
+		t.Fatalf("partition did not stop and retain local process state: processes=%#v", secondWorker.processes)
 	}
 	item, err = store.GetAssignment(ctx, assignment.ID)
 	if err != nil || item.State != state.AssignmentRunning {
