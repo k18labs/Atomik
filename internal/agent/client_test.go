@@ -107,7 +107,7 @@ func startMTLSServer(t *testing.T, pki clientPKI, handler http.Handler) *httptes
 	return server
 }
 func heartbeatFixture() state.NodeHeartbeat {
-	return state.NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: state.NodeCapacity{CPUMilli: 2000, MemoryBytes: 8 << 30}, Runtimes: []string{"native"}, Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}}}
+	return state.NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: state.NodeCapacity{CPUMilli: 2000, MemoryBytes: 8 << 30}, Runtimes: []string{"native"}, Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}, ArtifactSignatureVerification: true}}
 }
 
 func TestNewClientRequiresHTTPSURL(t *testing.T) {
@@ -135,7 +135,7 @@ func TestClientSendHeartbeatMTLS(t *testing.T) {
 		if e := dec.Decode(&hb); e != nil {
 			t.Errorf("decode heartbeat: %v", e)
 		}
-		if hb.OS != "linux" || hb.Capacity.CPUMilli != 2000 {
+		if hb.OS != "linux" || hb.Capacity.CPUMilli != 2000 || !hb.Capabilities.ArtifactSignatureVerification {
 			t.Errorf("heartbeat=%#v", hb)
 		}
 		w.WriteHeader(http.StatusNoContent)

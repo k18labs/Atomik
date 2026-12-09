@@ -162,6 +162,15 @@ func TestBuildPlanFiltersRequiredSecurityAndNetworkCapabilities(t *testing.T) {
 	if plan.Pending[0].Reason.Code != "signature_verification_unavailable" {
 		t.Fatalf("pending reason = %#v, want signature verification", plan.Pending[0].Reason)
 	}
+	capable := node("signature-capable", "amd64", "zone-a")
+	capable.Capabilities["artifact.signature_verification"] = true
+	plan, err = BuildPlan(spec, []Node{capable}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 1 || plan.Placements[0].NodeID != "signature-capable" || len(plan.Pending) != 0 {
+		t.Fatalf("signature-capable node did not receive placement: %#v", plan)
+	}
 
 	spec = workload()
 	spec.Network.Required = true

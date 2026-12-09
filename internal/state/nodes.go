@@ -32,13 +32,14 @@ type NodeCapacity struct {
 
 // NodeCapabilities describes the isolation, network, and memory modes a node supports.
 type NodeCapabilities struct {
-	SecretReferences bool     `json:"secret_references,omitempty"`
-	Isolation        []string `json:"isolation,omitempty"`
-	NetworkModes     []string `json:"network_modes,omitempty"`
-	MemoryModes      []string `json:"memory_modes,omitempty"`
-	StorageProviders []string `json:"storage_providers,omitempty"`
-	NetworkProviders []string `json:"network_providers,omitempty"`
-	MemoryProviders  []string `json:"memory_providers,omitempty"`
+	SecretReferences              bool     `json:"secret_references,omitempty"`
+	ArtifactSignatureVerification bool     `json:"artifact_signature_verification"`
+	Isolation                     []string `json:"isolation,omitempty"`
+	NetworkModes                  []string `json:"network_modes,omitempty"`
+	MemoryModes                   []string `json:"memory_modes,omitempty"`
+	StorageProviders              []string `json:"storage_providers,omitempty"`
+	NetworkProviders              []string `json:"network_providers,omitempty"`
+	MemoryProviders               []string `json:"memory_providers,omitempty"`
 }
 
 // NodeRegistration is the administrator-approved node identity.

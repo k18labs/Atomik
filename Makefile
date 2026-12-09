@@ -1,4 +1,13 @@
 .PHONY: test-etcd-integration
+.PHONY: release-check
+
+# Cross-build Linux release archives, generate checksums, and verify the local
+# outputs. Set VERSION=vX.Y.Z to control archive names; SOURCE_DATE_EPOCH may be
+# set to reproduce a specific release timestamp.
+release-check:
+	go run ./scripts/release build --out dist --version "$(if $(VERSION),$(VERSION),dev)" --source-date-epoch "$(if $(SOURCE_DATE_EPOCH),$(SOURCE_DATE_EPOCH),0)"
+	go run ./scripts/release finalize --dir dist
+	go run ./scripts/release verify --dir dist
 
 # Starts an ephemeral, TLS-enabled three-member etcd quorum for the opt-in
 # integration suite. Test data and fixture keys stay under a temporary

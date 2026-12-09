@@ -50,7 +50,7 @@ func TestResolveAgentDataDirRejectsSharedExistingDirectoryWithoutChangingIt(t *t
 }
 
 func TestBuildLocalAgentHeartbeatReportsOnlyDetectedNativeCapacity(t *testing.T) {
-	heartbeat, err := buildLocalAgentHeartbeat("linux", "arm64", 4, []byte("MemTotal: 2097152 kB\nMemAvailable: 1048576 kB\n"), "zone-a")
+	heartbeat, err := buildLocalAgentHeartbeat("linux", "arm64", 4, []byte("MemTotal: 2097152 kB\nMemAvailable: 1048576 kB\n"), "zone-a", false)
 	if err != nil {
 		t.Fatalf("buildLocalAgentHeartbeat(): %v", err)
 	}
@@ -59,6 +59,31 @@ func TestBuildLocalAgentHeartbeatReportsOnlyDetectedNativeCapacity(t *testing.T)
 	}
 	if len(heartbeat.Runtimes) != 1 || heartbeat.Runtimes[0] != "native" || heartbeat.FailureDomain != "zone-a" || len(heartbeat.Capabilities.Isolation) != 1 || heartbeat.Capabilities.Isolation[0] != "trusted" || !heartbeat.Capabilities.SecretReferences {
 		t.Fatalf("heartbeat capabilities=%#v", heartbeat)
+	}
+}
+
+func TestBuildLocalAgentHeartbeatAdvertisesConfiguredSignatureCapability(t *testing.T) {
+	heartbeat, err := buildLocalAgentHeartbeat("linux", "amd64", 2, []byte("MemAvailable: 100 kB\n"), "", true)
+	if err != nil {
+		t.Fatalf("buildLocalAgentHeartbeat(): %v", err)
+	}
+	if !heartbeat.Capabilities.ArtifactSignatureVerification {
+		t.Fatal("heartbeat omitted supported signature verification")
+	}
+}
+
+func TestAgentSignatureTrustConfigurationFailsClosedWhenMissingOrEmpty(t *testing.T) {
+	verifier, err := loadAgentSignatureVerifier("")
+	if err != nil || verifier != nil {
+		t.Fatalf("empty trust dir returned verifier=%v err=%v", verifier, err)
+	}
+	emptyDir := t.TempDir()
+	verifier, err = loadAgentSignatureVerifier(emptyDir)
+	if err != nil {
+		t.Fatalf("load empty trust dir: %v", err)
+	}
+	if verifier == nil || verifier.Available() {
+		t.Fatalf("missing/empty trust keys were advertised as available: verifier=%v", verifier)
 	}
 }
 
@@ -81,7 +106,7 @@ func TestBuildLocalAgentHeartbeatRejectsUnsupportedAndInvalidCapacity(t *testing
 			if strings.Contains(tc.name, "oversized") {
 				domain = strings.Repeat("z", 129)
 			}
-			if _, err := buildLocalAgentHeartbeat(tc.os, tc.arch, tc.cpus, []byte(tc.mem), domain); err == nil {
+			if _, err := buildLocalAgentHeartbeat(tc.os, tc.arch, tc.cpus, []byte(tc.mem), domain, false); err == nil {
 				t.Fatal("buildLocalAgentHeartbeat() succeeded with invalid host capacity")
 			}
 		})

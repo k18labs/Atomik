@@ -14,6 +14,8 @@ The directory must exist and must not be a symlink. Atomik reads regular `.pub` 
 
 An empty directory configures no trusted keys. The daemon reports signature verification as unavailable; workloads requiring it fail admission. OCI image signatures are not yet supported and remain unavailable even when this key directory is configured.
 
+Agents use the same operator-managed trust model. Start an agent with `atomikd agent --signature-trust-dir /etc/atomik/trusted-artifact-keys`; it loads the public keys locally and advertises signature verification support in its heartbeat only when the runtime can enforce it. The controller uses that capability when building scheduler plans, so a workload that requires signature verification is not assigned to an agent that cannot provide it. Keep the directory provisioned and managed by the operator on every eligible agent.
+
 ## Detached signature input
 
 Create an artifact signature with Seal and pass its separate signature file through the manifest. Keep the signature file under operator control and outside the artifact itself. For example:

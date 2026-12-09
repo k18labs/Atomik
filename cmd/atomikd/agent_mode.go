@@ -19,6 +19,7 @@ import (
 	"github.com/k18labs/atomik/internal/artifact"
 	"github.com/k18labs/atomik/internal/paths"
 	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/sealverify"
 	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -31,6 +32,7 @@ func runAgent(args []string) error {
 	clientKey := flags.String("tls-key", "", "agent client private key")
 	serverCA := flags.String("server-ca", "", "CA bundle used to verify the Atomik server")
 	dataDir := flags.String("data-dir", "", "private node-local artifact and process recovery directory")
+	signatureTrustDir := flags.String("signature-trust-dir", "", "optional operator-managed directory of trusted OpenSSH Ed25519 .pub keys for Seal signatures")
 	interval := flags.Duration("heartbeat-interval", 10*time.Second, "node heartbeat interval (1s-5m)")
 	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
 	if err := flags.Parse(args); err != nil {
@@ -52,6 +54,10 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+	signatureVerifier, err := loadAgentSignatureVerifier(*signatureTrustDir)
+	if err != nil {
+		return err
+	}
 	agentDir, err := resolveAgentDataDir(*dataDir, *nodeID)
 	if err != nil {
 		return err
@@ -64,7 +70,12 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
-	nativeRuntime := native.New(native.WithRecoveryFile(filepath.Join(agentDir, "processes.json")))
+	nativeRuntime := native.New(native.WithRecoveryFile(filepath.Join(agentDir, "processes.json")), native.WithArtifactSignatureVerifier(signatureVerifier))
+	runtimeCapabilities, err := nativeRuntime.Capabilities(context.Background())
+	if err != nil {
+		_ = nativeRuntime.Close()
+		return fmt.Errorf("read native runtime capabilities: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	worker, err := agentruntime.NewAssignmentWorker(ctx, *nodeID, client, nativeRuntime, artifacts, secretStore)
@@ -77,7 +88,7 @@ func runAgent(args []string) error {
 	reconcileTicker := time.NewTicker(5 * time.Second)
 	defer reconcileTicker.Stop()
 	refreshHeartbeat := func() {
-		heartbeat, heartbeatErr := localAgentHeartbeat(*failureDomain)
+		heartbeat, heartbeatErr := localAgentHeartbeat(*failureDomain, runtimeCapabilities.VerifySignatures)
 		if heartbeatErr != nil {
 			slog.Warn("agent capacity refresh failed", "node_id", *nodeID, "error", heartbeatErr)
 		} else if err := client.SendHeartbeat(ctx, *nodeID, heartbeat); err != nil {
@@ -148,15 +159,29 @@ func resolveAgentDataDir(path, nodeID string) (string, error) {
 	return abs, nil
 }
 
-func localAgentHeartbeat(failureDomain string) (state.NodeHeartbeat, error) {
+func loadAgentSignatureVerifier(trustDir string) (*sealverify.Verifier, error) {
+	if strings.TrimSpace(trustDir) == "" {
+		return nil, nil
+	}
+	verifier, err := sealverify.LoadTrustDirectory(trustDir)
+	if err != nil {
+		return nil, fmt.Errorf("load agent artifact signature trust keys: %w", err)
+	}
+	if !verifier.Available() {
+		slog.Warn("agent signature trust directory contains no keys; signed workload execution remains disabled")
+	}
+	return verifier, nil
+}
+
+func localAgentHeartbeat(failureDomain string, signatureVerification bool) (state.NodeHeartbeat, error) {
 	memInfo, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return state.NodeHeartbeat{}, fmt.Errorf("read Linux memory capacity: %w", err)
 	}
-	return buildLocalAgentHeartbeat(runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), memInfo, failureDomain)
+	return buildLocalAgentHeartbeat(runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), memInfo, failureDomain, signatureVerification)
 }
 
-func buildLocalAgentHeartbeat(osName, architecture string, cpuCount int, memInfo []byte, failureDomain string) (state.NodeHeartbeat, error) {
+func buildLocalAgentHeartbeat(osName, architecture string, cpuCount int, memInfo []byte, failureDomain string, signatureVerification bool) (state.NodeHeartbeat, error) {
 	if osName != "linux" || (architecture != "amd64" && architecture != "arm64") {
 		return state.NodeHeartbeat{}, fmt.Errorf("agent workload execution supports Linux amd64 and arm64 only")
 	}
@@ -174,7 +199,7 @@ func buildLocalAgentHeartbeat(osName, architecture string, cpuCount int, memInfo
 		OS: osName, Architecture: architecture,
 		Capacity: state.NodeCapacity{CPUMilli: int64(cpuCount) * 1000, MemoryBytes: memory, PIDs: 4096},
 		Runtimes: []string{"native"}, FailureDomain: failureDomain,
-		Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}, SecretReferences: true},
+		Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}, SecretReferences: true, ArtifactSignatureVerification: signatureVerification},
 	}, nil
 }
 

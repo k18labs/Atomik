@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish Linux release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      DIST: dist
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Set deterministic source timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Build reproducible archives
+        env:
+          GOTOOLCHAIN: local
+        run: go run ./scripts/release build --out "$DIST" --version "$VERSION" --source-date-epoch "$SOURCE_DATE_EPOCH"
+      - name: Generate SPDX JSON SBOM
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/atomik_sbom.spdx.json
+          artifact-name: atomik-release-sbom
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Create checksums and verify outputs
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go run ./scripts/release finalize --dir "$DIST"
+          go run ./scripts/release verify --dir "$DIST"
+      - name: Attest release outputs
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist/*'
+      - name: Attest SPDX SBOMs for archives
+        uses: actions/attest@v4
+        with:
+          subject-path: 'dist/*.tar.gz'
+          sbom-path: 'dist/*.spdx.json'
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION" dist/* --verify-tag --generate-notes --title "$VERSION"

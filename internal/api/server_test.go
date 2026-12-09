@@ -805,6 +805,39 @@ func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testi
 	}
 }
 
+func TestAssignmentSchedulingMapsAdvertisedSignatureVerificationCapability(t *testing.T) {
+	server, token, store := newTestServer(t, auth.RoleAdmin, "")
+	spec := validSpec()
+	spec.Security.VerifySignature = true
+	spec.Security.SignaturePath = "/operator-controlled/signatures/program.seal"
+	spec.Digest = "sha256:" + strings.Repeat("a", 64)
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "signed-api"}, Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := strings.Repeat("d", 64)
+	if _, err := store.RegisterNode(context.Background(), state.NodeRegistration{ID: "edge-signed", CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := state.NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: state.NodeCapacity{CPUMilli: 2000, MemoryBytes: 2 << 30, PIDs: 128}, Runtimes: []string{"native"}, Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}}}
+	if _, err := store.RecordNodeHeartbeat(context.Background(), "edge-signed", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"atom_id":%q,"expected_generation":%d}`, atom.Metadata.ID, atom.Metadata.Generation)
+	blocked := request(server, http.MethodPost, "/v1/assignments", token, body)
+	if blocked.Code != http.StatusConflict || !strings.Contains(blocked.Body.String(), "signature_verification_unavailable") {
+		t.Fatalf("node without signature capability was not filtered: status=%d body=%s", blocked.Code, blocked.Body.String())
+	}
+	heartbeat.Capabilities.ArtifactSignatureVerification = true
+	if _, err := store.RecordNodeHeartbeat(context.Background(), "edge-signed", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	placed := request(server, http.MethodPost, "/v1/assignments", token, body)
+	if placed.Code != http.StatusCreated || !strings.Contains(placed.Body.String(), `"node_id":"edge-signed"`) {
+		t.Fatalf("API plan omitted signature capability: status=%d body=%s", placed.Code, placed.Body.String())
+	}
+}
+
 func TestStopRequestRequiresNamespaceWriteAndIsAudited(t *testing.T) {
 	operatorServer, operatorToken, operatorStore := newTestServer(t, auth.RoleOperator, "default")
 	atom, err := operatorStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "stop-target"}, Spec: validSpec()})

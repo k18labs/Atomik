@@ -468,7 +468,10 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 		planNode.MemoryProviders = append(planNode.MemoryProviders, node.Capabilities.MemoryProviders...)
 		planNode.NetworkProviders = append(planNode.NetworkProviders, node.Capabilities.NetworkProviders...)
 		planNode.StorageProviders = append(planNode.StorageProviders, node.Capabilities.StorageProviders...)
-		planNode.Capabilities = map[string]bool{"secret_references": node.Capabilities.SecretReferences}
+		planNode.Capabilities = map[string]bool{
+			"secret_references":               node.Capabilities.SecretReferences,
+			"artifact.signature_verification": node.Capabilities.ArtifactSignatureVerification,
+		}
 		planNodes = append(planNodes, planNode)
 		for offset := 0; ; offset += MaxPageSize {
 			items, listErr := s.store.ListAssignmentsForNode(r.Context(), node.ID, MaxPageSize, offset)
