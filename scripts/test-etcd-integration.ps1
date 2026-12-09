@@ -38,6 +38,10 @@ try {
     $testExitCode = $LASTEXITCODE
     if ($testExitCode -ne 0) { throw "etcd integration suite failed with exit code $testExitCode" }
 
+    & go test -tags=etcdintegration ./internal/state -run '^TestEtcdIndependentStoreAssignmentFencing$' -count=1 -v
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) { throw "independent Etcd store assignment fencing test failed with exit code $testExitCode" }
+
     & go test -tags=etcdintegration ./internal/agent -run '^TestEtcdBackedAssignmentWorkerMTLS$' -count=1 -v
     $testExitCode = $LASTEXITCODE
     if ($testExitCode -ne 0) { throw "Etcd-backed agent integration test failed with exit code $testExitCode" }
