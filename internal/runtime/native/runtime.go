@@ -141,9 +141,11 @@ type processRecord struct {
 // It is persisted with a random child environment marker before launch so a
 // daemon restart can find a process even if it crashes before recording its PID.
 type WorkloadIdentity struct {
-	AtomID     string `json:"atom_id"`
-	Generation int64  `json:"generation"`
-	Replica    int    `json:"replica"`
+	AtomID       string `json:"atom_id"`
+	Generation   int64  `json:"generation"`
+	Replica      int    `json:"replica"`
+	AssignmentID string `json:"assignment_id,omitempty"`
+	FencingEpoch int64  `json:"fencing_epoch,omitempty"`
 }
 
 type RecoveredProcess struct {
@@ -391,6 +393,9 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	}
 	if prepared.runtimeID != r.identity || prepared.executable == "" {
 		return Handle{}, errors.New("prepared workload was not created by this native runtime")
+	}
+	if err := validateWorkloadAssignmentIdentity(owner); err != nil {
+		return Handle{}, err
 	}
 	if owner.AtomID != "" && !processRecoverySupported() {
 		return Handle{}, ErrRecoveryUnsupported

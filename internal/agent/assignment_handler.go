@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -20,10 +21,18 @@ const assignmentLeaseRenewal = 30 * time.Second
 
 type AssignmentStore interface {
 	GetNode(ctx context.Context, nodeID string) (state.NodeRecord, error)
+	GetAtom(ctx context.Context, atomID string) (domain.Atom, error)
 	ListAssignmentsForNode(ctx context.Context, nodeID string, limit, offset int) ([]state.AssignmentRecord, error)
 	AcknowledgeAssignment(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
 	RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64, leaseDuration time.Duration) (state.AssignmentRecord, error)
 	MarkAssignmentStopped(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
+}
+
+// AssignmentEnvelope binds the current immutable desired spec to an assignment
+// only while the workload generation still matches the reserved generation.
+type AssignmentEnvelope struct {
+	Assignment state.AssignmentRecord `json:"assignment"`
+	Spec       *domain.AtomSpec       `json:"spec,omitempty"`
 }
 
 type assignmentTransitionRequest struct {
@@ -117,14 +126,26 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 		http.Error(w, "node is not authorized", http.StatusForbidden)
 		return
 	}
-	items := make([]state.AssignmentRecord, 0)
+	items := make([]AssignmentEnvelope, 0)
 	for offset := 0; ; {
 		page, err := store.ListAssignmentsForNode(r.Context(), nodeID, state.MaxPageLimit, offset)
 		if err != nil {
 			writeAssignmentError(w, err)
 			return
 		}
-		items = append(items, page...)
+		for _, assignment := range page {
+			envelope := AssignmentEnvelope{Assignment: assignment}
+			atom, err := store.GetAtom(r.Context(), assignment.AtomID)
+			if err != nil {
+				writeAssignmentError(w, err)
+				return
+			}
+			if atom.Metadata.Generation == assignment.Generation {
+				spec := atom.Spec
+				envelope.Spec = &spec
+			}
+			items = append(items, envelope)
+		}
 		if len(page) < state.MaxPageLimit {
 			break
 		}

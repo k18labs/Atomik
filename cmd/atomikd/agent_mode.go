@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -15,6 +16,9 @@ import (
 	"time"
 
 	agentruntime "github.com/k18labs/atomik/internal/agent"
+	"github.com/k18labs/atomik/internal/artifact"
+	"github.com/k18labs/atomik/internal/paths"
+	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -25,6 +29,7 @@ func runAgent(args []string) error {
 	clientCert := flags.String("tls-cert", "", "agent client certificate")
 	clientKey := flags.String("tls-key", "", "agent client private key")
 	serverCA := flags.String("server-ca", "", "CA bundle used to verify the Atomik server")
+	dataDir := flags.String("data-dir", "", "private node-local artifact and process recovery directory")
 	interval := flags.Duration("heartbeat-interval", 10*time.Second, "node heartbeat interval (1s-5m)")
 	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
 	if err := flags.Parse(args); err != nil {
@@ -46,11 +51,27 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+	agentDir, err := resolveAgentDataDir(*dataDir, *nodeID)
+	if err != nil {
+		return err
+	}
+	artifacts, err := artifact.Open(filepath.Join(agentDir, "artifacts"))
+	if err != nil {
+		return err
+	}
+	nativeRuntime := native.New(native.WithRecoveryFile(filepath.Join(agentDir, "processes.json")))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	worker, err := agentruntime.NewAssignmentWorker(ctx, *nodeID, client, nativeRuntime, artifacts)
+	if err != nil {
+		_ = nativeRuntime.Close()
+		return err
+	}
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()
-	for {
+	reconcileTicker := time.NewTicker(5 * time.Second)
+	defer reconcileTicker.Stop()
+	refreshHeartbeat := func() {
 		heartbeat, heartbeatErr := localAgentHeartbeat(*failureDomain)
 		if heartbeatErr != nil {
 			slog.Warn("agent capacity refresh failed", "node_id", *nodeID, "error", heartbeatErr)
@@ -59,12 +80,67 @@ func runAgent(args []string) error {
 		} else {
 			slog.Debug("agent heartbeat accepted", "node_id", *nodeID)
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
+	}
+	refreshAssignments := func() {
+		if err := worker.Reconcile(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("agent assignment reconciliation failed", "node_id", *nodeID, "error", err)
 		}
 	}
+	refreshHeartbeat()
+	refreshAssignments()
+	for {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			stopErr := worker.StopAll(shutdownCtx)
+			cancel()
+			return errors.Join(stopErr, nativeRuntime.Close())
+		case <-ticker.C:
+			refreshHeartbeat()
+		case <-reconcileTicker.C:
+			refreshAssignments()
+		}
+	}
+}
+
+func resolveAgentDataDir(path, nodeID string) (string, error) {
+	if path == "" {
+		base, err := paths.DefaultDataDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(base, "agents", nodeID)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve agent data directory: %w", err)
+	}
+	created := false
+	if _, err := os.Lstat(abs); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return "", fmt.Errorf("create agent data directory: %w", err)
+		}
+		created = true
+	} else if err != nil {
+		return "", fmt.Errorf("inspect agent data directory: %w", err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", fmt.Errorf("inspect agent data directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", errors.New("agent data directory must be a real directory")
+	}
+	if runtime.GOOS != "windows" {
+		if created {
+			if err := os.Chmod(abs, 0o700); err != nil {
+				return "", fmt.Errorf("secure agent data directory: %w", err)
+			}
+		} else if info.Mode().Perm()&0o077 != 0 {
+			return "", errors.New("agent data directory permissions are too broad; require mode 0700 or stricter")
+		}
+	}
+	return abs, nil
 }
 
 func localAgentHeartbeat(failureDomain string) (state.NodeHeartbeat, error) {

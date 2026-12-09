@@ -1,0 +1,374 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/artifact"
+	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/runtime/native"
+	"github.com/k18labs/atomik/internal/state"
+)
+
+type workerControl struct {
+	items       []AssignmentEnvelope
+	order       []string
+	listErr     error
+	listCalls   int
+	ackErr      error
+	renewErr    error
+	stopErrs    int
+	stopped     int
+	renewed     int
+	acknowledge int
+}
+
+func (c *workerControl) ListAssignments(ctx context.Context, _ string) ([]AssignmentEnvelope, error) {
+	c.listCalls++
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
+	return append([]AssignmentEnvelope(nil), c.items...), nil
+}
+func (c *workerControl) AcknowledgeAssignment(context.Context, string, string, int64) error {
+	c.order = append(c.order, "ack")
+	c.acknowledge++
+	if c.ackErr != nil {
+		return c.ackErr
+	}
+	if len(c.items) != 0 {
+		c.items[0].Assignment.State = state.AssignmentAcknowledged
+	}
+	return nil
+}
+func (c *workerControl) RenewAssignmentLease(context.Context, string, string, int64) error {
+	c.renewed++
+	return c.renewErr
+}
+func (c *workerControl) MarkAssignmentStopped(context.Context, string, string, int64) error {
+	c.stopped++
+	if c.stopErrs > 0 {
+		c.stopErrs--
+		return errors.New("control plane unavailable")
+	}
+	if len(c.items) != 0 {
+		c.items[0].Assignment.State = state.AssignmentStopped
+	}
+	return nil
+}
+
+type workerRuntime struct {
+	order       []string
+	recovered   []native.RecoveredProcess
+	status      native.ProcessStatus
+	prepareErr  error
+	startErr    error
+	inspectErr  error
+	recoverErr  error
+	prepareSpec domain.AtomSpec
+	owner       native.WorkloadIdentity
+	stopCalls   int
+	cleanupCall int
+}
+
+func (r *workerRuntime) startCalls() int {
+	count := 0
+	for _, event := range r.order {
+		if event == "start" {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *workerRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (native.Prepared, error) {
+	r.order = append(r.order, "prepare")
+	r.prepareSpec = spec
+	if _, err := os.Stat(spec.Artifact); err != nil {
+		return native.Prepared{}, err
+	}
+	return native.Prepared{}, r.prepareErr
+}
+func (r *workerRuntime) StartOwned(_ context.Context, _ native.Prepared, owner native.WorkloadIdentity) (native.Handle, error) {
+	r.order = append(r.order, "start")
+	r.owner = owner
+	if r.startErr != nil {
+		return native.Handle{}, r.startErr
+	}
+	r.status = native.ProcessStatus{State: native.ProcessRunning}
+	return native.Handle{ID: "handle-a"}, nil
+}
+func (r *workerRuntime) Recover(context.Context) ([]native.RecoveredProcess, error) {
+	return r.recovered, r.recoverErr
+}
+func (r *workerRuntime) Inspect(context.Context, native.Handle) (native.ProcessStatus, error) {
+	return r.status, r.inspectErr
+}
+func (r *workerRuntime) Stop(context.Context, native.Handle, time.Duration) error {
+	r.stopCalls++
+	r.status.State = native.ProcessExited
+	return nil
+}
+func (r *workerRuntime) Cleanup(context.Context, native.Handle) error {
+	r.cleanupCall++
+	return nil
+}
+
+func workerFixture(t *testing.T) (*AssignmentWorker, *workerControl, *workerRuntime, state.AssignmentRecord) {
+	t.Helper()
+	root := t.TempDir()
+	source := filepath.Join(root, "program")
+	if err := os.WriteFile(source, []byte("trusted native fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := artifact.Open(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := store.Import(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.AtomSpec{Runtime: domain.RuntimeNative, Artifact: "/ignored", Digest: digest, Security: domain.SecurityContract{Isolation: domain.IsolationTrusted}}
+	expiry := time.Now().UTC().Add(time.Minute)
+	assignment := state.AssignmentRecord{ID: "assignment-a", AtomID: "atom-a", Replica: 0, Generation: 5, FencingEpoch: 3, NodeID: "node-a", State: state.AssignmentProposed, LeaseExpiresAt: expiry}
+	control := &workerControl{items: []AssignmentEnvelope{{Assignment: assignment, Spec: &spec}}}
+	runtime := &workerRuntime{}
+	worker, err := NewAssignmentWorker(context.Background(), "node-a", control, runtime, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return worker, control, runtime, assignment
+}
+
+func TestAssignmentWorkerPreparesThenAcknowledgesThenStartsOwnedProcess(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(runtime.order, []string{"prepare", "start"}) || !reflect.DeepEqual(control.order, []string{"ack"}) {
+		t.Fatalf("runtime order=%v control order=%v", runtime.order, control.order)
+	}
+	if runtime.prepareSpec.Digest == "" || runtime.prepareSpec.Artifact == "/ignored" || runtime.owner.AssignmentID != assignment.ID || runtime.owner.FencingEpoch != assignment.FencingEpoch {
+		t.Fatalf("prepared spec or owner did not bind digest and fencing identity: spec=%#v owner=%#v", runtime.prepareSpec, runtime.owner)
+	}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.order) != 2 || control.acknowledge != 1 {
+		t.Fatalf("duplicate launch after poll: runtime=%v ACKs=%d", runtime.order, control.acknowledge)
+	}
+}
+
+func TestAssignmentWorkerDoesNotLaunchUnsafeOrStaleEnvelopes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*AssignmentEnvelope)
+	}{
+		{"missing spec", func(e *AssignmentEnvelope) { e.Spec = nil }},
+		{"unknown", func(e *AssignmentEnvelope) { e.Assignment.State = state.AssignmentUnknown }},
+		{"stop requested", func(e *AssignmentEnvelope) { now := time.Now(); e.Assignment.StopRequestedAt = &now }},
+		{"expired", func(e *AssignmentEnvelope) { e.Assignment.LeaseExpiresAt = time.Now().Add(-time.Second) }},
+		{"non-native", func(e *AssignmentEnvelope) { e.Spec.Runtime = domain.RuntimeOCI }},
+		{"missing digest", func(e *AssignmentEnvelope) { e.Spec.Digest = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, control, runtime, _ := workerFixture(t)
+			tc.mutate(&control.items[0])
+			if err := worker.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if control.acknowledge != 0 || len(runtime.order) != 0 {
+				t.Fatalf("unsafe envelope launched: ACKs=%d runtime=%v", control.acknowledge, runtime.order)
+			}
+		})
+	}
+}
+
+func TestAssignmentWorkerConfirmsFailedStartAndDoesNotRetryAcknowledgedAssignment(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	runtime.startErr = errors.New("start failed")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected start error")
+	}
+	if control.acknowledge != 1 || control.stopped != 1 || runtime.stopCalls != 0 {
+		t.Fatalf("failed start was not confirmed unlaunched: ACK=%d stopped=%d stop calls=%d", control.acknowledge, control.stopped, runtime.stopCalls)
+	}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.order) != 2 || control.stopped != 1 {
+		t.Fatalf("failed launch was retried or released twice: runtime=%v stopped=%d", runtime.order, control.stopped)
+	}
+}
+
+func TestAssignmentWorkerConfirmsUnlaunchedFailuresAndRetriesRemoteConfirmation(t *testing.T) {
+	for _, stage := range []string{"prepare", "ack", "start"} {
+		t.Run(stage, func(t *testing.T) {
+			worker, control, runtime, _ := workerFixture(t)
+			control.stopErrs = 1
+			switch stage {
+			case "prepare":
+				runtime.prepareErr = errors.New("prepare failed")
+			case "ack":
+				control.ackErr = errors.New("ack response failed")
+			case "start":
+				runtime.startErr = errors.New("start failed")
+			}
+			if err := worker.Reconcile(context.Background()); err == nil {
+				t.Fatal("expected lifecycle and confirmation errors")
+			}
+			key := assignmentKey("assignment-a", 3)
+			if pending := worker.processes[key]; pending == nil || !pending.stopped || pending.handle.ID != "" {
+				t.Fatalf("failed confirmation was not retained: %#v", pending)
+			}
+			if err := worker.Reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if control.stopped != 2 || len(worker.processes) != 0 || runtime.stopCalls != 0 {
+				t.Fatalf("confirmation retry state: confirmations=%d processes=%d stop calls=%d", control.stopped, len(worker.processes), runtime.stopCalls)
+			}
+			if stage == "prepare" && control.acknowledge != 0 || stage == "ack" && runtime.startCalls() != 0 {
+				t.Fatalf("failure crossed lifecycle boundary: stage=%s ack=%d runtime=%v", stage, control.acknowledge, runtime.order)
+			}
+		})
+	}
+}
+
+func TestAssignmentWorkerRetriesRemoteStoppedConfirmation(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	control.items[0].Assignment.StopRequestedAt = &now
+	control.stopErrs = 1
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected remote stop confirmation error")
+	}
+	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 || len(worker.processes) != 1 || !worker.processes[assignmentKey("assignment-a", 3)].stopped {
+		t.Fatalf("local stopped state not retained: stops=%d cleanup=%d processes=%#v", runtime.stopCalls, runtime.cleanupCall, worker.processes)
+	}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.stopCalls != 1 || control.stopped != 2 || len(worker.processes) != 0 {
+		t.Fatalf("confirmation retry did not complete: stops=%d remote=%d processes=%d", runtime.stopCalls, control.stopped, len(worker.processes))
+	}
+}
+
+func TestAssignmentWorkerRenewsAndStopsOnRenewalFailure(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	worker.processes[assignmentKey("assignment-a", 3)].lastRenewal = time.Now().Add(-assignmentRenewalInterval - time.Second)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if control.renewed != 1 || runtime.stopCalls != 0 {
+		t.Fatalf("active lease renewal: renewed=%d stopped=%d", control.renewed, runtime.stopCalls)
+	}
+	worker.processes[assignmentKey("assignment-a", 3)].lastRenewal = time.Now().Add(-assignmentRenewalInterval - time.Second)
+	control.renewErr = errors.New("lease renewal failed")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected renewal error")
+	}
+	if runtime.stopCalls != 1 || control.stopped != 1 {
+		t.Fatalf("renewal failure did not stop/confirm: stops=%d confirmations=%d", runtime.stopCalls, control.stopped)
+	}
+}
+
+func TestAssignmentWorkerStopsAtLocalLeaseExpiryWhenPollFails(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key := assignmentKey("assignment-a", 3)
+	worker.processes[key].leaseExpires = time.Now().Add(-time.Second)
+	control.listErr = errors.New("control plane unavailable")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected list failure")
+	}
+	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 || control.stopped != 1 || len(worker.processes) != 0 {
+		t.Fatalf("expired process survived failed poll: stops=%d cleanup=%d stopped=%d processes=%d", runtime.stopCalls, runtime.cleanupCall, control.stopped, len(worker.processes))
+	}
+}
+
+func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentAcknowledged
+	runtime.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch},
+		Handle: native.Handle{ID: "recovered"}, Status: native.ProcessStatus{State: native.ProcessRunning},
+	}}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.order) != 0 || runtime.stopCalls != 0 || control.stopped != 0 || worker.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)] == nil || worker.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)].leaseExpires.IsZero() {
+		t.Fatalf("valid recovered assignment was not adopted: order=%v stops=%d confirmations=%d processes=%#v", runtime.order, runtime.stopCalls, control.stopped, worker.processes)
+	}
+
+	worker3, control3, runtime3, assignment3 := workerFixture(t)
+	control3.items[0].Assignment.State = state.AssignmentAcknowledged
+	control3.items[0].Assignment.LeaseExpiresAt = time.Now().Add(-time.Second)
+	runtime3.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: assignment3.AtomID, Generation: assignment3.Generation, Replica: assignment3.Replica, AssignmentID: assignment3.ID, FencingEpoch: assignment3.FencingEpoch},
+		Handle: native.Handle{ID: "expired-recovered"}, Status: native.ProcessStatus{State: native.ProcessRunning},
+	}}
+	if err := worker3.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime3.stopCalls != 1 || control3.stopped != 1 || len(worker3.processes) != 0 {
+		t.Fatalf("expired recovered process was not stopped: stops=%d confirmations=%d processes=%#v", runtime3.stopCalls, control3.stopped, worker3.processes)
+	}
+
+	worker4, control4, runtime4, assignment4 := workerFixture(t)
+	runtime4.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: assignment4.AtomID, Generation: assignment4.Generation, Replica: assignment4.Replica, AssignmentID: assignment4.ID, FencingEpoch: assignment4.FencingEpoch},
+		Handle: native.Handle{ID: "partition-recovered"}, Status: native.ProcessStatus{State: native.ProcessRunning},
+	}}
+	control4.listErr = errors.New("control plane unavailable")
+	if err := worker4.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected assignment poll error")
+	}
+	if runtime4.stopCalls != 1 || runtime4.cleanupCall != 1 || control4.stopped != 1 || len(worker4.processes) != 0 {
+		t.Fatalf("recovered process survived unavailable control plane: stops=%d cleanup=%d confirmations=%d processes=%#v", runtime4.stopCalls, runtime4.cleanupCall, control4.stopped, worker4.processes)
+	}
+
+	worker2, control2, runtime2, assignment2 := workerFixture(t)
+	runtime2.recovered = []native.RecoveredProcess{{
+		Owner:   native.WorkloadIdentity{AtomID: assignment2.AtomID, Generation: assignment2.Generation, Replica: assignment2.Replica, AssignmentID: assignment2.ID, FencingEpoch: assignment2.FencingEpoch},
+		Unknown: "cannot verify identity",
+	}}
+	if err := worker2.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime2.order) != 0 || control2.acknowledge != 0 || len(worker2.blocked) != 1 {
+		t.Fatalf("unknown recovered identity was executed: runtime=%v ACK=%d blocked=%v", runtime2.order, control2.acknowledge, worker2.blocked)
+	}
+}
+
+func TestAssignmentWorkerStopAllPreventsFutureStarts(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.StopAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.stopCalls != 1 || control.stopped != 1 || len(worker.processes) != 0 {
+		t.Fatalf("StopAll did not stop and confirm: stops=%d confirmations=%d processes=%d", runtime.stopCalls, control.stopped, len(worker.processes))
+	}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.order) != 2 {
+		t.Fatalf("worker launched after StopAll: %v", runtime.order)
+	}
+}

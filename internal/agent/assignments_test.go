@@ -14,17 +14,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/state"
 )
 
 type assignmentRecorder struct {
-	node                                                        state.NodeRecord
-	assignments                                                 []state.AssignmentRecord
-	getNodeCalls, listCalls, ackCalls, renewCalls, stoppedCalls int
-	nodeID, fingerprint, assignmentID                           string
-	epoch                                                       int64
-	renewFor                                                    time.Duration
-	err, getErr                                                 error
+	node                                                                      state.NodeRecord
+	atom                                                                      domain.Atom
+	assignments                                                               []state.AssignmentRecord
+	getNodeCalls, getAtomCalls, listCalls, ackCalls, renewCalls, stoppedCalls int
+	nodeID, fingerprint, assignmentID                                         string
+	epoch                                                                     int64
+	renewFor                                                                  time.Duration
+	err, getErr, getAtomErr                                                   error
 }
 
 func (s *assignmentRecorder) RecordNodeHeartbeat(context.Context, string, string, state.NodeHeartbeat) (state.EnrolledNode, error) {
@@ -39,6 +41,16 @@ func (s *assignmentRecorder) GetNode(_ context.Context, id string) (state.NodeRe
 		return state.NodeRecord{}, state.ErrNotFound
 	}
 	return s.node, nil
+}
+func (s *assignmentRecorder) GetAtom(_ context.Context, id string) (domain.Atom, error) {
+	s.getAtomCalls++
+	if s.getAtomErr != nil {
+		return domain.Atom{}, s.getAtomErr
+	}
+	if id != s.atom.Metadata.ID {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	return s.atom, nil
 }
 func (s *assignmentRecorder) ListAssignmentsForNode(_ context.Context, id string, limit, offset int) ([]state.AssignmentRecord, error) {
 	s.listCalls++
@@ -77,7 +89,11 @@ func assignmentRequest(t *testing.T, cert *x509.Certificate, method, path, body 
 }
 func assignmentStoreFor(cert *x509.Certificate) *assignmentRecorder {
 	fp := sha256.Sum256(cert.Raw)
-	return &assignmentRecorder{node: state.NodeRecord{ID: "node-a", CertificateFingerprint: hex.EncodeToString(fp[:]), Status: state.NodeStatusApproved}, assignments: []state.AssignmentRecord{{ID: "assignment-a", NodeID: "node-a", FencingEpoch: 4, State: state.AssignmentProposed}}}
+	return &assignmentRecorder{
+		node:        state.NodeRecord{ID: "node-a", CertificateFingerprint: hex.EncodeToString(fp[:]), Status: state.NodeStatusApproved},
+		atom:        domain.Atom{Metadata: domain.ObjectMeta{ID: "atom-a", Generation: 3}, Spec: domain.AtomSpec{Name: "demo", Runtime: domain.RuntimeNative, Artifact: "/opt/demo"}},
+		assignments: []state.AssignmentRecord{{ID: "assignment-a", AtomID: "atom-a", Generation: 3, NodeID: "node-a", FencingEpoch: 4, State: state.AssignmentProposed}},
+	}
 }
 
 func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
@@ -114,6 +130,32 @@ func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
 				t.Fatal("listed assignments for unauthorized node")
 			}
 		})
+	}
+}
+
+func TestAssignmentListIncludesSpecOnlyForMatchingGeneration(t *testing.T) {
+	cert := certificate(t)
+	store := assignmentStoreFor(cert)
+	store.assignments = append(store.assignments, state.AssignmentRecord{
+		ID: "assignment-stale", AtomID: "atom-a", Generation: 2, NodeID: "node-a", FencingEpoch: 1, State: state.AssignmentUnknown,
+	})
+	rr := httptest.NewRecorder()
+	NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "GET", "/v1/agent/assignments?node_id=node-a", "", true))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var got []AssignmentEnvelope
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode envelopes: %v", err)
+	}
+	if len(got) != 2 || got[0].Assignment.ID != "assignment-a" || got[0].Spec == nil || got[0].Spec.Name != "demo" {
+		t.Fatalf("matching generation envelope=%#v", got)
+	}
+	if got[1].Assignment.ID != "assignment-stale" || got[1].Spec != nil {
+		t.Fatalf("stale generation envelope=%#v", got[1])
+	}
+	if store.getAtomCalls != 2 {
+		t.Fatalf("GetAtom calls=%d want 2", store.getAtomCalls)
 	}
 }
 func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {

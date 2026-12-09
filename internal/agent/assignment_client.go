@@ -9,14 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-
-	"github.com/k18labs/atomik/internal/state"
 )
 
 const maxAssignmentResponse = 64 << 20
 
 // ListAssignments returns unresolved assignments for the authenticated node.
-func (c *Client) ListAssignments(ctx context.Context, nodeID string) ([]state.AssignmentRecord, error) {
+func (c *Client) ListAssignments(ctx context.Context, nodeID string) ([]AssignmentEnvelope, error) {
 	if err := c.validateNodeID(nodeID); err != nil {
 		return nil, err
 	}
@@ -38,7 +36,7 @@ func (c *Client) ListAssignments(ctx context.Context, nodeID string) ([]state.As
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	var items []state.AssignmentRecord
+	var items []AssignmentEnvelope
 	if err := dec.Decode(&items); err != nil {
 		return nil, errors.New("invalid agent assignment response")
 	}

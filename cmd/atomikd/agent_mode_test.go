@@ -1,9 +1,53 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func TestResolveAgentDataDirCreatesNodeScopedPrivateDirectory(t *testing.T) {
+	base := t.TempDir()
+	path, err := resolveAgentDataDir(filepath.Join(base, "state"), "node-a")
+	if err != nil {
+		t.Fatalf("resolveAgentDataDir(): %v", err)
+	}
+	if path != filepath.Join(base, "state") {
+		t.Fatalf("agent data path=%q", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("agent data permissions=%04o", info.Mode().Perm())
+	}
+}
+
+func TestResolveAgentDataDirRejectsSharedExistingDirectoryWithoutChangingIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows permissions are controlled by ACLs")
+	}
+	path := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveAgentDataDir(path, "node-a"); err == nil {
+		t.Fatal("resolveAgentDataDir() accepted a shared directory")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("existing directory permissions changed to %04o", info.Mode().Perm())
+	}
+}
 
 func TestBuildLocalAgentHeartbeatReportsOnlyDetectedNativeCapacity(t *testing.T) {
 	heartbeat, err := buildLocalAgentHeartbeat("linux", "arm64", 4, []byte("MemTotal: 2097152 kB\nMemAvailable: 1048576 kB\n"), "zone-a")

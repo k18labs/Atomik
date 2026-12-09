@@ -18,6 +18,25 @@ import (
 
 var ErrRecoveryUnsupported = errors.New("verified process adoption is unsupported on this platform")
 
+func validateWorkloadAssignmentIdentity(owner WorkloadIdentity) error {
+	if owner.AssignmentID == "" && owner.FencingEpoch == 0 {
+		return nil
+	}
+	if owner.AssignmentID == "" || owner.FencingEpoch <= 0 || owner.AtomID == "" || owner.Generation <= 0 || owner.Replica < 0 {
+		return errors.New("assignment ID, positive fencing epoch, and valid workload identity are required together")
+	}
+	if len(owner.AssignmentID) > 128 {
+		return errors.New("assignment ID is invalid")
+	}
+	for i, c := range owner.AssignmentID {
+		valid := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || (i > 0 && (c == '.' || c == '_' || c == '-'))
+		if !valid {
+			return errors.New("assignment ID is invalid")
+		}
+	}
+	return nil
+}
+
 // Recover verifies durable process identities and adopts only exact matches.
 // An unknown record is returned to the controller and is never treated as an
 // exited workload that can safely be restarted.
@@ -196,6 +215,9 @@ func (r *Runtime) loadRecoveryLocked() error {
 		}
 		if entry.Owner.AtomID == "" || entry.Owner.Generation <= 0 || entry.Owner.Replica < 0 {
 			return errors.New("process recovery record has invalid workload identity")
+		}
+		if err := validateWorkloadAssignmentIdentity(entry.Owner); err != nil {
+			return fmt.Errorf("process recovery record has invalid assignment identity: %w", err)
 		}
 		if _, exists := r.recovery[entry.HandleID]; exists {
 			return errors.New("duplicate handle in process recovery registry")
