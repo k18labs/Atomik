@@ -175,13 +175,30 @@ type Condition struct {
 }
 
 type AtomStatus struct {
-	ObservedGeneration int64       `json:"observed_generation"`
-	Phase              Phase       `json:"phase"`
-	Conditions         []Condition `json:"conditions,omitempty"`
-	ReadyReplicas      int         `json:"ready_replicas"`
-	DesiredReplicas    int         `json:"desired_replicas"`
-	Reason             string      `json:"reason,omitempty"`
-	LastTransitionTime time.Time   `json:"last_transition_time"`
+	ObservedGeneration int64          `json:"observed_generation"`
+	Phase              Phase          `json:"phase"`
+	Conditions         []Condition    `json:"conditions,omitempty"`
+	ReadyReplicas      int            `json:"ready_replicas"`
+	DesiredReplicas    int            `json:"desired_replicas"`
+	Reason             string         `json:"reason,omitempty"`
+	LastTransitionTime time.Time      `json:"last_transition_time"`
+	Rollout            *RolloutStatus `json:"rollout,omitempty"`
+}
+
+// RolloutStatus is the durable, user-visible progress of a staged revision
+// change. It is stored with AtomStatus so progress survives daemon restarts.
+// The controller must not report completion until every desired replica for
+// TargetGeneration is ready and old-generation replicas are confirmed stopped.
+type RolloutStatus struct {
+	PreviousGeneration int64     `json:"previous_generation"`
+	TargetGeneration   int64     `json:"target_generation"`
+	DesiredReplicas    int       `json:"desired_replicas"`
+	UpdatedReplicas    int       `json:"updated_replicas"`
+	ReadyReplicas      int       `json:"ready_replicas"`
+	OldReplicas        int       `json:"old_replicas"`
+	Phase              string    `json:"phase"`
+	Reason             string    `json:"reason,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 type Atom struct {

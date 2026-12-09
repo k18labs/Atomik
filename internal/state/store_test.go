@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
 )
@@ -119,6 +120,49 @@ func TestCreatePersistsAcrossReopenAndRevisionsAreImmutable(t *testing.T) {
 	}
 	if len(revisions) != 2 {
 		t.Fatalf("got %d revisions, want 2", len(revisions))
+	}
+}
+
+func TestRolloutStatusPersistsAcrossStoreRestart(t *testing.T) {
+	ctx := context.Background()
+	store, path := openTestStore(t)
+	atom, err := store.CreateAtom(ctx, testAtom("rolling-backend"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedAt := time.Now().UTC().Truncate(time.Microsecond)
+	status := atom.Status
+	status.Rollout = &domain.RolloutStatus{
+		PreviousGeneration: 1,
+		TargetGeneration:   2,
+		DesiredReplicas:    3,
+		UpdatedReplicas:    1,
+		ReadyReplicas:      1,
+		OldReplicas:        2,
+		Phase:              "Progressing",
+		Reason:             "WaitingForReadiness",
+		UpdatedAt:          updatedAt,
+	}
+	if _, err := store.UpdateStatus(ctx, atom.Metadata.ID, atom.Metadata.ResourceVersion, status); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	loaded, err := reopened.GetAtom(ctx, atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status.Rollout == nil {
+		t.Fatal("rollout status was lost after reopening the store")
+	}
+	if got := *loaded.Status.Rollout; got.PreviousGeneration != 1 || got.TargetGeneration != 2 || got.DesiredReplicas != 3 || got.UpdatedReplicas != 1 || got.ReadyReplicas != 1 || got.OldReplicas != 2 || got.Phase != "Progressing" || got.Reason != "WaitingForReadiness" || !got.UpdatedAt.Equal(updatedAt) {
+		t.Fatalf("persisted rollout status mismatch: %#v", got)
 	}
 }
 
