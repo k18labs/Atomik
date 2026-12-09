@@ -112,3 +112,16 @@ under emulation only; it is not native ARM64 performance evidence, and its
 latencies and memory use must not be compared with native AMD64 results as
 architecture overhead. A native Linux ARM64 host is still required to close
 the ARM64 measurement gap.
+
+Five 100-sample lifecycle reports from commit `97806e1` include p99 values and
+are recorded as `linux-amd64-docker-desktop-97806e11a31491194ff38f6f484f68bf3601dbc1-native-lifecycle-run1.json`
+through the corresponding `run5.json`. On the same Docker Desktop Linux VM,
+the median per-run durable start p50 was 4.45 ms (range 4.34–4.49 ms), p95 was
+6.04 ms (4.83–8.72 ms), and p99 was 8.49 ms (6.95–12.10 ms). Stop and cleanup
+p50 was 2.32 ms (2.29–2.36 ms), p95 was 3.13 ms (2.55–4.82 ms), and p99 was
+5.18 ms (3.58–7.38 ms). The one-time observed RSS p50 median was 1,708,032
+bytes (1,699,840–1,712,128), p95 was 1,794,048 bytes (1,794,048–1,798,144),
+and p99 was 1,802,240 bytes (1,798,144–1,802,240). These are per-run
+percentiles summarized across five reports; RSS remains a single sample per
+process, not peak RSS. Background load and the small `/bin/sleep` fixture limit
+their use to preliminary measurements, not capacity claims.

@@ -1,0 +1,20 @@
+{
+  "measured_at_utc": "2026-12-09T15:04:26Z",
+  "source_revision": "97806e11a31491194ff38f6f484f68bf3601dbc1",
+  "hardware": "Docker Desktop Linux VM; AMD Ryzen 7 7800X3D host; 32 GiB reported memory; 8 CPUs",
+  "executable": "/bin/sleep",
+  "go_version": "go1.27.4",
+  "os": "linux",
+  "architecture": "amd64",
+  "cpu_count": 8,
+  "samples": 100,
+  "durable_start_p50_ms": 4.486588,
+  "durable_start_p95_ms": 8.723551,
+  "durable_start_p99_ms": 12.09914,
+  "stop_cleanup_p50_ms": 2.362368,
+  "stop_cleanup_p95_ms": 3.590992,
+  "stop_cleanup_p99_ms": 5.986553,
+  "observed_workload_rss_p50_bytes": 1712128,
+  "observed_workload_rss_p95_bytes": 1794048,
+  "observed_workload_rss_p99_bytes": 1798144
+}
