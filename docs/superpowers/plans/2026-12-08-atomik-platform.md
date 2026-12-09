@@ -87,6 +87,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [ ] Audit scheduler placement and distributed agent policy decisions.
 - [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a heartbeat-only Linux agent command; assignment execution is not enabled.
 - [x] Record administrator-attributed node enrollment and revocation in an append-only audit log, atomically with each change.
+- [ ] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, and fail-closed unknown state; assignment proposals are not execution.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.

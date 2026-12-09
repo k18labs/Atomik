@@ -25,6 +25,24 @@ type Store interface {
 // NewHandler serves the agent heartbeat protocol. The containing HTTP server
 // must use TLS with client certificate verification enabled.
 func NewHandler(store Store) http.Handler {
+	var assignments http.Handler
+	if assignmentStore, ok := store.(AssignmentStore); ok {
+		assignments = NewAssignmentHandler(assignmentStore)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/assignments" || strings.HasPrefix(r.URL.Path, "/v1/agent/assignments/") {
+			if assignments == nil {
+				http.Error(w, "assignment protocol unavailable", http.StatusNotImplemented)
+				return
+			}
+			assignments.ServeHTTP(w, r)
+			return
+		}
+		newHeartbeatHandler(store).ServeHTTP(w, r)
+	})
+}
+
+func newHeartbeatHandler(store Store) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/agent/heartbeat" {
 			http.NotFound(w, r)

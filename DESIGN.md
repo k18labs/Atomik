@@ -215,6 +215,11 @@ atomik doctor
 |---|---|---|
 | GET | /v1/nodes | List authorized nodes |
 | GET | /v1/node-audit | List administrator node enrollment and revocation events |
+| POST | /v1/assignments | Plan and transactionally reserve a complete workload generation |
+| GET | /v1/assignments?atom_id={id} | List the workload's assignment and fencing history |
+| GET | /v1/assignment-events?assignment_id={id} | List administrator and node assignment transition events |
+| POST | /v1/assignments/{id}/cancel | Cancel an unacknowledged proposal |
+| POST | /v1/assignments/{id}/unknown | Record admin-observed execution uncertainty |
 | GET | /v1/atoms | List workloads and status |
 | POST | /v1/deployments | Submit desired revision |
 | GET | /v1/deployments/{id} | Inspect rollout |

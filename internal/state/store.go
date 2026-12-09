@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 6
+const schemaVersion = 7
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -253,6 +253,45 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("create node admin audit schema: %w", err)
+				}
+			}
+		}
+		if current < 7 {
+			for _, q := range []string{
+				`CREATE TABLE IF NOT EXISTS assignments (
+					id TEXT PRIMARY KEY,
+					atom_id TEXT NOT NULL REFERENCES atoms(id) ON DELETE RESTRICT,
+					replica_index INTEGER NOT NULL CHECK (replica_index >= 0),
+					fencing_epoch INTEGER NOT NULL CHECK (fencing_epoch > 0),
+					generation INTEGER NOT NULL CHECK (generation > 0),
+					target_node_id TEXT NOT NULL REFERENCES enrolled_nodes(id) ON DELETE RESTRICT,
+					reserved_cpu_milli INTEGER NOT NULL CHECK (reserved_cpu_milli >= 0),
+					reserved_memory_bytes INTEGER NOT NULL CHECK (reserved_memory_bytes >= 0),
+					reserved_pids INTEGER NOT NULL CHECK (reserved_pids >= 0),
+					state TEXT NOT NULL CHECK (state IN ('proposed','acknowledged','unknown','stopped')),
+					lease_expires_at TEXT NOT NULL,
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					UNIQUE(atom_id, replica_index, fencing_epoch)
+				)`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS assignments_one_unresolved_replica ON assignments(atom_id,replica_index) WHERE state != 'stopped'`,
+				`CREATE INDEX IF NOT EXISTS assignments_node_state ON assignments(target_node_id,state)`,
+				`CREATE INDEX IF NOT EXISTS assignments_atom_replica_epoch ON assignments(atom_id,replica_index,fencing_epoch DESC)`,
+				`CREATE TABLE IF NOT EXISTS assignment_events (
+					sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE RESTRICT,
+					occurred_at TEXT NOT NULL,
+					actor_id TEXT NOT NULL CHECK (length(actor_id) BETWEEN 1 AND 160),
+					event TEXT NOT NULL CHECK (event IN ('proposed','acknowledged','lease_renewed','unknown','stopped','cancelled')),
+					lease_expires_at TEXT NOT NULL DEFAULT ''
+				)`,
+				`CREATE INDEX IF NOT EXISTS assignment_events_sequence ON assignment_events(sequence DESC)`,
+				`CREATE TRIGGER IF NOT EXISTS assignment_events_no_update BEFORE UPDATE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+				`CREATE TRIGGER IF NOT EXISTS assignment_events_no_delete BEFORE DELETE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("create assignment schema: %w", err)
 				}
 			}
 		}

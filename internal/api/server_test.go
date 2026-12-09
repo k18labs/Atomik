@@ -21,14 +21,16 @@ import (
 )
 
 type fakeStore struct {
-	atoms      map[string]domain.Atom
-	revisions  map[string][]domain.Revision
-	audit      []state.AuditEvent
-	policy     []state.PolicyDecision
-	nodes      map[string]state.EnrolledNode
-	nodeEvents []state.NodeAdminEvent
-	nextID     int
-	pingErr    error
+	atoms            map[string]domain.Atom
+	revisions        map[string][]domain.Revision
+	audit            []state.AuditEvent
+	policy           []state.PolicyDecision
+	nodes            map[string]state.EnrolledNode
+	nodeEvents       []state.NodeAdminEvent
+	assignments      []state.AssignmentRecord
+	assignmentEvents []state.AssignmentEvent
+	nextID           int
+	pingErr          error
 }
 
 func newFakeStore() *fakeStore {
@@ -261,6 +263,131 @@ func (f *fakeStore) RecordNodeHeartbeat(_ context.Context, id, fingerprint strin
 	node.LastHeartbeat, node.Heartbeat = time.Now().UTC(), &heartbeat
 	f.nodes[id] = node
 	return node, nil
+}
+
+func (f *fakeStore) CreateAssignmentSet(_ context.Context, actorID, atomID string, generation int64, placements []state.AssignmentPlacement, maxHeartbeatAge, leaseDuration time.Duration) ([]state.AssignmentRecord, error) {
+	atom, ok := f.atoms[atomID]
+	if !ok {
+		return nil, state.ErrNotFound
+	}
+	if atom.Metadata.Generation != generation {
+		return nil, state.ErrConflict
+	}
+	if len(placements) != atom.Spec.Replicas {
+		return nil, state.ErrInvalid
+	}
+	now := time.Now().UTC()
+	items := make([]state.AssignmentRecord, 0, len(placements))
+	for _, placement := range placements {
+		for _, old := range f.assignments {
+			if old.AtomID == atomID && old.Replica == placement.Replica && old.State != state.AssignmentStopped {
+				return nil, state.ErrConflict
+			}
+		}
+		epoch := int64(1)
+		for _, old := range f.assignments {
+			if old.AtomID == atomID && old.Replica == placement.Replica && old.FencingEpoch >= epoch {
+				epoch = old.FencingEpoch + 1
+			}
+		}
+		item := state.AssignmentRecord{ID: fmt.Sprintf("assignment-%s-%d", atomID, placement.Replica), AtomID: atomID, Replica: placement.Replica, FencingEpoch: epoch, Generation: generation, NodeID: placement.NodeID, Reserved: atom.Spec.Resources.SchedulingReservation(), State: state.AssignmentProposed, LeaseExpiresAt: now.Add(leaseDuration), CreatedAt: now, UpdatedAt: now}
+		f.assignments = append(f.assignments, item)
+		f.assignmentEvents = append(f.assignmentEvents, state.AssignmentEvent{ID: fmt.Sprintf("event-%s-%d", atomID, placement.Replica), AssignmentID: item.ID, OccurredAt: now, ActorID: actorID, Event: "proposed", LeaseExpiresAt: item.LeaseExpiresAt})
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (f *fakeStore) GetAssignment(_ context.Context, id string) (state.AssignmentRecord, error) {
+	for _, item := range f.assignments {
+		if item.ID == id {
+			return item, nil
+		}
+	}
+	return state.AssignmentRecord{}, state.ErrNotFound
+}
+
+func (f *fakeStore) CancelProposedAssignment(_ context.Context, actorID, id string, epoch int64) (state.AssignmentRecord, error) {
+	for i := range f.assignments {
+		item := &f.assignments[i]
+		if item.ID != id {
+			continue
+		}
+		if item.FencingEpoch != epoch || item.State != state.AssignmentProposed {
+			return state.AssignmentRecord{}, state.ErrConflict
+		}
+		item.State, item.UpdatedAt = state.AssignmentStopped, time.Now().UTC()
+		f.assignmentEvents = append(f.assignmentEvents, state.AssignmentEvent{ID: fmt.Sprintf("cancel-%s", id), AssignmentID: id, OccurredAt: item.UpdatedAt, ActorID: actorID, Event: "cancelled"})
+		return *item, nil
+	}
+	return state.AssignmentRecord{}, state.ErrNotFound
+}
+
+func (f *fakeStore) MarkAssignmentUnknown(_ context.Context, actorID, id string, epoch int64) (state.AssignmentRecord, error) {
+	for i := range f.assignments {
+		item := &f.assignments[i]
+		if item.ID != id {
+			continue
+		}
+		if item.FencingEpoch != epoch {
+			return state.AssignmentRecord{}, state.ErrConflict
+		}
+		item.State, item.UpdatedAt = state.AssignmentUnknown, time.Now().UTC()
+		f.assignmentEvents = append(f.assignmentEvents, state.AssignmentEvent{ID: fmt.Sprintf("unknown-%s", id), AssignmentID: id, OccurredAt: item.UpdatedAt, ActorID: actorID, Event: "unknown"})
+		return *item, nil
+	}
+	return state.AssignmentRecord{}, state.ErrNotFound
+}
+
+func (f *fakeStore) ListAssignmentEvents(_ context.Context, id string, limit, offset int) ([]state.AssignmentEvent, error) {
+	var items []state.AssignmentEvent
+	for _, event := range f.assignmentEvents {
+		if event.AssignmentID == id {
+			items = append(items, event)
+		}
+	}
+	if offset >= len(items) {
+		return []state.AssignmentEvent{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return append([]state.AssignmentEvent(nil), items[offset:end]...), nil
+}
+
+func (f *fakeStore) ListAssignments(_ context.Context, atomID string, limit, offset int) ([]state.AssignmentRecord, error) {
+	var items []state.AssignmentRecord
+	for _, item := range f.assignments {
+		if item.AtomID == atomID {
+			items = append(items, item)
+		}
+	}
+	if offset >= len(items) {
+		return []state.AssignmentRecord{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return append([]state.AssignmentRecord(nil), items[offset:end]...), nil
+}
+
+func (f *fakeStore) ListAssignmentsForNode(_ context.Context, nodeID string, limit, offset int) ([]state.AssignmentRecord, error) {
+	var items []state.AssignmentRecord
+	for _, item := range f.assignments {
+		if item.NodeID == nodeID && item.State != state.AssignmentStopped {
+			items = append(items, item)
+		}
+	}
+	if offset >= len(items) {
+		return []state.AssignmentRecord{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return append([]state.AssignmentRecord(nil), items[offset:end]...), nil
 }
 
 func (f *fakeStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
@@ -544,6 +671,66 @@ func TestNodeEnrollmentIsAdminOnlyAndCertificateFingerprintsStayPrivate(t *testi
 	viewerEvents := request(viewerServer, http.MethodGet, "/v1/node-audit", viewerToken, "")
 	if viewerEvents.Code != http.StatusForbidden {
 		t.Fatalf("viewer node audit status=%d", viewerEvents.Code)
+	}
+}
+
+func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testing.T) {
+	server, token, store := newTestServer(t, auth.RoleAdmin, "")
+	atom, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "api"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := strings.Repeat("c", 64)
+	if _, err := store.RegisterNode(context.Background(), state.NodeRegistration{ID: "edge-a", CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := state.NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: state.NodeCapacity{CPUMilli: 2000, MemoryBytes: 2 << 30, PIDs: 128}, Runtimes: []string{"native"}, Capabilities: state.NodeCapabilities{Isolation: []string{"trusted"}}}
+	if _, err := store.RecordNodeHeartbeat(context.Background(), "edge-a", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"atom_id":%q,"expected_generation":%d}`, atom.Metadata.ID, atom.Metadata.Generation)
+	created := request(server, http.MethodPost, "/v1/assignments", token, body)
+	if created.Code != http.StatusCreated || !strings.Contains(created.Body.String(), `"node_id":"edge-a"`) || !strings.Contains(created.Body.String(), `"fencing_epoch":1`) {
+		t.Fatalf("assignment creation status=%d body=%s", created.Code, created.Body.String())
+	}
+	listed := request(server, http.MethodGet, "/v1/assignments?atom_id="+atom.Metadata.ID, token, "")
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"state":"proposed"`) {
+		t.Fatalf("assignment list status=%d body=%s", listed.Code, listed.Body.String())
+	}
+	events := request(server, http.MethodGet, "/v1/assignment-events?assignment_id="+store.assignments[0].ID, token, "")
+	if events.Code != http.StatusOK || !strings.Contains(events.Body.String(), `"event":"proposed"`) || !strings.Contains(events.Body.String(), `"actor_id":"id_`) {
+		t.Fatalf("assignment events status=%d body=%s", events.Code, events.Body.String())
+	}
+	duplicate := request(server, http.MethodPost, "/v1/assignments", token, body)
+	if duplicate.Code != http.StatusOK || !strings.Contains(duplicate.Body.String(), `"idempotent":true`) {
+		t.Fatalf("duplicate assignment status=%d body=%s", duplicate.Code, duplicate.Body.String())
+	}
+	cancelBody := fmt.Sprintf(`{"fencing_epoch":%d}`, store.assignments[0].FencingEpoch)
+	cancelled := request(server, http.MethodPost, "/v1/assignments/"+store.assignments[0].ID+"/cancel", token, cancelBody)
+	if cancelled.Code != http.StatusOK || !strings.Contains(cancelled.Body.String(), `"state":"stopped"`) {
+		t.Fatalf("cancel proposal status=%d body=%s", cancelled.Code, cancelled.Body.String())
+	}
+
+	staleServer, staleToken, staleStore := newTestServer(t, auth.RoleAdmin, "")
+	staleAtom, err := staleStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "stale"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staleStore.RegisterNode(context.Background(), state.NodeRegistration{ID: "edge-old", CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staleStore.RecordNodeHeartbeat(context.Background(), "edge-old", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	staleStore.nodes["edge-old"] = func() state.NodeRecord {
+		n := staleStore.nodes["edge-old"]
+		n.LastHeartbeat = time.Now().Add(-time.Minute)
+		return n
+	}()
+	staleBody := fmt.Sprintf(`{"atom_id":%q,"expected_generation":%d}`, staleAtom.Metadata.ID, staleAtom.Metadata.Generation)
+	response := request(staleServer, http.MethodPost, "/v1/assignments", staleToken, staleBody)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "node_not_ready") {
+		t.Fatalf("stale node assignment status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 
@@ -1100,6 +1287,9 @@ func TestCapabilitiesDoNotClaimUnavailableResourceEnforcement(t *testing.T) {
 	if !result.Features["audit_log"] || !result.Features["prometheus_metrics"] || !result.Features["readiness"] ||
 		!result.Features["reconciliation_metrics"] || !result.Features["scheduling_metrics"] || !result.Features["policy_audit"] {
 		t.Fatalf("implemented observability features are missing from capabilities: %s", w.Body.String())
+	}
+	if !result.Features["durable_assignments"] || result.Features["distributed_agents"] {
+		t.Fatalf("durable assignment storage must be reported separately from distributed execution: %s", w.Body.String())
 	}
 	if _, ok := nativeCaps["health_checks"]; !ok {
 		t.Fatalf("native health check kinds are missing from capabilities: %s", w.Body.String())

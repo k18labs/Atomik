@@ -15,10 +15,12 @@ import (
 // BackupInfo describes the compatible schema and retained durable records in
 // a SQLite backup. Credentials are stored separately from this database.
 type BackupInfo struct {
-	SchemaVersion int
-	AtomCount     int64
-	RevisionCount int64
-	NodeCount     int64
+	SchemaVersion        int
+	AtomCount            int64
+	RevisionCount        int64
+	NodeCount            int64
+	AssignmentCount      int64
+	AssignmentEventCount int64
 }
 
 // Backup creates a consistent SQLite snapshot at destination without closing
@@ -194,6 +196,30 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 			if count != 1 {
 				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
 			}
+		}
+	}
+	if result.SchemaVersion >= 7 {
+		for _, name := range []string{"assignments", "assignments_one_unresolved_replica", "assignments_node_state", "assignments_atom_replica_epoch", "assignment_events", "assignment_events_sequence", "assignment_events_no_update", "assignment_events_no_delete"} {
+			objectType := "table"
+			switch name {
+			case "assignments_one_unresolved_replica", "assignments_node_state", "assignments_atom_replica_epoch", "assignment_events_sequence":
+				objectType = "index"
+			case "assignment_events_no_update", "assignment_events_no_delete":
+				objectType = "trigger"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup assignment schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assignments`).Scan(&result.AssignmentCount); err != nil {
+			return result, fmt.Errorf("count backup assignments: %w", err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assignment_events`).Scan(&result.AssignmentEventCount); err != nil {
+			return result, fmt.Errorf("count backup assignment events: %w", err)
 		}
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {

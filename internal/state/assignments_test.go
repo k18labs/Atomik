@@ -1,0 +1,252 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/domain"
+)
+
+func assignmentNode(t *testing.T, s *Store, id string, cpu, memory, pids int64) {
+	t.Helper()
+	fingerprint := testFingerprint
+	if id != "node-a" {
+		fingerprint = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	}
+	if _, err := s.RegisterNode(context.Background(), NodeRegistration{ID: id, CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	hb := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: cpu, MemoryBytes: memory, PIDs: pids}, Runtimes: []string{"native"}}
+	if _, err := s.RecordNodeHeartbeat(context.Background(), id, fingerprint, hb); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assignmentSpec(replicas int, cpu, memory, pids int64) domain.Atom {
+	a := testAtom("assignment")
+	a.Spec.Replicas = replicas
+	a.Spec.Resources = domain.ResourceRequest{CPUMilli: cpu, MemoryBytes: memory, PIDs: pids}
+	return a
+}
+
+func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	a, err := s.CreateAtom(ctx, assignmentSpec(2, 250, 256<<20, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	placements := []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}, {Replica: 1, NodeID: "node-a"}}
+	created, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, placements, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatalf("CreateAssignmentSet(): %v", err)
+	}
+	if len(created) != 2 || created[0].FencingEpoch != 1 || created[1].FencingEpoch != 1 || created[0].Reserved.CPUMilli != 250 {
+		t.Fatalf("unexpected assignment set: %#v", created)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation+1, placements, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale generation error=%v", err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, placements[:1], time.Minute, time.Minute); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("incomplete placement error=%v", err)
+	}
+	all, err := s.ListAssignments(ctx, a.Metadata.ID, 20, 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("failed placement partially mutated assignments: count=%d err=%v", len(all), err)
+	}
+}
+
+func TestAssignmentCapacityReservationsAreSerialized(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 150, 1<<20, 100)
+	a1, err := s.CreateAtom(ctx, assignmentSpec(1, 100, 512<<10, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2Spec := assignmentSpec(1, 100, 512<<10, 1)
+	a2Spec.Spec.Name = "assignment-two"
+	a2Spec.Metadata.Name = "assignment-two"
+	a2, err := s.CreateAtom(ctx, a2Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, atom := range []domain.Atom{a1, a2} {
+		wg.Add(1)
+		go func(a domain.Atom) {
+			defer wg.Done()
+			_, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+			errs <- err
+		}(atom)
+	}
+	wg.Wait()
+	close(errs)
+	succeeded, conflicted := 0, 0
+	for err := range errs {
+		if err == nil {
+			succeeded++
+		} else if errors.Is(err, ErrConflict) {
+			conflicted++
+		} else {
+			t.Fatalf("CreateAssignmentSet() error=%v", err)
+		}
+	}
+	if succeeded != 1 || conflicted != 1 {
+		t.Fatalf("concurrent allocations: succeeded=%d conflicts=%d", succeeded, conflicted)
+	}
+}
+
+func TestAssignmentAckUnknownLeaseExpiryAndFencing(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	a, err := s.CreateAtom(ctx, assignmentSpec(1, 100, 1024, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := items[0]
+	events, err := s.ListAssignmentEvents(ctx, item.ID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].ActorID != "scheduler-1" || events[0].Event != "proposed" {
+		t.Fatalf("proposal audit event=%#v err=%v", events, err)
+	}
+	ack, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch)
+	if err != nil || retry.State != ack.State {
+		t.Fatalf("idempotent ack=%#v err=%v", retry, err)
+	}
+	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch+1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale epoch ack error=%v", err)
+	}
+	if _, err := s.RenewAssignmentLease(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch, time.Minute); err != nil {
+		t.Fatalf("RenewAssignmentLease(): %v", err)
+	}
+	if _, err := s.MarkAssignmentUnknown(ctx, "controller:reconciler", item.ID, item.FencingEpoch); err != nil {
+		t.Fatalf("MarkAssignmentUnknown(): %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=? WHERE id=?`, timestamp(time.Now().Add(-time.Second)), item.ID); err != nil {
+		t.Fatal(err)
+	}
+	unresolved, err := s.ListAssignmentsForNode(ctx, "node-a", 10, 0)
+	if err != nil || len(unresolved) != 1 || unresolved[0].State != AssignmentUnknown || unresolved[0].LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("expired unknown reservation disappeared: %#v err=%v", unresolved, err)
+	}
+	if _, err := s.RenewAssignmentLease(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renew unknown assignment error=%v", err)
+	}
+	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expired assignment ACK retry error=%v, want conflict", err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expiry allowed takeover of unknown assignment: %v", err)
+	}
+	if _, err := s.MarkAssignmentStopped(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil {
+		t.Fatalf("confirmed stop: %v", err)
+	}
+	updated, err := s.UpdateSpec(ctx, a.Metadata.ID, a.Metadata.Generation, a.Metadata.ResourceVersion, a.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.CreateAssignmentSet(ctx, "scheduler-1", updated.Metadata.ID, updated.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatalf("create after confirmed stop: %v", err)
+	}
+	if next[0].FencingEpoch != item.FencingEpoch+1 {
+		t.Fatalf("fencing epoch=%d want %d", next[0].FencingEpoch, item.FencingEpoch+1)
+	}
+	events, err = s.ListAssignmentEvents(ctx, item.ID, 10, 0)
+	if err != nil || len(events) != 5 || events[0].Event != "proposed" || events[0].ActorID != "scheduler-1" || events[1].ActorID != "node:node-a" || events[3].ActorID != "controller:reconciler" || events[4].Event != "stopped" {
+		t.Fatalf("unexpected assignment transition history: %#v err=%v", events, err)
+	}
+}
+
+func TestCancelProposedAssignmentRequiresUnacknowledgedExactEpoch(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	a, err := s.CreateAtom(ctx, assignmentSpec(1, 100, 1024, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := items[0]
+	if _, err := s.CancelProposedAssignment(ctx, "admin-1", item.ID, item.FencingEpoch+1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale epoch cancellation error=%v", err)
+	}
+	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelProposedAssignment(ctx, "admin-1", item.ID, item.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("acknowledged cancellation error=%v", err)
+	}
+	if _, err := s.MarkAssignmentStopped(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelProposedAssignment(ctx, "admin-1", next[0].ID, next[0].FencingEpoch); err != nil {
+		t.Fatalf("cancel proposed: %v", err)
+	}
+	events, err := s.ListAssignmentEvents(ctx, next[0].ID, 10, 0)
+	if err != nil || len(events) != 2 || events[1].ActorID != "admin-1" || events[1].Event != "cancelled" {
+		t.Fatalf("cancellation event history=%#v err=%v", events, err)
+	}
+}
+
+func TestAssignmentRejectsStaleOrUnapprovedTarget(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	reg := NodeRegistration{ID: "node-a", CertificateFingerprint: testFingerprint}
+	if _, err := s.RegisterNode(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.CreateAtom(ctx, assignmentSpec(1, 1, 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("no-heartbeat node error=%v", err)
+	}
+	if _, err := s.RecordNodeHeartbeat(ctx, "node-a", testFingerprint, NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 1, MemoryBytes: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeNode(ctx, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("revoked node error=%v", err)
+	}
+}
+
+func TestAssignmentRejectsStaleHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	if _, err := s.db.ExecContext(ctx, `UPDATE enrolled_nodes SET heartbeat_at=? WHERE id=?`, timestamp(time.Now().Add(-2*time.Hour)), "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.CreateAtom(ctx, assignmentSpec(1, 1, 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale heartbeat placement error=%v", err)
+	}
+}

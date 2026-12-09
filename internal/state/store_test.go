@@ -147,8 +147,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 6 {
-		t.Fatalf("schema version=%d err=%v, want 6", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("schema version=%d err=%v, want 7", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {
@@ -190,10 +190,13 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 
 func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	store, path := openTestStore(t)
-	for _, statement := range []string{`DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DROP TRIGGER node_admin_events_no_update`, `DROP TRIGGER node_admin_events_no_delete`, `DROP INDEX node_admin_events_sequence`, `DROP TABLE node_admin_events`, `DROP INDEX enrolled_nodes_status_id`, `DROP TABLE enrolled_nodes`, `DELETE FROM schema_migrations WHERE version>=4`} {
+	for _, statement := range []string{`DROP TABLE assignment_events`, `DROP TABLE assignments`, `DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DROP TRIGGER node_admin_events_no_update`, `DROP TRIGGER node_admin_events_no_delete`, `DROP INDEX node_admin_events_sequence`, `DROP TABLE node_admin_events`, `DROP INDEX enrolled_nodes_status_id`, `DROP TABLE enrolled_nodes`, `DELETE FROM schema_migrations WHERE version>=4`} {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(3,'legacy-v3')`); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -204,8 +207,8 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 6 {
-		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 6", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 7", version, err)
 	}
 	for _, object := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
 		kind := "table"
@@ -216,6 +219,60 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 		if err := upgraded.db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, kind, object).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("missing migrated %s %q: count=%d err=%v", kind, object, count, err)
 		}
+	}
+}
+
+func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
+	store, path := openTestStore(t)
+	for _, statement := range []string{`DROP TABLE assignment_events`, `DROP TABLE assignments`, `DELETE FROM schema_migrations WHERE version=7`} {
+		if _, err := store.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(6,'legacy-v6')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() schema v6 database: %v", err)
+	}
+	defer upgraded.Close()
+	var version int
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("schema version=%d err=%v, want 7", version, err)
+	}
+	for _, object := range []struct{ name, kind string }{
+		{"assignments", "table"}, {"assignments_one_unresolved_replica", "index"}, {"assignments_node_state", "index"}, {"assignments_atom_replica_epoch", "index"},
+		{"assignment_events", "table"}, {"assignment_events_sequence", "index"}, {"assignment_events_no_update", "trigger"}, {"assignment_events_no_delete", "trigger"},
+	} {
+		var count int
+		if err := upgraded.db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, object.kind, object.name).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("missing migrated %s %q: count=%d err=%v", object.kind, object.name, count, err)
+		}
+	}
+	rows, err := upgraded.db.Query(`PRAGMA table_info(assignment_events)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	hasActor := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var def any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
+			t.Fatal(err)
+		}
+		hasActor = hasActor || name == "actor_id"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !hasActor {
+		t.Fatal("assignment event actor attribution missing from schema")
 	}
 }
 

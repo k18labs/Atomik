@@ -1,0 +1,210 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k18labs/atomik/internal/state"
+)
+
+type assignmentRecorder struct {
+	node                                                        state.NodeRecord
+	assignments                                                 []state.AssignmentRecord
+	getNodeCalls, listCalls, ackCalls, renewCalls, stoppedCalls int
+	nodeID, fingerprint, assignmentID                           string
+	epoch                                                       int64
+	renewFor                                                    time.Duration
+	err, getErr                                                 error
+}
+
+func (s *assignmentRecorder) RecordNodeHeartbeat(context.Context, string, string, state.NodeHeartbeat) (state.EnrolledNode, error) {
+	return state.EnrolledNode{}, nil
+}
+func (s *assignmentRecorder) GetNode(_ context.Context, id string) (state.NodeRecord, error) {
+	s.getNodeCalls++
+	if s.getErr != nil {
+		return state.NodeRecord{}, s.getErr
+	}
+	if id != s.node.ID {
+		return state.NodeRecord{}, state.ErrNotFound
+	}
+	return s.node, nil
+}
+func (s *assignmentRecorder) ListAssignmentsForNode(_ context.Context, id string, limit, offset int) ([]state.AssignmentRecord, error) {
+	s.listCalls++
+	s.nodeID = id
+	if s.err != nil {
+		return nil, s.err
+	}
+	if offset >= len(s.assignments) {
+		return []state.AssignmentRecord{}, nil
+	}
+	end := offset + limit
+	if end > len(s.assignments) {
+		end = len(s.assignments)
+	}
+	return s.assignments[offset:end], nil
+}
+func (s *assignmentRecorder) AcknowledgeAssignment(_ context.Context, id, nodeID, fingerprint string, epoch int64) (state.AssignmentRecord, error) {
+	s.ackCalls++
+	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
+	return state.AssignmentRecord{}, s.err
+}
+func (s *assignmentRecorder) RenewAssignmentLease(_ context.Context, id, nodeID, fingerprint string, epoch int64, d time.Duration) (state.AssignmentRecord, error) {
+	s.renewCalls++
+	s.assignmentID, s.nodeID, s.fingerprint, s.epoch, s.renewFor = id, nodeID, fingerprint, epoch, d
+	return state.AssignmentRecord{}, s.err
+}
+func (s *assignmentRecorder) MarkAssignmentStopped(_ context.Context, id, nodeID, fingerprint string, epoch int64) (state.AssignmentRecord, error) {
+	s.stoppedCalls++
+	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
+	return state.AssignmentRecord{}, s.err
+}
+func assignmentRequest(t *testing.T, cert *x509.Certificate, method, path, body string, verified bool) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	return requestWithTLS(req, []*x509.Certificate{cert}, verified)
+}
+func assignmentStoreFor(cert *x509.Certificate) *assignmentRecorder {
+	fp := sha256.Sum256(cert.Raw)
+	return &assignmentRecorder{node: state.NodeRecord{ID: "node-a", CertificateFingerprint: hex.EncodeToString(fp[:]), Status: state.NodeStatusApproved}, assignments: []state.AssignmentRecord{{ID: "assignment-a", NodeID: "node-a", FencingEpoch: 4, State: state.AssignmentProposed}}}
+}
+
+func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
+	cert := certificate(t)
+	for _, tc := range []struct {
+		name        string
+		status      string
+		fingerprint string
+		verified    bool
+		want        int
+	}{{"approved", state.NodeStatusApproved, "", true, http.StatusOK}, {"revoked", state.NodeStatusRevoked, "", true, http.StatusForbidden}, {"wrong cert", state.NodeStatusApproved, strings.Repeat("0", 64), true, http.StatusForbidden}, {"unverified", state.NodeStatusApproved, "", false, http.StatusUnauthorized}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := assignmentStoreFor(cert)
+			store.node.Status = tc.status
+			if tc.fingerprint != "" {
+				store.node.CertificateFingerprint = tc.fingerprint
+			}
+			rr := httptest.NewRecorder()
+			NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "GET", "/v1/agent/assignments?node_id=node-a", "", tc.verified))
+			if rr.Code != tc.want {
+				t.Fatalf("status=%d want %d body=%s", rr.Code, tc.want, rr.Body.String())
+			}
+			if tc.want == http.StatusOK && (store.listCalls != 1 || store.nodeID != "node-a") {
+				t.Fatalf("list calls=%d node=%s", store.listCalls, store.nodeID)
+			}
+			if tc.want != http.StatusOK && store.listCalls != 0 {
+				t.Fatal("listed assignments for unauthorized node")
+			}
+		})
+	}
+}
+func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {
+	cert := certificate(t)
+	for _, tc := range []struct {
+		action              string
+		ack, renew, stopped int
+	}{{"ack", 1, 0, 0}, {"lease-renewal", 0, 1, 0}, {"stopped", 0, 0, 1}} {
+		t.Run(tc.action, func(t *testing.T) {
+			store := assignmentStoreFor(cert)
+			rr := httptest.NewRecorder()
+			NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "POST", "/v1/agent/assignments/assignment-a/"+tc.action+"?node_id=node-a", `{"fencing_epoch":4}`, true))
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			if store.ackCalls != tc.ack || store.renewCalls != tc.renew || store.stoppedCalls != tc.stopped {
+				t.Fatalf("ack=%d renew=%d stopped=%d", store.ackCalls, store.renewCalls, store.stoppedCalls)
+			}
+			sum := sha256.Sum256(cert.Raw)
+			if store.nodeID != "node-a" || store.fingerprint != hex.EncodeToString(sum[:]) || store.assignmentID != "assignment-a" || store.epoch != 4 {
+				t.Fatalf("identity assignment=%q node=%q epoch=%d", store.assignmentID, store.nodeID, store.epoch)
+			}
+			if tc.action == "lease-renewal" && store.renewFor != 30*time.Second {
+				t.Fatalf("renewal=%s", store.renewFor)
+			}
+		})
+	}
+}
+func TestAssignmentRejectsBadPathQueryAndBody(t *testing.T) {
+	cert := certificate(t)
+	for _, tc := range []struct{ name, method, path, body string }{{"unknown query", "GET", "/v1/agent/assignments?node_id=node-a&other=x", ""}, {"duplicate node", "GET", "/v1/agent/assignments?node_id=node-a&node_id=node-b", ""}, {"bad action", "POST", "/v1/agent/assignments/assignment-a/delete?node_id=node-a", `{"fencing_epoch":4}`}, {"bad epoch", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":0}`}, {"unknown json", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":4,"node_id":"node-a"}`}, {"trailing json", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":4} {}`}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := assignmentStoreFor(cert)
+			rr := httptest.NewRecorder()
+			NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, tc.method, tc.path, tc.body, true))
+			if rr.Code < 400 || rr.Code >= 500 {
+				t.Fatalf("status=%d want 4xx", rr.Code)
+			}
+			if store.ackCalls+store.renewCalls+store.stoppedCalls+store.listCalls != 0 {
+				t.Fatal("store transition/list called for invalid request")
+			}
+		})
+	}
+}
+func TestAssignmentStoreErrorsAreGeneric(t *testing.T) {
+	cert := certificate(t)
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{state.ErrNodeUnauthorized, http.StatusForbidden}, {state.ErrNotFound, http.StatusNotFound}, {state.ErrConflict, http.StatusConflict}, {errors.New("secret db detail"), http.StatusInternalServerError}} {
+		store := assignmentStoreFor(cert)
+		store.err = tc.err
+		rr := httptest.NewRecorder()
+		NewHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":4}`, true))
+		if rr.Code != tc.want {
+			t.Fatalf("status=%d want %d", rr.Code, tc.want)
+		}
+		if strings.Contains(rr.Body.String(), "secret db detail") {
+			t.Fatal("leaked store error")
+		}
+	}
+}
+func TestAssignmentClientMethodsUseExpectedRoutes(t *testing.T) {
+	var requests []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			FencingEpoch int64 `json:"fencing_epoch"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		requests = append(requests, r.Method+" "+r.URL.RequestURI()+" "+string(r.Method)+"/"+string(rune(body.FencingEpoch)))
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{serverURL: u, http: server.Client()}
+	ctx := context.Background()
+	if items, err := client.ListAssignments(ctx, "node-a"); err != nil || items == nil {
+		t.Fatalf("list items=%v err=%v", items, err)
+	}
+	for _, call := range []func() error{func() error { return client.AcknowledgeAssignment(ctx, "node-a", "assignment-a", 4) }, func() error { return client.RenewAssignmentLease(ctx, "node-a", "assignment-a", 4) }, func() error { return client.MarkAssignmentStopped(ctx, "node-a", "assignment-a", 4) }} {
+		if err := call(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(requests) != 4 {
+		t.Fatalf("requests=%v", requests)
+	}
+	for _, req := range requests {
+		if !strings.Contains(req, "node_id=node-a") {
+			t.Errorf("missing node query: %s", req)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
 )
@@ -20,11 +21,14 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	}
 	changed := atom.Spec
 	changed.Replicas = 2
-	if _, err := store.UpdateSpec(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed); err != nil {
+	atom, err = store.UpdateSpec(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.RegisterNode(ctx, testNodeRegistration()); err != nil {
-		t.Fatal(err)
+	assignmentNode(t, store, "node-a", 1000, 1<<30, 100)
+	assignments, err := store.CreateAssignmentSet(ctx, "scheduler-1", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}, {Replica: 1, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatalf("CreateAssignmentSet(): %v", err)
 	}
 
 	path := filepath.Join(t.TempDir(), "snapshot.db")
@@ -35,7 +39,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateBackup(): %v", err)
 	}
-	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 {
+	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 || info.AssignmentCount != 2 || info.AssignmentEventCount != 2 {
 		t.Fatalf("backup info = %#v", info)
 	}
 	backup, err := Open(path)
@@ -46,6 +50,9 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	revisions, err := backup.ListRevisions(ctx, atom.Metadata.ID)
 	if err != nil || len(revisions) != 2 {
 		t.Fatalf("backup revisions = %d, err=%v", len(revisions), err)
+	}
+	if _, err := backup.GetAssignment(ctx, assignments[0].ID); err != nil {
+		t.Fatalf("assignment missing from backup: %v", err)
 	}
 	if got, err := os.Stat(path); err != nil {
 		t.Fatalf("stat backup: %v", err)
@@ -65,6 +72,29 @@ func TestBackupRefusesExistingDestination(t *testing.T) {
 	}
 	if got, err := os.ReadFile(dest); err != nil || string(got) != "keep" {
 		t.Fatalf("existing destination changed: %q, err=%v", got, err)
+	}
+}
+
+func TestValidateBackupRequiresAssignmentSchema(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	path := filepath.Join(t.TempDir(), "snapshot.db")
+	if err := store.Backup(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP INDEX assignments_node_state`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateBackup(ctx, path); err == nil {
+		t.Fatal("ValidateBackup accepted backup missing required assignment index")
 	}
 }
 

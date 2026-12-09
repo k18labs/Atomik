@@ -17,6 +17,7 @@ import (
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/observability"
+	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -40,6 +41,13 @@ type Store interface {
 	RevokeNodeAudited(context.Context, string, string) error
 	GetNode(context.Context, string) (state.NodeRecord, error)
 	ListNodes(context.Context) ([]state.NodeRecord, error)
+	CreateAssignmentSet(context.Context, string, string, int64, []state.AssignmentPlacement, time.Duration, time.Duration) ([]state.AssignmentRecord, error)
+	ListAssignments(context.Context, string, int, int) ([]state.AssignmentRecord, error)
+	ListAssignmentsForNode(context.Context, string, int, int) ([]state.AssignmentRecord, error)
+	ListAssignmentEvents(context.Context, string, int, int) ([]state.AssignmentEvent, error)
+	GetAssignment(context.Context, string) (state.AssignmentRecord, error)
+	CancelProposedAssignment(context.Context, string, string, int64) (state.AssignmentRecord, error)
+	MarkAssignmentUnknown(context.Context, string, string, int64) (state.AssignmentRecord, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
 	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
@@ -299,7 +307,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"signature_verification": false, "hard_resource_limits": hardResourceLimits,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
-				"agent_enrollment": true,
+				"agent_enrollment": true, "durable_assignments": true,
 			},
 		})
 	case path == "/v1/audit":
@@ -316,6 +324,16 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 		}
 	case strings.HasPrefix(path, "/v1/nodes/"):
 		s.nodeRoute(w, r, strings.TrimPrefix(path, "/v1/nodes/"))
+	case path == "/v1/assignments":
+		if r.Method == http.MethodPost {
+			s.createAssignments(w, r)
+		} else {
+			s.listAssignments(w, r)
+		}
+	case strings.HasPrefix(path, "/v1/assignments/"):
+		s.assignmentRoute(w, r, strings.TrimPrefix(path, "/v1/assignments/"))
+	case path == "/v1/assignment-events":
+		s.listAssignmentEvents(w, r)
 	case path == "/v1/atoms":
 		s.listAtoms(w, r)
 	case path == "/v1/deployments":
@@ -325,6 +343,309 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	}
+}
+
+const assignmentHeartbeatMaxAge = 30 * time.Second
+const assignmentLeaseDuration = 30 * time.Second
+
+type createAssignmentsRequest struct {
+	AtomID             string `json:"atom_id"`
+	ExpectedGeneration int64  `json:"expected_generation"`
+}
+
+func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	if !isJSON(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content type must be application/json")
+		return
+	}
+	if r.ContentLength > MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		return
+	}
+	r.Body = boundedRequestBody(w, r)
+	defer r.Body.Close()
+	var body createAssignmentsRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain one object with atom_id and expected_generation")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain one JSON object")
+		return
+	}
+	if body.AtomID == "" || body.ExpectedGeneration <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "atom_id and positive expected_generation are required")
+		return
+	}
+	atom, err := s.store.GetAtom(r.Context(), body.AtomID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	identity := identityFrom(r)
+	if !identity.Allows("write", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
+		return
+	}
+	if atom.Metadata.Generation != body.ExpectedGeneration {
+		writeError(w, http.StatusConflict, "conflict", "deployment generation changed; inspect it before scheduling")
+		return
+	}
+	if atom.Spec.Suspended {
+		writeError(w, http.StatusConflict, "suspended", "suspended workloads cannot receive assignments")
+		return
+	}
+	existing := make([]state.AssignmentRecord, 0)
+	for offset := 0; ; offset += MaxPageSize {
+		items, listErr := s.store.ListAssignments(r.Context(), atom.Metadata.ID, MaxPageSize, offset)
+		if listErr != nil {
+			writeStoreError(w, listErr)
+			return
+		}
+		for _, item := range items {
+			if item.State != state.AssignmentStopped {
+				existing = append(existing, item)
+			}
+		}
+		if len(items) < MaxPageSize {
+			break
+		}
+	}
+	if len(existing) > 0 {
+		byReplica := make(map[int]state.AssignmentRecord, len(existing))
+		complete := len(existing) == atom.Spec.Replicas
+		for _, item := range existing {
+			if item.Generation != body.ExpectedGeneration {
+				complete = false
+			}
+			byReplica[item.Replica] = item
+		}
+		if complete {
+			for replica := 0; replica < atom.Spec.Replicas; replica++ {
+				if _, ok := byReplica[replica]; !ok {
+					complete = false
+					break
+				}
+			}
+		}
+		if complete {
+			writeJSON(w, http.StatusOK, map[string]any{"assignments": existing, "idempotent": true})
+			return
+		}
+		writeError(w, http.StatusConflict, "assignment_unresolved", "existing assignments must be confirmed stopped before scheduling this generation")
+		return
+	}
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	planNodes := make([]scheduler.Node, 0, len(nodes))
+	reservations := make([]scheduler.Reservation, 0)
+	now := time.Now().UTC()
+	for _, node := range nodes {
+		online := node.Status == state.NodeStatusApproved && node.Heartbeat != nil && !node.LastHeartbeat.IsZero() && now.Sub(node.LastHeartbeat) >= 0 && now.Sub(node.LastHeartbeat) <= assignmentHeartbeatMaxAge
+		planNode := scheduler.Node{ID: node.ID, OperatingSystem: node.OS, Architecture: node.Architecture, Online: online,
+			Capacity: domain.ResourceRequest{CPUMilli: node.Capacity.CPUMilli, MemoryBytes: node.Capacity.MemoryBytes, PIDs: node.Capacity.PIDs},
+			Labels:   node.Labels, FailureDomain: node.FailureDomain}
+		for _, runtimeName := range node.Runtimes {
+			planNode.Runtimes = append(planNode.Runtimes, domain.RuntimeKind(runtimeName))
+		}
+		for _, isolation := range node.Capabilities.Isolation {
+			planNode.IsolationClasses = append(planNode.IsolationClasses, domain.IsolationClass(isolation))
+		}
+		planNode.MemoryProviders = append(planNode.MemoryProviders, node.Capabilities.MemoryProviders...)
+		planNode.NetworkProviders = append(planNode.NetworkProviders, node.Capabilities.NetworkProviders...)
+		planNode.StorageProviders = append(planNode.StorageProviders, node.Capabilities.StorageProviders...)
+		planNode.Capabilities = map[string]bool{}
+		planNodes = append(planNodes, planNode)
+		for offset := 0; ; offset += MaxPageSize {
+			items, listErr := s.store.ListAssignmentsForNode(r.Context(), node.ID, MaxPageSize, offset)
+			if listErr != nil {
+				writeStoreError(w, listErr)
+				return
+			}
+			for _, item := range items {
+				reservations = append(reservations, scheduler.Reservation{NodeID: item.NodeID, AtomID: item.AtomID, Generation: item.Generation, Replica: item.Replica, Resources: item.Reserved})
+			}
+			if len(items) < MaxPageSize {
+				break
+			}
+		}
+	}
+	plan, err := scheduler.BuildPlan(atom.Spec, planNodes, reservations)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_spec", "workload cannot be scheduled with its current specification")
+		return
+	}
+	if len(plan.Pending) > 0 || len(plan.Placements) != atom.Spec.Replicas {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": apiError{Code: "placement_pending", Message: plan.Pending[0].Reason.Message}, "plan": plan})
+		return
+	}
+	placements := make([]state.AssignmentPlacement, 0, len(plan.Placements))
+	for _, placement := range plan.Placements {
+		placements = append(placements, state.AssignmentPlacement{Replica: placement.Replica, NodeID: placement.NodeID})
+	}
+	assignments, err := s.store.CreateAssignmentSet(r.Context(), identity.ID, atom.Metadata.ID, body.ExpectedGeneration, placements, assignmentHeartbeatMaxAge, assignmentLeaseDuration)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"plan": plan, "assignments": assignments})
+}
+
+type assignmentTransitionRequest struct {
+	FencingEpoch int64 `json:"fencing_epoch"`
+}
+
+func (s *Server) assignmentRoute(w http.ResponseWriter, r *http.Request, suffix string) {
+	parts := strings.Split(suffix, "/")
+	if len(parts) != 2 || parts[0] == "" || len(parts[0]) > 128 || strings.Contains(parts[0], "%") || (parts[1] != "cancel" && parts[1] != "unknown") {
+		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	item, err := s.store.GetAssignment(r.Context(), parts[0])
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	atom, err := s.store.GetAtom(r.Context(), item.AtomID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	identity := identityFrom(r)
+	if parts[1] == "unknown" {
+		if identity.Role != auth.RoleAdmin {
+			writeError(w, http.StatusForbidden, "forbidden", "administrator access is required")
+			return
+		}
+	} else if !identity.Allows("write", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "write access is not allowed in this namespace")
+		return
+	}
+	if !isJSON(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "content type must be application/json")
+		return
+	}
+	if r.ContentLength > MaxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		return
+	}
+	r.Body = boundedRequestBody(w, r)
+	defer r.Body.Close()
+	var body assignmentTransitionRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.FencingEpoch <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request must contain one object with a positive fencing_epoch")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain one JSON object")
+		return
+	}
+	if body.FencingEpoch != item.FencingEpoch {
+		writeError(w, http.StatusConflict, "conflict", "assignment fencing epoch changed")
+		return
+	}
+	var updated state.AssignmentRecord
+	if parts[1] == "cancel" {
+		updated, err = s.store.CancelProposedAssignment(r.Context(), identity.ID, item.ID, body.FencingEpoch)
+	} else {
+		updated, err = s.store.MarkAssignmentUnknown(r.Context(), identity.ID, item.ID, body.FencingEpoch)
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) listAssignments(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	values, exists := r.URL.Query()["atom_id"]
+	if !exists || len(values) != 1 || values[0] == "" {
+		writeError(w, http.StatusBadRequest, "invalid_query", "atom_id must appear once")
+		return
+	}
+	atom, err := s.store.GetAtom(r.Context(), values[0])
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	identity := identityFrom(r)
+	if !identity.Allows("read", atom.Metadata.Namespace) {
+		writeError(w, http.StatusForbidden, "forbidden", "read access is not allowed in this namespace")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	items, err := s.store.ListAssignments(r.Context(), atom.Metadata.ID, page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
+}
+
+func (s *Server) listAssignmentEvents(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if identityFrom(r).Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	values, exists := r.URL.Query()["assignment_id"]
+	if !exists || len(values) != 1 || values[0] == "" {
+		writeError(w, http.StatusBadRequest, "invalid_query", "assignment_id must appear once")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	if _, err := s.store.GetAssignment(r.Context(), values[0]); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	items, err := s.store.ListAssignmentEvents(r.Context(), values[0], page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
 }
 
 func (s *Server) listAtoms(w http.ResponseWriter, r *http.Request) {
