@@ -290,6 +290,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 					"health_checks":       ociCaps.HealthChecks,
 					"enforces_cpu_limits": ociCaps.EnforcesCPU, "enforces_memory_limits": ociCaps.EnforcesMemory,
 					"enforces_pid_limits": ociCaps.EnforcesPIDs,
+					"local_volumes":       ociCaps.SupportsLocalVolumes,
 				},
 				"wasm": map[string]any{
 					"available": wasmCaps.Available, "isolation_classes": wasmCaps.IsolationClasses,

@@ -260,7 +260,7 @@ func validateDistributedExecutionSpec(spec domain.AtomSpec) error {
 	if spec.Digest == "" || !distributedArtifactDigest.MatchString(spec.Digest) {
 		return fmt.Errorf("%w: distributed assignments require an immutable sha256 artifact digest", ErrInvalid)
 	}
-	if spec.Runtime != domain.RuntimeNative || spec.Security.Isolation != domain.IsolationTrusted || spec.Security.Privileged || spec.Security.VerifySignature || spec.Resources.Limits != nil ||
+	if len(spec.Volumes) != 0 || spec.Runtime != domain.RuntimeNative || spec.Security.Isolation != domain.IsolationTrusted || spec.Security.Privileged || spec.Security.VerifySignature || spec.Resources.Limits != nil ||
 		spec.Security.MemoryProvider != "" || spec.Security.MemoryProfile != "" || spec.Security.MemoryRequired || spec.Security.NetworkProvider != "" || spec.Security.NetworkRequired || len(spec.Security.AllowedProviders) != 0 ||
 		spec.Network.Provider != "" || spec.Network.Network != "" || spec.Network.Required || spec.Network.Public || len(spec.Network.Bonds) != 0 {
 		return fmt.Errorf("%w: distributed agents currently support only native trusted workloads without hard limits, signature checks, or external policy providers", ErrInvalid)

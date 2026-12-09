@@ -534,6 +534,7 @@ func (c *cli) serverManifestCapabilities(ociEnabled bool) (admission.Capabilitie
 		Features map[string]bool `json:"features"`
 		Runtimes map[string]struct {
 			VerifySignatures bool `json:"verify_signatures"`
+			LocalVolumes     bool `json:"local_volumes"`
 		} `json:"runtimes"`
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
@@ -550,6 +551,7 @@ func (c *cli) serverManifestCapabilities(ociEnabled bool) (admission.Capabilitie
 			continue
 		}
 		runtimeCaps.VerifySignatures = response.Runtimes[name].VerifySignatures
+		runtimeCaps.SupportsLocalVolumes = kind == domain.RuntimeOCI && response.Runtimes[name].LocalVolumes
 		capabilities.Runtimes[kind] = runtimeCaps
 	}
 	capabilities.ArtifactSignatureVerifier = response.Features["signature_verification"]

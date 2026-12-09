@@ -1321,6 +1321,9 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 		if err != nil {
 			return c.updateStatus(ctx, atom, domain.PhasePending, "SecretUnavailable", "a protected secret reference could not be resolved", readyReplicas(atom, w), 0)
 		}
+		if len(launchSpec.Volumes) > 0 {
+			launchSpec.RuntimeOwnerID = atom.Metadata.ID
+		}
 		prepared, err := c.runtime.Prepare(ctx, launchSpec)
 		if err != nil {
 			w.exhausted[index] = true

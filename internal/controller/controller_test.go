@@ -907,8 +907,9 @@ func (r *fakeRuntime) counts() (starts, stops, cleanups int) {
 }
 
 type fakeOCIRuntime struct {
-	starts int
-	owner  oci.OwnerIdentity
+	starts   int
+	owner    oci.OwnerIdentity
+	prepared domain.AtomSpec
 }
 
 type fakeNativeAdapter struct{ starts int }
@@ -936,7 +937,8 @@ func (*fakeNativeAdapter) Recover(context.Context) ([]native.RecoveredProcess, e
 	return nil, nil
 }
 
-func (*fakeOCIRuntime) Prepare(context.Context, domain.AtomSpec) (oci.Prepared, error) {
+func (r *fakeOCIRuntime) Prepare(_ context.Context, spec domain.AtomSpec) (oci.Prepared, error) {
+	r.prepared = spec
 	return oci.Prepared{}, nil
 }
 func (*fakeOCIRuntime) Start(context.Context, oci.Prepared) (oci.Handle, error) {
@@ -963,6 +965,7 @@ func TestControllerUsesRuntimeNeutralAdapterForOCIWorkloads(t *testing.T) {
 	atom := testAtom()
 	atom.Spec.Runtime = domain.RuntimeOCI
 	atom.Spec.Security.Isolation = domain.IsolationRestricted
+	atom.Spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
 	store := newMemoryStore(atom)
 	nativeRuntime, ociRuntime := &fakeNativeAdapter{}, &fakeOCIRuntime{}
 	registry, err := adapter.New(nativeRuntime, ociRuntime)
@@ -983,6 +986,9 @@ func TestControllerUsesRuntimeNeutralAdapterForOCIWorkloads(t *testing.T) {
 	}
 	if ociRuntime.starts != 1 || nativeRuntime.starts != 0 || ociRuntime.owner.AtomID != atom.Metadata.ID || ociRuntime.owner.Generation != store.atom().Metadata.Generation {
 		t.Fatalf("runtime dispatch: OCI=%#v native=%#v", ociRuntime, nativeRuntime)
+	}
+	if ociRuntime.prepared.RuntimeOwnerID != atom.Metadata.ID {
+		t.Fatalf("controller did not pass stable atom ID for volume identity: prepared=%q atom=%q", ociRuntime.prepared.RuntimeOwnerID, atom.Metadata.ID)
 	}
 }
 

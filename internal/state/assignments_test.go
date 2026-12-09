@@ -34,6 +34,14 @@ func assignmentSpec(replicas int, cpu, memory, pids int64) domain.Atom {
 	return a
 }
 
+func TestDistributedExecutionSpecRejectsLocalVolumes(t *testing.T) {
+	spec := assignmentSpec(1, 100, 1024, 1).Spec
+	spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
+	if err := validateDistributedExecutionSpec(spec); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("distributed execution with a local volume error=%v, want ErrInvalid", err)
+	}
+}
+
 func TestRequestAssignmentStopIsAuditedAndRetainsReservation(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)

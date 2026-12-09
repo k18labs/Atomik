@@ -36,14 +36,15 @@ var (
 // Capabilities describe only settings sent to the configured engine. The
 // engine and host must be configured and maintained by the operator.
 type Capabilities struct {
-	Runtime            domain.RuntimeKind `json:"runtime"`
-	Engine             string             `json:"engine"`
-	EnforcesCPU        bool               `json:"enforces_cpu"`
-	EnforcesMemory     bool               `json:"enforces_memory"`
-	EnforcesPIDs       bool               `json:"enforces_pids"`
-	SupportsHealth     bool               `json:"supports_health_checks"`
-	HealthChecks       []string           `json:"health_checks"`
-	SupportsLogCapture bool               `json:"supports_log_capture"`
+	Runtime              domain.RuntimeKind `json:"runtime"`
+	Engine               string             `json:"engine"`
+	EnforcesCPU          bool               `json:"enforces_cpu"`
+	EnforcesMemory       bool               `json:"enforces_memory"`
+	EnforcesPIDs         bool               `json:"enforces_pids"`
+	SupportsHealth       bool               `json:"supports_health_checks"`
+	HealthChecks         []string           `json:"health_checks"`
+	SupportsLogCapture   bool               `json:"supports_log_capture"`
+	SupportsLocalVolumes bool               `json:"supports_local_volumes"`
 }
 
 // Prepared contains a validated immutable image reference and command.
@@ -56,6 +57,7 @@ type Prepared struct {
 	labels    map[string]string
 	limits    *domain.ResourceLimits
 	readonly  bool
+	mounts    []volumeMount
 }
 
 // Handle identifies an engine-owned container by a generated name. It is not
@@ -90,6 +92,7 @@ type Runtime struct {
 	engine       string
 	identity     string
 	recoveryFile string
+	volumeRoot   string
 	registry     map[string]registryEntry
 	known        map[string]OwnerIdentity
 	closed       bool
@@ -127,6 +130,12 @@ func NewWithRecoveryFile(recoveryFile string) (*Runtime, error) {
 // NewWithEngineAndRecoveryFile uses an explicitly selected CLI and a private
 // durable registry. Its stored runtime ID remains stable when reopened.
 func NewWithEngineAndRecoveryFile(engine, recoveryFile string) (*Runtime, error) {
+	return NewWithEngineRecoveryAndVolumeRoot(engine, recoveryFile, "")
+}
+
+// NewWithEngineRecoveryAndVolumeRoot enables persistent local claims only when
+// volumeRoot is an existing private directory resolved without symlinks.
+func NewWithEngineRecoveryAndVolumeRoot(engine, recoveryFile, volumeRoot string) (*Runtime, error) {
 	if strings.TrimSpace(recoveryFile) == "" {
 		return nil, errors.New("OCI recovery file path is required")
 	}
@@ -137,10 +146,14 @@ func NewWithEngineAndRecoveryFile(engine, recoveryFile string) (*Runtime, error)
 	if err := ensurePrivateRecoveryDirectory(filepath.Dir(recoveryFile)); err != nil {
 		return nil, err
 	}
-	return newWithEngine(engine, recoveryFile)
+	root, err := validateVolumeRoot(volumeRoot)
+	if err != nil {
+		return nil, err
+	}
+	return newWithEngine(engine, recoveryFile, root)
 }
 
-func newWithEngine(engine, recoveryFile string) (*Runtime, error) {
+func newWithEngine(engine, recoveryFile string, volumeRoots ...string) (*Runtime, error) {
 	if strings.TrimSpace(engine) == "" || strings.ContainsRune(engine, '\x00') {
 		return nil, errors.New("OCI engine executable is required")
 	}
@@ -157,6 +170,10 @@ func newWithEngine(engine, recoveryFile string) (*Runtime, error) {
 		return nil, fmt.Errorf("create OCI runtime identity: %w", err)
 	}
 	identity := hex.EncodeToString(id[:])
+	volumeRoot := ""
+	if len(volumeRoots) > 0 {
+		volumeRoot = volumeRoots[0]
+	}
 	registry := make(map[string]registryEntry)
 	if recoveryFile != "" {
 		markerExists, err := readRecoveryMarker(recoveryMarkerPath(recoveryFile))
@@ -174,7 +191,7 @@ func newWithEngine(engine, recoveryFile string) (*Runtime, error) {
 			identity = snapshot.RuntimeID
 			registry = snapshot.Entries
 		}
-		r := &Runtime{engine: path, identity: identity, recoveryFile: recoveryFile, registry: registry, known: make(map[string]OwnerIdentity)}
+		r := &Runtime{engine: path, identity: identity, recoveryFile: recoveryFile, volumeRoot: volumeRoot, registry: registry, known: make(map[string]OwnerIdentity)}
 		if !exists {
 			// Initialize the empty registry first, then publish its marker before
 			// any owned container can be started.
@@ -189,7 +206,7 @@ func newWithEngine(engine, recoveryFile string) (*Runtime, error) {
 		}
 		return r, nil
 	}
-	return &Runtime{engine: path, identity: identity, recoveryFile: recoveryFile, registry: registry, known: make(map[string]OwnerIdentity)}, nil
+	return &Runtime{engine: path, identity: identity, recoveryFile: recoveryFile, volumeRoot: volumeRoot, registry: registry, known: make(map[string]OwnerIdentity)}, nil
 }
 
 func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
@@ -203,6 +220,7 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 		Runtime: domain.RuntimeOCI, Engine: filepath.Base(r.engine),
 		EnforcesCPU: true, EnforcesMemory: true, EnforcesPIDs: true,
 		SupportsHealth: true, HealthChecks: []string{"process"}, SupportsLogCapture: true,
+		SupportsLocalVolumes: r.volumeRoot != "",
 	}, nil
 }
 
@@ -265,6 +283,15 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if !validObjectName(spec.Name) || spec.Namespace != "" && !validObjectName(spec.Namespace) {
 		return Prepared{}, errors.New("OCI workload name and namespace must be lowercase DNS-style labels")
 	}
+	if len(spec.Volumes) > 0 && r.volumeRoot == "" {
+		return Prepared{}, errors.New("OCI local persistent volumes require an operator-configured private volume root")
+	}
+	if len(spec.Volumes) > 0 && !validVolumeOwnerID(spec.RuntimeOwnerID) {
+		return Prepared{}, errors.New("persistent OCI volume preparation requires the stable Atomik atom ID")
+	}
+	if err := validateVolumeClaims(spec.Volumes); err != nil {
+		return Prepared{}, fmt.Errorf("invalid OCI persistent volume declaration: %w", err)
+	}
 	if spec.WorkingDir != "" && (!path.IsAbs(spec.WorkingDir) || strings.ContainsRune(spec.WorkingDir, '\x00') || strings.ContainsRune(spec.WorkingDir, '\\')) {
 		return Prepared{}, errors.New("OCI working_dir must be an absolute container path")
 	}
@@ -307,7 +334,15 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 		copy := *spec.Resources.Limits
 		limits = &copy
 	}
-	return Prepared{runtimeID: r.identity, image: spec.Artifact, args: args, env: env, workdir: spec.WorkingDir, labels: labels, limits: limits, readonly: true}, nil
+	mounts := make([]volumeMount, 0, len(spec.Volumes))
+	for _, claim := range spec.Volumes {
+		source, err := persistentClaimPath(r.volumeRoot, spec.RuntimeOwnerID, claim.Name)
+		if err != nil {
+			return Prepared{}, fmt.Errorf("prepare persistent volume claim %q: %w", claim.Name, err)
+		}
+		mounts = append(mounts, volumeMount{source: source, target: claim.MountPath})
+	}
+	return Prepared{runtimeID: r.identity, image: spec.Artifact, args: args, env: env, workdir: spec.WorkingDir, labels: labels, limits: limits, readonly: true, mounts: mounts}, nil
 }
 
 func validObjectName(value string) bool {
@@ -404,6 +439,9 @@ func (r *Runtime) start(ctx context.Context, prepared Prepared, owner OwnerIdent
 	}
 	if prepared.readonly {
 		args = append(args, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges")
+	}
+	for _, mount := range prepared.mounts {
+		args = append(args, "--mount", "type=bind,source="+mount.source+",target="+mount.target+",rw")
 	}
 	// No Bond or network-provider policy is currently supported. Prevent the
 	// engine's default bridge from granting unspecified network access.

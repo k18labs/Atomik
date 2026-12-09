@@ -39,6 +39,20 @@ go run ./cmd/atomikd standalone --oci-engine /usr/bin/podman
 
 Validate and deploy an OCI manifest with `atomik validate --oci <manifest.toml>` and `atomik deploy --oci <manifest.toml>`. The daemon remains native-only unless `--oci-engine` is set; the CLI flag only enables OCI policy checks locally, and the daemon makes the final admission decision.
 
+Standalone OCI workloads can declare up to eight persistent local claims. Configure an existing Linux directory owned by the daemon user with exactly mode `0700`:
+
+```sh
+atomikd standalone --oci-engine /usr/bin/podman --volume-root /var/lib/atomik/volumes
+```
+
+```toml
+[[volumes]]
+name = "data"
+mount_path = "/var/lib/app"
+```
+
+The daemon derives each host directory from the Atomik atom ID and claim name, rejects symlink traversal, and mounts it read-write. Every replica of the same atom shares the same claim directory, so concurrent replicas can write the same files; applications must coordinate shared access themselves. Rollback and container cleanup never delete claim data. Claims are currently unsupported for native, WASM, Windows OCI, and distributed agent assignments. Atomik does not set per-claim size quotas or reclaim old claim directories automatically; monitor the configured root and remove data only after checking its owner. There is no automatic migration or backup of volume contents.
+
 In another shell, set `ATOMIK_TOKEN` and use `atomik doctor`, `atomik validate <manifest.toml>`, `atomik plan <manifest.toml>`, `atomik deploy <manifest.toml>`, `atomik atoms list`, `atomik inspect <id|namespace/name>`, `atomik logs <id|namespace/name>`, `atomik stop <id|namespace/name>`, `atomik scale <id|namespace/name> --replicas N`, and `atomik rollback <id|namespace/name>`. Stop requests are recorded as a new desired generation; the daemon reports Stopped after it confirms process exit. If process identity is unknown after a daemon restart, Atomik reports that uncertainty instead of claiming the workload stopped. The daemon binds to loopback by default. Plain HTTP bearer tokens are allowed only to loopback endpoints; remote endpoints require HTTPS.
 
 If the administrator token is lost, stop the daemon and run `atomik auth rotate-admin --data-dir <path>` for the same data directory. This requires exclusive data-directory access, revokes all existing credentials, and prints a new administrator token once. Backups preserve token hashes, not plaintext tokens; keep tokens in a secure password manager. If all tokens are lost after restoring a backup, rotate the administrator credential before restarting the daemon.

@@ -48,6 +48,18 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	}
 }
 
+func TestParseRejectsLocalVolumesForNativeWithActionableError(t *testing.T) {
+	manifest := validManifest + `
+[[volumes]]
+name = "data"
+mount_path = "/var/lib/app"
+`
+	_, err := Parse(strings.NewReader(manifest))
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "volume") || !strings.Contains(strings.ToLower(err.Error()), "oci") {
+		t.Fatalf("native volume declaration should explain OCI-only support, got %v", err)
+	}
+}
+
 func TestParseMapsSealSignatureSidecar(t *testing.T) {
 	manifest := strings.Replace(validManifest, "verify_signature = false", "verify_signature = true\nsignature_path = \"/etc/atomik/signatures/backend.seal\"", 1)
 	manifest = strings.Replace(manifest, "artifact = \"./server\"", "artifact = \"./server\"\ndigest = \"sha256:"+strings.Repeat("a", 64)+"\"", 1)
@@ -88,6 +100,34 @@ func TestParseOCIManifestOnlyWhenCapabilitiesEnableOCI(t *testing.T) {
 	}
 	if result.Spec.Runtime != domain.RuntimeOCI || result.Spec.Digest != digest {
 		t.Fatalf("OCI manifest was not preserved: %#v", result.Spec)
+	}
+}
+
+func TestParseOCIManifestVolumeRequiresConfiguredRootCapability(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	manifest := strings.Replace(validManifest, "runtime = \"native\"", "runtime = \"oci\"", 1)
+	manifest = strings.Replace(manifest, "artifact = \"./server\"", "artifact = \"registry.example/team/server@"+digest+"\"\ndigest = \""+digest+"\"", 1)
+	manifest = strings.Replace(manifest, "isolation = \"trusted\"", "isolation = \"restricted\"", 1)
+	manifest = strings.Replace(manifest, "[network]\nprovider = \"vnet\"\nnetwork = \"production\"\nrequired = false\n", "", 1)
+	manifest += "\n[[volumes]]\nname = \"data\"\nmount_path = \"/var/lib/app\"\n"
+	caps := admission.WithRuntimeCapabilities(admission.NativeCapabilities(), domain.RuntimeOCI, admission.RuntimeCapabilities{
+		Available:        true,
+		IsolationClasses: map[domain.IsolationClass]bool{domain.IsolationTrusted: true, domain.IsolationRestricted: true},
+		EnforcesCPU:      true, EnforcesMemory: true, EnforcesPIDs: true,
+		HealthChecks: map[string]bool{"process": true},
+	})
+	if _, err := parseWithCapabilities(strings.NewReader(manifest), caps); err == nil || !strings.Contains(err.Error(), "operator-configured volume root") {
+		t.Fatalf("OCI volume without a configured root capability should fail with guidance, got %v", err)
+	}
+	runtimeCaps := caps.Runtimes[domain.RuntimeOCI]
+	runtimeCaps.SupportsLocalVolumes = true
+	caps = admission.WithRuntimeCapabilities(caps, domain.RuntimeOCI, runtimeCaps)
+	result, err := parseWithCapabilities(strings.NewReader(manifest), caps)
+	if err != nil {
+		t.Fatalf("OCI volume with a configured root capability: %v", err)
+	}
+	if len(result.Spec.Volumes) != 1 || result.Spec.Volumes[0] != (domain.VolumeClaim{Name: "data", MountPath: "/var/lib/app"}) {
+		t.Fatalf("volume declaration was not preserved: %#v", result.Spec.Volumes)
 	}
 }
 

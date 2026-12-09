@@ -32,6 +32,12 @@ type manifest struct {
 	Health        *healthManifest     `toml:"health"`
 	Restart       *restartManifest    `toml:"restart"`
 	Deployment    *deploymentManifest `toml:"deployment"`
+	Volumes       []volumeManifest    `toml:"volumes"`
+}
+
+type volumeManifest struct {
+	Name      string `toml:"name"`
+	MountPath string `toml:"mount_path"`
 }
 
 type atomManifest struct {
@@ -185,6 +191,12 @@ func validate(m manifest, capabilities admission.Capabilities) (Result, error) {
 		WorkingDir:  a.WorkingDir,
 		Environment: cloneMap(a.Environment), SecretRefs: cloneMap(a.SecretRefs),
 		Digest: a.Digest,
+	}
+	if len(m.Volumes) > 0 {
+		spec.Volumes = make([]domain.VolumeClaim, 0, len(m.Volumes))
+		for _, volume := range m.Volumes {
+			spec.Volumes = append(spec.Volumes, domain.VolumeClaim{Name: volume.Name, MountPath: volume.MountPath})
+		}
 	}
 	if security.Memory != nil {
 		spec.Security.MemoryProvider = security.Memory.Provider

@@ -2,6 +2,7 @@ package admission
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -368,6 +369,32 @@ func TestValidateRejectsInvalidBondAndResourceFields(t *testing.T) {
 			var admissionErr *Error
 			if !errors.As(err, &admissionErr) || admissionErr.Code != CodeInvalidSpec || admissionErr.Field != tc.field {
 				t.Fatalf("Validate() error = %#v, want invalid spec on %s", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestValidateBoundsAndChecksVolumeDeclarations(t *testing.T) {
+	tooMany := make([]domain.VolumeClaim, maxVolumeClaims+1)
+	for i := range tooMany {
+		tooMany[i] = domain.VolumeClaim{Name: fmt.Sprintf("data-%d", i), MountPath: fmt.Sprintf("/data/%d", i)}
+	}
+	tests := []struct {
+		name    string
+		volumes []domain.VolumeClaim
+	}{
+		{"too many claims", tooMany},
+		{"traversal path", []domain.VolumeClaim{{Name: "data", MountPath: "/var/../etc"}}},
+		{"engine syntax injection", []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib,source=/etc"}}},
+		{"overlong path", []domain.VolumeClaim{{Name: "data", MountPath: "/" + strings.Repeat("a", maxVolumePathSegment+1)}}},
+		{"overlapping paths", []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib"}, {Name: "cache", MountPath: "/var/lib/cache"}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := nativeSpec()
+			spec.Volumes = tc.volumes
+			if _, err := Validate(spec, NativeCapabilities()); err == nil || !IsCode(err, CodeInvalidSpec) {
+				t.Fatalf("invalid volume declarations error=%v, want invalid_spec", err)
 			}
 		})
 	}

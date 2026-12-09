@@ -464,6 +464,9 @@ func (w *AssignmentWorker) flushStopConfirmations(ctx context.Context) []error {
 }
 
 func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
+	if len(spec.Volumes) > 0 {
+		return errors.New("distributed agent assignments cannot use local volumes until durable owner-node pinning and mount support are available")
+	}
 	needsSecretRedaction := len(spec.SecretRefs) > 0
 	file, err := w.artifacts.OpenDigest(spec.Digest)
 	if err != nil {

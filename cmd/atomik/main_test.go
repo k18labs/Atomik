@@ -47,17 +47,17 @@ func TestManifestCapabilitiesIncludeEmbeddedWASMButNotDisabledOCI(t *testing.T) 
 	}
 }
 
-func TestServerManifestCapabilitiesEnableOnlyReportedSignatureVerifiers(t *testing.T) {
+func TestServerManifestCapabilitiesEnableOnlyReportedSignatureVerifiersAndVolumes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"features":{"signature_verification":true},"runtimes":{"native":{"verify_signatures":true},"wasm":{"verify_signatures":true},"oci":{"verify_signatures":false}}}`))
+		_, _ = w.Write([]byte(`{"features":{"signature_verification":true},"runtimes":{"native":{"verify_signatures":true},"wasm":{"verify_signatures":true},"oci":{"verify_signatures":false,"local_volumes":true}}}`))
 	}))
 	defer server.Close()
 	client := &cli{endpoint: server.URL, token: "test-token", http: server.Client(), out: io.Discard, errOut: io.Discard}
-	caps, err := client.serverManifestCapabilities(false)
+	caps, err := client.serverManifestCapabilities(true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !caps.ArtifactSignatureVerifier || !caps.Runtimes[domain.RuntimeNative].VerifySignatures || !caps.Runtimes[domain.RuntimeWASM].VerifySignatures || caps.Runtimes[domain.RuntimeOCI].Available {
+	if !caps.ArtifactSignatureVerifier || !caps.Runtimes[domain.RuntimeNative].VerifySignatures || !caps.Runtimes[domain.RuntimeWASM].VerifySignatures || !caps.Runtimes[domain.RuntimeOCI].Available || !caps.Runtimes[domain.RuntimeOCI].SupportsLocalVolumes {
 		t.Fatalf("server signature capabilities were not applied faithfully: %#v", caps)
 	}
 }

@@ -73,6 +73,7 @@ func run(args []string) error {
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
 	signatureTrustDir := flags.String("signature-trust-dir", "", "operator-managed directory of trusted OpenSSH Ed25519 .pub keys for Seal signatures")
 	ociEngine := flags.String("oci-engine", "", "enable OCI workloads using this Docker or Podman CLI executable")
+	volumeRoot := flags.String("volume-root", "", "private existing Linux directory for standalone OCI persistent volume claims")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
 	agentListen := flags.String("agent-listen", "", "optional mTLS agent heartbeat listener address")
 	agentServerCert := flags.String("agent-tls-cert", "", "server certificate for the mTLS agent listener")
@@ -87,6 +88,9 @@ func run(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	}
+	if strings.TrimSpace(*volumeRoot) != "" && strings.TrimSpace(*ociEngine) == "" {
+		return errors.New("--volume-root requires --oci-engine")
 	}
 	if err := validateAgentListenerOptions(*agentListen, *agentServerCert, *agentServerKey, *agentClientCA); err != nil {
 		return err
@@ -181,7 +185,7 @@ func run(args []string) error {
 		capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeNative, nativeCaps)
 	}
 	if *ociEngine != "" {
-		ociRuntime, err = oci.NewWithEngineAndRecoveryFile(*ociEngine, filepath.Join(*dataDir, "containers.json"))
+		ociRuntime, err = oci.NewWithEngineRecoveryAndVolumeRoot(*ociEngine, filepath.Join(*dataDir, "containers.json"), *volumeRoot)
 		if err != nil {
 			return errors.Join(fmt.Errorf("initialize OCI runtime: %w", err), nativeRuntime.Close(), logStore.Close())
 		}
@@ -199,7 +203,7 @@ func run(args []string) error {
 				domain.IsolationRestricted: true,
 			},
 			EnforcesCPU: ociCaps.EnforcesCPU, EnforcesMemory: ociCaps.EnforcesMemory, EnforcesPIDs: ociCaps.EnforcesPIDs,
-			HealthChecks: map[string]bool{"process": true},
+			HealthChecks: map[string]bool{"process": true}, SupportsLocalVolumes: ociCaps.SupportsLocalVolumes,
 		})
 	}
 	wasmRuntime, err := wasm.New(wasm.WithArtifactSignatureVerifier(signatureVerifier))

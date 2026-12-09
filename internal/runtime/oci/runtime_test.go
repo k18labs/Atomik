@@ -82,6 +82,16 @@ func newRecoveryFake(t *testing.T) (*Runtime, string, string) {
 	return r, statePath, recoveryPath
 }
 
+func newVolumeFake(t *testing.T, root, recoveryPath string) *Runtime {
+	t.Helper()
+	t.Setenv("ATOMIK_OCI_FAKE_STATE", filepath.Join(t.TempDir(), "engine.json"))
+	r, err := NewWithEngineRecoveryAndVolumeRoot(fakeEngine, recoveryPath, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func readFake(t *testing.T, path string) fakeRecord {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -164,6 +174,163 @@ func TestOCIRuntimeLifecycleUsesSafeArgumentArraysAndHardLimits(t *testing.T) {
 	}
 	if _, err := r.Inspect(context.Background(), handle); !errors.Is(err, ErrUnknownHandle) {
 		t.Fatalf("cleaned handle was retained: %v", err)
+	}
+}
+
+func TestOCILocalVolumeMountPersistsAcrossCleanupAndRestart(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("persistent local OCI volumes require Linux no-follow directory resolution")
+	}
+	root := filepath.Join(t.TempDir(), "volume-root")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	recovery := filepath.Join(t.TempDir(), "daemon", "containers.json")
+	r := newVolumeFake(t, root, recovery)
+	spec := ociSpec()
+	spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
+	spec.RuntimeOwnerID = "12345678-1234-1234-1234-123456789abc"
+	prepared, err := r.Prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared.mounts) != 1 {
+		t.Fatalf("prepared mounts=%#v, want one", prepared.mounts)
+	}
+	claimPath := prepared.mounts[0].source
+	if err := os.WriteFile(filepath.Join(claimPath, "keep.txt"), []byte("persistent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := r.StartOwned(context.Background(), prepared, OwnerIdentity{AtomID: "atom-123", Generation: 1, Replica: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := readFake(t, filepath.Join(filepath.Dir(os.Getenv("ATOMIK_OCI_FAKE_STATE")), "engine.json")).Calls[0]
+	foundMount := false
+	for i := 0; i+1 < len(create); i++ {
+		if create[i] == "--mount" && create[i+1] == "type=bind,source="+claimPath+",target=/var/lib/app,rw" {
+			foundMount = true
+		}
+	}
+	if !foundMount {
+		t.Fatalf("OCI create did not include persistent mount: %v", create)
+	}
+	if err := r.Stop(context.Background(), handle, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Cleanup(context.Background(), handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newVolumeFake(t, root, recovery)
+	restartedSpec, err := restarted.Prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restartedSpec.mounts[0].source; got != claimPath {
+		t.Fatalf("claim path changed after restart: got %q want %q", got, claimPath)
+	}
+	renamedSpec := spec
+	renamedSpec.Name = "renamed-worker"
+	renamedSpec.Namespace = "renamed-namespace"
+	renamed, err := restarted.Prepare(context.Background(), renamedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := renamed.mounts[0].source; got != claimPath {
+		t.Fatalf("claim path changed after atom rename: got %q want %q", got, claimPath)
+	}
+	contents, err := os.ReadFile(filepath.Join(claimPath, "keep.txt"))
+	if err != nil || string(contents) != "persistent" {
+		t.Fatalf("persistent claim data was removed or changed: %q, %v", contents, err)
+	}
+}
+
+func TestOCIVolumeRootAndClaimRejectSymlinks(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("Linux no-follow directory resolution is not available on Windows")
+	}
+	base := t.TempDir()
+	actualRoot := filepath.Join(base, "actual")
+	if err := os.Mkdir(actualRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(base, "root-link")
+	if err := os.Symlink(actualRoot, rootLink); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	recovery := filepath.Join(t.TempDir(), "daemon", "containers.json")
+	t.Setenv("ATOMIK_OCI_FAKE_STATE", filepath.Join(t.TempDir(), "engine.json"))
+	if _, err := NewWithEngineRecoveryAndVolumeRoot(fakeEngine, recovery, rootLink); err == nil {
+		t.Fatal("symlinked volume root was accepted")
+	}
+	r := newVolumeFake(t, actualRoot, filepath.Join(t.TempDir(), "daemon", "containers.json"))
+	ownerID := "12345678-1234-1234-1234-123456789abc"
+	if err := os.Mkdir(filepath.Join(actualRoot, "owners"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(actualRoot, "owners", ownerID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(base, "victim")
+	if err := os.Mkdir(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(actualRoot, "owners", ownerID, "data")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	spec := ociSpec()
+	spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
+	spec.RuntimeOwnerID = ownerID
+	if _, err := r.Prepare(context.Background(), spec); err == nil {
+		t.Fatal("symlinked claim directory was accepted")
+	}
+}
+
+func TestOCIVolumeRootRejectsSpecialModeBits(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("Linux no-follow directory resolution is not available on Windows")
+	}
+	root := filepath.Join(t.TempDir(), "volumes")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o700|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootInfo.Mode()&os.ModeSticky == 0 {
+		t.Fatal("test root did not retain the sticky bit")
+	}
+	if _, err := validateVolumeRoot(root); err == nil {
+		t.Fatal("volume root validation accepted the sticky bit")
+	}
+	t.Setenv("ATOMIK_OCI_FAKE_STATE", filepath.Join(t.TempDir(), "engine.json"))
+	recovery := filepath.Join(t.TempDir(), "daemon", "containers.json")
+	if _, err := NewWithEngineRecoveryAndVolumeRoot(fakeEngine, recovery, root); err == nil {
+		t.Fatal("volume root with sticky mode bit was accepted as exactly mode 0700")
+	}
+}
+
+func TestOCIPrepareRejectsVolumesWithoutConfiguredRoot(t *testing.T) {
+	r, _ := newFake(t)
+	spec := ociSpec()
+	spec.RuntimeOwnerID = "12345678-1234-1234-1234-123456789abc"
+	spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
+	if _, err := r.Prepare(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "operator-configured private volume root") {
+		t.Fatalf("volume prepare without configured root should fail with guidance, got %v", err)
+	}
+	caps, err := r.Capabilities(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.SupportsLocalVolumes {
+		t.Fatal("OCI runtime advertised local volumes without a configured root")
 	}
 }
 

@@ -31,26 +31,35 @@ const (
 // AtomSpec is immutable desired workload configuration. Runtime is explicit so
 // an unsupported provider can be rejected instead of guessed or downgraded.
 type AtomSpec struct {
-	SchemaVersion int                  `json:"schema_version"`
-	Name          string               `json:"name"`
-	Namespace     string               `json:"namespace,omitempty"`
-	Runtime       RuntimeKind          `json:"runtime"`
-	Artifact      string               `json:"artifact"`
-	Replicas      int                  `json:"replicas"`
-	Resources     ResourceRequest      `json:"resources"`
-	Placement     PlacementConstraints `json:"placement,omitempty"`
-	Suspended     bool                 `json:"suspended,omitempty"`
-	Security      SecurityContract     `json:"security"`
-	Health        HealthCheck          `json:"health,omitempty"`
-	Restart       RestartPolicy        `json:"restart,omitempty"`
-	Network       NetworkRequirement   `json:"network,omitempty"`
-	Deployment    DeploymentPolicy     `json:"deployment,omitempty"`
-	Environment   map[string]string    `json:"environment,omitempty"`
-	SecretRefs    map[string]string    `json:"secret_refs,omitempty"`
-	SecretEnvKeys []string             `json:"-"`
-	Args          []string             `json:"args,omitempty"`
-	WorkingDir    string               `json:"working_dir,omitempty"`
-	Digest        string               `json:"digest,omitempty"`
+	SchemaVersion  int                  `json:"schema_version"`
+	Name           string               `json:"name"`
+	Namespace      string               `json:"namespace,omitempty"`
+	Runtime        RuntimeKind          `json:"runtime"`
+	Artifact       string               `json:"artifact"`
+	Replicas       int                  `json:"replicas"`
+	Resources      ResourceRequest      `json:"resources"`
+	Placement      PlacementConstraints `json:"placement,omitempty"`
+	Suspended      bool                 `json:"suspended,omitempty"`
+	Security       SecurityContract     `json:"security"`
+	Health         HealthCheck          `json:"health,omitempty"`
+	Restart        RestartPolicy        `json:"restart,omitempty"`
+	Network        NetworkRequirement   `json:"network,omitempty"`
+	Deployment     DeploymentPolicy     `json:"deployment,omitempty"`
+	Volumes        []VolumeClaim        `json:"volumes,omitempty"`
+	Environment    map[string]string    `json:"environment,omitempty"`
+	SecretRefs     map[string]string    `json:"secret_refs,omitempty"`
+	SecretEnvKeys  []string             `json:"-"`
+	Args           []string             `json:"args,omitempty"`
+	WorkingDir     string               `json:"working_dir,omitempty"`
+	Digest         string               `json:"digest,omitempty"`
+	RuntimeOwnerID string               `json:"-" toml:"-"`
+}
+
+// VolumeClaim names persistent local storage and its in-container mount point.
+// Host paths are derived by the selected runtime and never come from manifests.
+type VolumeClaim struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mount_path"`
 }
 
 type ResourceRequest struct {

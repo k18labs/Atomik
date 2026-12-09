@@ -19,17 +19,20 @@ import (
 )
 
 const (
-	maxNameLength       = 63
-	maxReplicas         = 10000
-	maxCPURequest       = int64(1_000_000_000)
-	maxMemoryRequest    = int64(1 << 50)
-	maxPIDRequest       = int64(1_000_000)
-	maxCPULimit         = int64(1_000_000_000)
-	maxMemoryLimit      = int64(1 << 50)
-	maxPIDLimit         = int64(1_000_000)
-	maxArtifactPathSize = 4096
-	minWASMMemoryLimit  = int64(64 << 10)
-	maxWASMMemoryLimit  = int64(4 << 30)
+	maxVolumeClaims      = 8
+	maxVolumeMountPath   = 1024
+	maxVolumePathSegment = 255
+	maxNameLength        = 63
+	maxReplicas          = 10000
+	maxCPURequest        = int64(1_000_000_000)
+	maxMemoryRequest     = int64(1 << 50)
+	maxPIDRequest        = int64(1_000_000)
+	maxCPULimit          = int64(1_000_000_000)
+	maxMemoryLimit       = int64(1 << 50)
+	maxPIDLimit          = int64(1_000_000)
+	maxArtifactPathSize  = 4096
+	minWASMMemoryLimit   = int64(64 << 10)
+	maxWASMMemoryLimit   = int64(4 << 30)
 )
 
 type Code string
@@ -61,14 +64,15 @@ func IsCode(err error, code Code) bool {
 }
 
 type RuntimeCapabilities struct {
-	Available        bool
-	IsolationClasses map[domain.IsolationClass]bool
-	VerifySignatures bool
-	AllowPrivileged  bool
-	EnforcesCPU      bool
-	EnforcesMemory   bool
-	EnforcesPIDs     bool
-	HealthChecks     map[string]bool
+	Available            bool
+	IsolationClasses     map[domain.IsolationClass]bool
+	VerifySignatures     bool
+	AllowPrivileged      bool
+	EnforcesCPU          bool
+	EnforcesMemory       bool
+	EnforcesPIDs         bool
+	HealthChecks         map[string]bool
+	SupportsLocalVolumes bool
 }
 
 type NetworkProviderCapabilities struct {
@@ -182,6 +186,39 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	if spec.Replicas < 1 || spec.Replicas > maxReplicas {
 		return Result{}, invalid("replicas", "must be between 1 and %d", maxReplicas)
+	}
+	if len(spec.Volumes) > maxVolumeClaims {
+		return Result{}, invalid("volumes", "at most 8 local persistent volume claims are allowed")
+	}
+	seenVolumeNames := make(map[string]struct{}, len(spec.Volumes))
+	seenMountPaths := make(map[string]struct{}, len(spec.Volumes))
+	volumeMountPaths := make([]string, 0, len(spec.Volumes))
+	for _, volume := range spec.Volumes {
+		if !validName(volume.Name) {
+			return Result{}, invalid("volumes.name", "must be a lowercase DNS-style claim name")
+		}
+		if _, exists := seenVolumeNames[volume.Name]; exists {
+			return Result{}, invalid("volumes.name", "claim names must be unique")
+		}
+		seenVolumeNames[volume.Name] = struct{}{}
+		if !path.IsAbs(volume.MountPath) || path.Clean(volume.MountPath) != volume.MountPath || volume.MountPath == "/" || len(volume.MountPath) > maxVolumeMountPath || strings.ContainsAny(volume.MountPath, ",=\\\x00\r\n") {
+			return Result{}, invalid("volumes.mount_path", "must be a clean absolute container path under 1024 bytes, not /, and contain no commas or control characters")
+		}
+		for _, component := range strings.Split(strings.TrimPrefix(volume.MountPath, "/"), "/") {
+			if len(component) > maxVolumePathSegment {
+				return Result{}, invalid("volumes.mount_path", "path components must be under 256 bytes")
+			}
+		}
+		if _, exists := seenMountPaths[volume.MountPath]; exists {
+			return Result{}, invalid("volumes.mount_path", "mount paths must be unique")
+		}
+		seenMountPaths[volume.MountPath] = struct{}{}
+		for _, existing := range volumeMountPaths {
+			if strings.HasPrefix(volume.MountPath, existing+"/") || strings.HasPrefix(existing, volume.MountPath+"/") {
+				return Result{}, invalid("volumes.mount_path", "mount paths must not overlap")
+			}
+		}
+		volumeMountPaths = append(volumeMountPaths, volume.MountPath)
 	}
 	if strings.TrimSpace(spec.Artifact) == "" || strings.ContainsRune(spec.Artifact, '\x00') || len(spec.Artifact) > maxArtifactPathSize {
 		return Result{}, invalid("artifact", "must be a non-empty path of at most %d bytes without NUL bytes", maxArtifactPathSize)
@@ -311,6 +348,11 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	runtimeCaps, ok := capabilities.Runtimes[spec.Runtime]
 	if !ok || !runtimeCaps.Available {
 		return Result{}, &Error{Code: CodeUnsupportedRuntime, Field: "runtime", Message: fmt.Sprintf("runtime %q is unavailable", spec.Runtime)}
+	}
+	if len(spec.Volumes) > 0 {
+		if spec.Runtime != domain.RuntimeOCI || !runtimeCaps.SupportsLocalVolumes {
+			return Result{}, unsupported("volumes", "local persistent volumes are supported only by standalone OCI when an operator-configured volume root is available")
+		}
 	}
 	if spec.Security.Isolation != domain.IsolationTrusted && spec.Security.Isolation != domain.IsolationRestricted && spec.Security.Isolation != domain.IsolationStrong {
 		return Result{}, invalid("security.isolation", "must be trusted, restricted, or strong")
