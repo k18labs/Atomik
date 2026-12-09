@@ -24,7 +24,7 @@ Create an artifact signature with Seal and pass its separate signature file thro
 [atom]
 name = "backend"
 runtime = "native"
-artifact = "/var/lib/atomik/artifacts/<sha256>
+artifact = "/var/lib/atomik/artifacts/<sha256>"
 digest = "sha256:<64 lowercase hex characters>"
 
 [security]

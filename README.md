@@ -117,7 +117,7 @@ Import an executable into the private content-addressed store under the same dat
 atomik artifact import --data-dir /path/to/atomik-state ./server
 ```
 
-Use the printed `Path` as `[atom].artifact` and its `Digest` as `[atom].digest`. Imports are limited to 1 GiB. On POSIX systems the files are read-only to other users; Windows requires a restrictive data directory ACL. Signatures and publisher identity are not checked.
+Use the printed `Path` as `[atom].artifact` and its `Digest` as `[atom].digest`. Imports are limited to 1 GiB. On POSIX systems the files are read-only to other users; Windows requires a restrictive data directory ACL. Artifact import does not verify signatures or publisher identity; runtime signature checks are described in [artifact-signatures.md](docs/artifact-signatures.md).
 
 Hard native limits require an operator-provisioned, writable cgroup v2 subtree with `cpu`, `memory`, and `pids` delegated and enabled. Set `ATOMIK_CGROUP_ROOT` to that subtree in both shells before starting the daemon or validating manifests. Atomik checks `clone3(CLONE_INTO_CGROUP)` support and rejects limits if the probe fails; it never starts a workload without the requested limits as a fallback. It does not enable controllers in a parent cgroup.
 
