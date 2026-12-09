@@ -848,6 +848,13 @@ func (b *EtcdAtomBackend) classifyUpdateCompareFailure(ctx context.Context, atom
 		if _, _, exists, err := b.store.Get(ctx, key); err != nil {
 			return err
 		} else if exists {
+			latest, _, latestCounter, _, _, snapshotErr := b.readAtomSnapshot(ctx, atomID)
+			if snapshotErr != nil {
+				return snapshotErr
+			}
+			if latest.Metadata.Generation != expectedGeneration || latest.Metadata.ResourceVersion != expectedResourceVersion || latestCounter.Count != previousCount {
+				return ErrConflict
+			}
 			return fmt.Errorf("%w: next revision or audit key exists without a committed atom update", errInvalidEtcdEncoding)
 		}
 	}
