@@ -196,7 +196,7 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 	return Capabilities{
 		Runtime: domain.RuntimeOCI, Engine: filepath.Base(r.engine),
 		EnforcesCPU: true, EnforcesMemory: true, EnforcesPIDs: true,
-		SupportsHealth: true, HealthChecks: []string{"process"}, SupportsLogCapture: false,
+		SupportsHealth: true, HealthChecks: []string{"process"}, SupportsLogCapture: true,
 	}, nil
 }
 
@@ -532,8 +532,17 @@ func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 	return nil
 }
 
-func (r *Runtime) Logs(context.Context, Handle) (io.ReadCloser, error) {
-	return nil, fmt.Errorf("OCI log capture is unsupported: %w", ErrUnsupportedPolicy)
+func (r *Runtime) Logs(ctx context.Context, handle Handle) (io.ReadCloser, error) {
+	if !r.knownHandle(handle) {
+		return nil, ErrUnknownHandle
+	}
+	// Fetch a bounded recent snapshot. The runtime-neutral adapter applies its
+	// own byte tail limit before returning logs through the management API.
+	output, err := r.run(ctx, "logs", "--tail", "1000", handle.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read OCI container logs: %w", err)
+	}
+	return io.NopCloser(strings.NewReader(output)), nil
 }
 
 func (r *Runtime) knownHandle(handle Handle) bool {

@@ -95,6 +95,12 @@ func main() {
 		} else {
 			fmt.Printf("%s 0\n", c.State)
 		}
+	case "logs":
+		if len(args) < 4 || args[1] != "--tail" || args[2] != "1000" {
+			fmt.Fprintln(os.Stderr, "missing bounded log request")
+			os.Exit(2)
+		}
+		fmt.Println("fake workload output")
 	case "ps":
 		filter := ""
 		for i := 1; i+1 < len(args); i++ {

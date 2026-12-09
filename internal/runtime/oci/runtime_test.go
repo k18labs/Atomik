@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,6 +136,15 @@ func TestOCIRuntimeLifecycleUsesSafeArgumentArraysAndHardLimits(t *testing.T) {
 	if err != nil || status.State != ProcessRunning {
 		t.Fatalf("inspect running: %#v %v", status, err)
 	}
+	logs, err := r.Logs(context.Background(), handle)
+	if err != nil {
+		t.Fatalf("read OCI logs: %v", err)
+	}
+	logBytes, err := io.ReadAll(logs)
+	_ = logs.Close()
+	if err != nil || string(logBytes) != "fake workload output" {
+		t.Fatalf("OCI logs = %q, error = %v", logBytes, err)
+	}
 	if err := r.Stop(context.Background(), handle, 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +233,7 @@ func TestOCIRuntimeRejectsMalformedInspectState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !caps.SupportsHealth || !reflect.DeepEqual(caps.HealthChecks, []string{"process"}) || caps.SupportsLogCapture {
+	if !caps.SupportsHealth || !reflect.DeepEqual(caps.HealthChecks, []string{"process"}) || !caps.SupportsLogCapture {
 		t.Fatalf("advertised OCI capabilities do not match implementation: %#v", caps)
 	}
 }
