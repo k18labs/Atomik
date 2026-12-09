@@ -9,42 +9,95 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+
+	"github.com/k18labs/atomik/internal/domain"
 )
 
-const maxAssignmentResponse = 64 << 20
+const maxAssignmentResponse = maxAssignmentPageBytes
+
+const maxAssignmentsPerPoll = 100_000
 
 // ListAssignments returns unresolved assignments for the authenticated node.
 func (c *Client) ListAssignments(ctx context.Context, nodeID string) ([]AssignmentEnvelope, error) {
 	if err := c.validateNodeID(nodeID); err != nil {
 		return nil, err
 	}
+	items := make([]AssignmentEnvelope, 0)
+	specs := make(map[string]*domain.AtomSpec)
+	for offset := 0; ; {
+		page, err := c.listAssignmentsPage(ctx, nodeID, offset)
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Items) == 0 && page.HasMore || len(page.Items) > assignmentFeedPageSize || page.NextOffset != offset+len(page.Items) {
+			return nil, errors.New("invalid agent assignment page")
+		}
+		if len(items)+len(page.Items) > maxAssignmentsPerPoll {
+			return nil, errors.New("agent assignment count exceeds poll limit")
+		}
+		for i := range page.Items {
+			item := page.Items[i]
+			key := item.Assignment.AtomID + "/" + strconv.FormatInt(item.Assignment.Generation, 10)
+			if item.SpecCurrent {
+				if item.Spec != nil {
+					spec := *item.Spec
+					specs[key] = &spec
+					item.Spec = specs[key]
+				} else if spec := specs[key]; spec != nil {
+					item.Spec = spec
+				} else {
+					return nil, errors.New("assignment page omitted a current workload spec")
+				}
+			} else {
+				delete(specs, key)
+				item.Spec = nil
+			}
+			page.Items[i] = item
+		}
+		items = append(items, page.Items...)
+		if !page.HasMore {
+			return items, nil
+		}
+		if page.NextOffset <= offset {
+			return nil, errors.New("invalid agent assignment page cursor")
+		}
+		offset = page.NextOffset
+	}
+}
+
+func (c *Client) listAssignmentsPage(ctx context.Context, nodeID string, offset int) (AssignmentPage, error) {
 	req, err := c.assignmentRequest(ctx, http.MethodGet, nodeID, "", nil)
 	if err != nil {
-		return nil, errors.New("unable to create assignment request")
+		return AssignmentPage{}, errors.New("unable to create assignment request")
 	}
+	query := req.URL.Query()
+	query.Set("limit", strconv.Itoa(assignmentFeedPageSize))
+	query.Set("offset", strconv.Itoa(offset))
+	req.URL.RawQuery = query.Encode()
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, errors.New("agent assignment request failed")
+		return AssignmentPage{}, errors.New("agent assignment request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("agent assignment request returned HTTP %d", resp.StatusCode)
+		return AssignmentPage{}, fmt.Errorf("agent assignment request returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAssignmentResponse+1))
 	if err != nil || len(body) > maxAssignmentResponse {
-		return nil, errors.New("invalid agent assignment response")
+		return AssignmentPage{}, errors.New("invalid agent assignment response")
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	var items []AssignmentEnvelope
-	if err := dec.Decode(&items); err != nil {
-		return nil, errors.New("invalid agent assignment response")
+	var page AssignmentPage
+	if err := dec.Decode(&page); err != nil || page.Items == nil {
+		return AssignmentPage{}, errors.New("invalid agent assignment response")
 	}
 	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) || items == nil {
-		return nil, errors.New("invalid agent assignment response")
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return AssignmentPage{}, errors.New("invalid agent assignment response")
 	}
-	return items, nil
+	return page, nil
 }
 
 // AcknowledgeAssignment confirms receipt of an assignment and its fencing epoch.

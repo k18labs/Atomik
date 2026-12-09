@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,11 @@ import (
 )
 
 const assignmentLeaseRenewal = 30 * time.Second
+
+const (
+	assignmentFeedPageSize = 64
+	maxAssignmentPageBytes = 4 << 20
+)
 
 type AssignmentStore interface {
 	GetNode(ctx context.Context, nodeID string) (state.NodeRecord, error)
@@ -31,8 +37,15 @@ type AssignmentStore interface {
 // AssignmentEnvelope binds the current immutable desired spec to an assignment
 // only while the workload generation still matches the reserved generation.
 type AssignmentEnvelope struct {
-	Assignment state.AssignmentRecord `json:"assignment"`
-	Spec       *domain.AtomSpec       `json:"spec,omitempty"`
+	Assignment  state.AssignmentRecord `json:"assignment"`
+	SpecCurrent bool                   `json:"spec_current"`
+	Spec        *domain.AtomSpec       `json:"spec,omitempty"`
+}
+
+type AssignmentPage struct {
+	Items      []AssignmentEnvelope `json:"items"`
+	NextOffset int                  `json:"next_offset"`
+	HasMore    bool                 `json:"has_more"`
 }
 
 type assignmentTransitionRequest struct {
@@ -114,7 +127,7 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
 		return
 	}
-	nodeID, ok := assignmentNodeID(r.URL.RawQuery)
+	nodeID, limit, offset, ok := assignmentPageQuery(r.URL.RawQuery)
 	if !ok {
 		http.Error(w, "invalid assignment query", http.StatusBadRequest)
 		return
@@ -126,35 +139,96 @@ func serveAssignmentList(w http.ResponseWriter, r *http.Request, store Assignmen
 		http.Error(w, "node is not authorized", http.StatusForbidden)
 		return
 	}
-	items := make([]AssignmentEnvelope, 0)
-	for offset := 0; ; {
-		page, err := store.ListAssignmentsForNode(r.Context(), nodeID, state.MaxPageLimit, offset)
-		if err != nil {
+	assignments, err := store.ListAssignmentsForNode(r.Context(), nodeID, limit, offset)
+	if err != nil {
+		writeAssignmentError(w, err)
+		return
+	}
+	page := AssignmentPage{Items: make([]AssignmentEnvelope, 0, len(assignments))}
+	sentSpecs := make(map[string]struct{})
+	for i, assignment := range assignments {
+		envelope := AssignmentEnvelope{Assignment: assignment}
+		atom, err := store.GetAtom(r.Context(), assignment.AtomID)
+		if err != nil && !errors.Is(err, state.ErrNotFound) {
 			writeAssignmentError(w, err)
 			return
 		}
-		for _, assignment := range page {
-			envelope := AssignmentEnvelope{Assignment: assignment}
-			atom, err := store.GetAtom(r.Context(), assignment.AtomID)
-			if err != nil {
-				writeAssignmentError(w, err)
-				return
-			}
-			if atom.Metadata.Generation == assignment.Generation {
+		if err == nil && atom.Metadata.Generation == assignment.Generation {
+			envelope.SpecCurrent = true
+			key := assignment.AtomID + "/" + strconv.FormatInt(assignment.Generation, 10)
+			if _, sent := sentSpecs[key]; !sent {
 				spec := atom.Spec
 				envelope.Spec = &spec
+				sentSpecs[key] = struct{}{}
 			}
-			items = append(items, envelope)
 		}
-		if len(page) < state.MaxPageLimit {
+		page.Items = append(page.Items, envelope)
+		page.NextOffset = offset + len(page.Items)
+		candidate, marshalErr := json.Marshal(page)
+		if marshalErr != nil {
+			writeAssignmentError(w, marshalErr)
+			return
+		}
+		if len(candidate) > maxAssignmentPageBytes {
+			page.Items = page.Items[:len(page.Items)-1]
+			if envelope.Spec != nil {
+				delete(sentSpecs, assignment.AtomID+"/"+strconv.FormatInt(assignment.Generation, 10))
+			}
+			page.NextOffset = offset + len(page.Items)
+			page.HasMore = true
+			if len(page.Items) == 0 {
+				http.Error(w, "assignment page exceeds response limit", http.StatusRequestEntityTooLarge)
+				return
+			}
 			break
 		}
-		offset += len(page)
+		if i == len(assignments)-1 && len(assignments) == limit {
+			page.HasMore = true
+		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(items); err != nil {
+	body, err := json.Marshal(page)
+	if err != nil || len(body) > maxAssignmentPageBytes {
+		http.Error(w, "unable to encode assignment page", http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}
+
+func assignmentPageQuery(rawQuery string) (string, int, int, bool) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil || len(query) < 1 || len(query) > 3 || len(query["node_id"]) != 1 || !validToken(query["node_id"][0], 128, false) {
+		return "", 0, 0, false
+	}
+	limit := assignmentFeedPageSize
+	offset := 0
+	if values, exists := query["limit"]; exists {
+		if len(values) != 1 {
+			return "", 0, 0, false
+		}
+		parsed, parseErr := strconv.Atoi(values[0])
+		if parseErr != nil || parsed < 1 || parsed > assignmentFeedPageSize {
+			return "", 0, 0, false
+		}
+		limit = parsed
+	}
+	if values, exists := query["offset"]; exists {
+		if len(values) != 1 {
+			return "", 0, 0, false
+		}
+		parsed, parseErr := strconv.Atoi(values[0])
+		if parseErr != nil || parsed < 0 || parsed > 10_000_000 {
+			return "", 0, 0, false
+		}
+		offset = parsed
+	}
+	for key := range query {
+		if key != "node_id" && key != "limit" && key != "offset" {
+			return "", 0, 0, false
+		}
+	}
+	return query["node_id"][0], limit, offset, true
 }
 
 func serveAssignmentTransition(w http.ResponseWriter, r *http.Request, store AssignmentStore, assignmentID, action string) {

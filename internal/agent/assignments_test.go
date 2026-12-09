@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,20 +145,62 @@ func TestAssignmentListIncludesSpecOnlyForMatchingGeneration(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
-	var got []AssignmentEnvelope
-	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode envelopes: %v", err)
+	var page AssignmentPage
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode page: %v", err)
 	}
+	got := page.Items
 	if len(got) != 2 || got[0].Assignment.ID != "assignment-a" || got[0].Spec == nil || got[0].Spec.Name != "demo" {
 		t.Fatalf("matching generation envelope=%#v", got)
 	}
-	if got[1].Assignment.ID != "assignment-stale" || got[1].Spec != nil {
+	if got[1].Assignment.ID != "assignment-stale" || got[1].Spec != nil || got[1].SpecCurrent {
 		t.Fatalf("stale generation envelope=%#v", got[1])
 	}
 	if store.getAtomCalls != 2 {
 		t.Fatalf("GetAtom calls=%d want 2", store.getAtomCalls)
 	}
 }
+
+func TestAssignmentListIsPaginatedAndSharesSpecsPerGeneration(t *testing.T) {
+	cert := certificate(t)
+	store := assignmentStoreFor(cert)
+	store.assignments = make([]state.AssignmentRecord, assignmentFeedPageSize+1)
+	for i := range store.assignments {
+		store.assignments[i] = state.AssignmentRecord{ID: "assignment-" + strconv.Itoa(i), AtomID: "atom-a", Generation: 3, NodeID: "node-a", FencingEpoch: int64(i + 1), State: state.AssignmentProposed}
+	}
+	rr := httptest.NewRecorder()
+	NewAssignmentHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "GET", "/v1/agent/assignments?node_id=node-a", "", true))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var page AssignmentPage
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != assignmentFeedPageSize || !page.HasMore || page.NextOffset != assignmentFeedPageSize {
+		t.Fatalf("first page has %d items, more=%v next=%d", len(page.Items), page.HasMore, page.NextOffset)
+	}
+	if page.Items[0].Spec == nil || !page.Items[0].SpecCurrent {
+		t.Fatal("first current generation assignment lacks its spec")
+	}
+	for i := 1; i < len(page.Items); i++ {
+		if page.Items[i].Spec != nil || !page.Items[i].SpecCurrent {
+			t.Fatalf("spec repeated or current marker missing at item %d", i)
+		}
+	}
+	rr = httptest.NewRecorder()
+	NewAssignmentHandler(store).ServeHTTP(rr, assignmentRequest(t, cert, "GET", "/v1/agent/assignments?node_id=node-a&limit=64&offset=64", "", true))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("second page status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.HasMore || page.NextOffset != assignmentFeedPageSize+1 {
+		t.Fatalf("second page=%#v", page)
+	}
+}
+
 func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {
 	cert := certificate(t)
 	for _, tc := range []struct {
@@ -184,6 +227,44 @@ func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestAssignmentClientFollowsPagesAndDeduplicatesSpecPointers(t *testing.T) {
+	calls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Query().Get("node_id") != "node-a" || r.URL.Query().Get("limit") != "64" {
+			t.Errorf("unexpected query: %s", r.URL.RawQuery)
+		}
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		page := AssignmentPage{Items: []AssignmentEnvelope{{
+			Assignment:  state.AssignmentRecord{ID: "assignment-" + strconv.Itoa(offset), AtomID: "atom-a", Generation: 7},
+			SpecCurrent: true,
+		}}}
+		if offset == 0 {
+			page.Items[0].Spec = &domain.AtomSpec{Name: "demo", Runtime: domain.RuntimeNative}
+			page.HasMore = true
+			page.NextOffset = 1
+		} else {
+			page.NextOffset = 2
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(page)
+	}))
+	defer server.Close()
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{serverURL: u, http: server.Client()}
+	items, err := client.ListAssignments(context.Background(), "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(items) != 2 || items[0].Spec == nil || items[1].Spec == nil || items[0].Spec != items[1].Spec {
+		t.Fatalf("calls=%d items=%#v", calls, items)
+	}
+}
+
 func TestAssignmentRejectsBadPathQueryAndBody(t *testing.T) {
 	cert := certificate(t)
 	for _, tc := range []struct{ name, method, path, body string }{{"unknown query", "GET", "/v1/agent/assignments?node_id=node-a&other=x", ""}, {"duplicate node", "GET", "/v1/agent/assignments?node_id=node-a&node_id=node-b", ""}, {"bad action", "POST", "/v1/agent/assignments/assignment-a/delete?node_id=node-a", `{"fencing_epoch":4}`}, {"bad epoch", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":0}`}, {"unknown json", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":4,"node_id":"node-a"}`}, {"trailing json", "POST", "/v1/agent/assignments/assignment-a/ack?node_id=node-a", `{"fencing_epoch":4} {}`}} {
@@ -228,7 +309,7 @@ func TestAssignmentClientMethodsUseExpectedRoutes(t *testing.T) {
 		requests = append(requests, r.Method+" "+r.URL.RequestURI()+" "+string(r.Method)+"/"+string(rune(body.FencingEpoch)))
 		if r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[]`))
+			_, _ = w.Write([]byte(`{"items":[],"next_offset":0,"has_more":false}`))
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
