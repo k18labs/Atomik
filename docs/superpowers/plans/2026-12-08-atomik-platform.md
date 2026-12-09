@@ -101,7 +101,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Verify Seal v1 detached Ed25519 signatures for Linux native and WASI file artifacts against operator-managed public keys; recheck the admitted digest at execution and keep unsupported runtimes fail-closed.
 - [ ] Implement enforceable Bonds using an authenticated provider that confirms assignment-scoped install, recovery, and cleanup.
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
-- [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
+- [x] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions. SQLite full-disk transaction rollback now has dedicated failure-injection coverage; agent partition/recovery, deployment preparation/rollback, and manifest fuzz coverage are also present.
 - [x] Add reproducible Linux release builds with local archive/checksum verification and a tag-only SBOM/provenance attestation workflow; the release workflow has not yet been run on a version tag.
 - [x] Add the scheduler benchmark tool and preliminary Windows AMD64 and Linux AMD64 reports; repeat Linux runs, Linux ARM64, durable-commit, startup, RSS, CPU, and recovery measurements remain open.
 - [ ] Complete distributed partition/recovery failure coverage and shared-state fencing before enabling general distributed operation.
