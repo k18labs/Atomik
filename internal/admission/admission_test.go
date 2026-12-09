@@ -86,6 +86,16 @@ func TestValidateRejectsUnimplementedRollingStrategy(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsUnimplementedAutomaticRollback(t *testing.T) {
+	spec := nativeSpec()
+	spec.Deployment.RollbackOnFailure = true
+	_, err := Validate(spec, NativeCapabilities())
+	var admissionErr *Error
+	if !errors.As(err, &admissionErr) || admissionErr.Code != CodeUnsupportedCapability || admissionErr.Field != "deployment.rollback_on_failure" {
+		t.Fatalf("automatic rollback error = %#v", err)
+	}
+}
+
 func TestValidateRejectsUnsupportedRuntimeAndIsolation(t *testing.T) {
 	tests := []struct {
 		name   string

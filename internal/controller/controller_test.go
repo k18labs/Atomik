@@ -320,6 +320,129 @@ func TestRollingUpdateWaitsForReplacementReadinessBeforeStoppingOldReplica(t *te
 	}
 }
 
+func TestRollingUpdateMaxUnavailableAllowsCapacityBoundedProgress(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		maxUnavailable int
+		wantStops      int
+	}{
+		{name: "zero unavailable preserves old replica", maxUnavailable: 0, wantStops: 0},
+		{name: "one unavailable frees capacity", maxUnavailable: 1, wantStops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			atom := testAtom()
+			store, runtime := newMemoryStore(atom), newFakeRuntime()
+			c := newTestController(store, runtime)
+			c.nodeProvider = func() (scheduler.Node, error) {
+				return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+					Runtimes: []domain.RuntimeKind{domain.RuntimeNative}, Capacity: atom.Spec.Resources,
+					IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+			}
+			if err := c.ReconcileOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			updated := store.atom()
+			updated.Spec.Artifact = "/bin/new-backend"
+			updated.Spec.Deployment = domain.DeploymentPolicy{Strategy: "rolling", MaxUnavailable: test.maxUnavailable}
+			updated.Metadata.Generation++
+			updated.Metadata.ResourceVersion++
+			store.mu.Lock()
+			store.atoms[updated.Metadata.ID] = updated
+			store.mu.Unlock()
+
+			if err := c.ReconcileOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			starts, stops, _ := runtime.counts()
+			if starts != 1 || stops != test.wantStops {
+				t.Fatalf("capacity-boundary rollout starts/stops = %d/%d, want 1/%d", starts, stops, test.wantStops)
+			}
+			if test.wantStops == 0 {
+				oldStatus, err := runtime.Inspect(context.Background(), adapter.Handle{Runtime: domain.RuntimeNative, ID: "process-1"})
+				if err != nil || oldStatus.State != adapter.ProcessRunning {
+					t.Fatalf("max_unavailable=0 must preserve the old replica: status=%#v err=%v", oldStatus, err)
+				}
+			} else if c.totalInstances() != 0 {
+				t.Fatalf("max_unavailable=1 did not reclaim capacity; tracked processes=%d", c.totalInstances())
+			}
+			if test.maxUnavailable == 1 {
+				if err := c.ReconcileOnce(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				starts, _, _ = runtime.counts()
+				if starts != 2 {
+					t.Fatalf("replacement did not start after capacity was reclaimed: starts=%d", starts)
+				}
+			}
+		})
+	}
+}
+
+func TestRollingReplacementFailureKeepsOldGenerationRunning(t *testing.T) {
+	atom := testAtom()
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	updated := store.atom()
+	updated.Spec.Artifact = "/bin/new-backend"
+	updated.Spec.Deployment.Strategy = "rolling"
+	updated.Metadata.Generation++
+	updated.Metadata.ResourceVersion++
+	store.mu.Lock()
+	store.atoms[updated.Metadata.ID] = updated
+	store.mu.Unlock()
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	persisted := store.atom()
+	if persisted.Status.Rollout == nil || persisted.Status.Rollout.Phase != "Failed" || persisted.Status.Rollout.Reason != "ReplacementFailed" || persisted.Status.Rollout.OldReplicas != 1 || persisted.Status.Rollout.ReadyReplicas != 1 {
+		t.Fatalf("replacement failure was not durably recorded while preserving old readiness: %#v", persisted.Status)
+	}
+	oldStatus, err := runtime.Inspect(context.Background(), adapter.Handle{Runtime: domain.RuntimeNative, ID: "process-1"})
+	if err != nil || oldStatus.State != adapter.ProcessRunning {
+		t.Fatalf("old generation should remain running after replacement failure: status=%#v err=%v", oldStatus, err)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops, _ := runtime.counts()
+	if starts != 1 || stops != 0 {
+		t.Fatalf("failed rollout retried or stopped the old generation unexpectedly: starts=%d stops=%d", starts, stops)
+	}
+}
+
+func TestUpdateStatusPersistsRolloutOnlyChanges(t *testing.T) {
+	store := newMemoryStore(testAtom())
+	c := newTestController(store, newFakeRuntime())
+	atom := store.atom()
+	first := &domain.RolloutStatus{PreviousGeneration: 1, TargetGeneration: 2, DesiredReplicas: 1, Phase: "Progressing", UpdatedAt: time.Now().UTC()}
+	if err := c.updateStatusWithRollout(context.Background(), &atom, domain.PhasePending, "RolloutSchedulingPending", "waiting for capacity", 0, 0, first); err != nil {
+		t.Fatal(err)
+	}
+	resourceVersion := atom.Metadata.ResourceVersion
+	second := *first
+	second.UpdatedReplicas = 1
+	second.UpdatedAt = second.UpdatedAt.Add(time.Second)
+	if err := c.updateStatusWithRollout(context.Background(), &atom, domain.PhasePending, "RolloutSchedulingPending", "waiting for capacity", 0, 0, &second); err != nil {
+		t.Fatal(err)
+	}
+	persisted := store.atom()
+	if atom.Metadata.ResourceVersion != resourceVersion+1 || persisted.Status.Rollout == nil || persisted.Status.Rollout.UpdatedReplicas != 1 || !persisted.Status.Rollout.UpdatedAt.Equal(second.UpdatedAt) {
+		t.Fatalf("rollout-only status update was skipped: version=%d status=%#v", atom.Metadata.ResourceVersion, persisted.Status.Rollout)
+	}
+	stableVersion := atom.Metadata.ResourceVersion
+	second.UpdatedAt = second.UpdatedAt.Add(time.Minute)
+	if err := c.updateStatusWithRollout(context.Background(), &atom, domain.PhasePending, "RolloutSchedulingPending", "waiting for capacity", 0, 0, &second); err != nil {
+		t.Fatal(err)
+	}
+	if atom.Metadata.ResourceVersion != stableVersion || !atom.Status.Rollout.UpdatedAt.Equal(persisted.Status.Rollout.UpdatedAt) {
+		t.Fatalf("unchanged rollout state churned resource version or timestamp: atom=%#v", atom.Status.Rollout)
+	}
+}
+
 func TestControllerResumesRollingUpdateAfterRestartAndLoadsPriorRevision(t *testing.T) {
 	atom := testAtom()
 	store := newMemoryStore(atom)

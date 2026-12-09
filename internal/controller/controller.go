@@ -399,10 +399,10 @@ func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
 		for _, placement := range plan.Placements {
 			reservations = append(reservations, scheduler.Reservation{NodeID: placement.NodeID, AtomID: atoms[i].Metadata.ID, Generation: atoms[i].Metadata.Generation, Replica: plannedReplicas[placement.Replica], Resources: placement.Resources})
 		}
-		pendingReasons := make(map[int]string, len(plan.Pending))
+		pendingReasons := make(map[int]scheduler.PendingReason, len(plan.Pending))
 		for _, pending := range plan.Pending {
 			if pending.Replica >= 0 && pending.Replica < len(plannedReplicas) {
-				pendingReasons[plannedReplicas[pending.Replica]] = pending.Reason.Message
+				pendingReasons[plannedReplicas[pending.Replica]] = pending.Reason
 			}
 		}
 		if err := c.reconcileAtom(ctx, &atoms[i], startup, plannedReplicasForPlan(plan, plannedReplicas), pendingReasons); err != nil {
@@ -419,7 +419,7 @@ func metricSaturatingAdd(a, b int64) int64 {
 	return a + b
 }
 
-func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, startup bool, planned map[int]bool, pending map[int]string) error {
+func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, startup bool, planned map[int]bool, pending map[int]scheduler.PendingReason) error {
 	if atom.Metadata.ID == "" {
 		return errors.New("atom has no stable ID")
 	}
@@ -742,7 +742,11 @@ func (c *Controller) restartUnhealthy(ctx context.Context, atom *domain.Atom, w 
 }
 
 func readyReplicas(atom *domain.Atom, w *workload) int {
-	if atom.Spec.Health.Kind == "" {
+	return readyReplicasForSpec(atom.Spec, w)
+}
+
+func readyReplicasForSpec(spec domain.AtomSpec, w *workload) int {
+	if spec.Health.Kind == "" {
 		return len(w.instances)
 	}
 	ready := 0
@@ -814,7 +818,7 @@ func (c *Controller) resolveWorkloadSpec(ctx context.Context, original domain.At
 // reconcileRolling starts one replacement at a time, waits for it to become
 // ready, then confirms the matching old replica has stopped. At most one
 // additional process is created during the rollout.
-func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, target *workload, planned map[int]bool, pending map[int]string) (bool, error) {
+func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, target *workload, planned map[int]bool, pending map[int]scheduler.PendingReason) (bool, error) {
 	c.mu.RLock()
 	byGeneration := c.workloads[atom.Metadata.ID]
 	var previous []*workload
@@ -881,7 +885,7 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 			rollout.Phase = "Failed"
 			rollout.Reason = "ReplacementStartFailed"
 			rollout.UpdatedReplicas = len(target.instances)
-			rollout.ReadyReplicas = readyReplicas(atom, old)
+			rollout.ReadyReplicas = readyReplicasForSpec(old.spec, old)
 			rollout.OldReplicas = len(old.instances)
 			rollout.UpdatedAt = time.Now().UTC()
 			message := "replacement could not be started; old replicas remain running for operator recovery"
@@ -894,7 +898,7 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 			rollout.Phase = "Failed"
 			rollout.Reason = "ReplacementFailed"
 			rollout.UpdatedReplicas = len(target.instances)
-			rollout.ReadyReplicas = readyReplicas(atom, old)
+			rollout.ReadyReplicas = readyReplicasForSpec(old.spec, old)
 			rollout.OldReplicas = len(old.instances)
 			rollout.UpdatedAt = time.Now().UTC()
 			return true, c.updateStatusWithRollout(ctx, atom, domain.PhaseRunning, "RolloutFailed", "replacement failed; old replicas remain running for operator recovery", rollout.ReadyReplicas, 0, rollout)
@@ -914,6 +918,34 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 		}
 		if err := c.stopReplica(ctx, atom, old, index); err != nil {
 			return true, err
+		}
+	}
+	if nextReplica < 0 && atom.Spec.Deployment.MaxUnavailable > 0 && hasCapacityPending(pending) {
+		minimumAvailable := atom.Spec.Replicas - atom.Spec.Deployment.MaxUnavailable
+		available := readyReplicas(atom, target) + readyReplicasForSpec(old.spec, old)
+		if available > minimumAvailable && len(old.instances) > 0 {
+			index := -1
+			for _, candidate := range oldIndices {
+				if _, exists := old.instances[candidate]; exists {
+					index = candidate
+					if !replicaReadyForSpec(old.spec, old.instances[candidate]) {
+						break
+					}
+				}
+			}
+			if index >= 0 {
+				if err := c.stopReplica(ctx, atom, old, index); err != nil {
+					return true, err
+				}
+				rollout.UpdatedReplicas = len(target.instances)
+				rollout.ReadyReplicas = readyReplicas(atom, target)
+				rollout.OldReplicas = len(old.instances)
+				rollout.UpdatedAt = time.Now().UTC()
+				if err := c.updateStatusWithRollout(ctx, atom, domain.PhaseRunning, "RolloutCapacityReclaimed", "stopped one old replica within max_unavailable to free capacity for its replacement", rollout.ReadyReplicas, 0, rollout); err != nil {
+					return true, err
+				}
+				return true, nil
+			}
 		}
 	}
 
@@ -947,7 +979,20 @@ func (c *Controller) reconcileRolling(ctx context.Context, atom *domain.Atom, ta
 }
 
 func replicaReady(atom *domain.Atom, replica instance) bool {
-	return atom.Spec.Health.Kind == "" || replica.healthy
+	return replicaReadyForSpec(atom.Spec, replica)
+}
+
+func replicaReadyForSpec(spec domain.AtomSpec, replica instance) bool {
+	return spec.Health.Kind == "" || replica.healthy
+}
+
+func hasCapacityPending(pending map[int]scheduler.PendingReason) bool {
+	for _, reason := range pending {
+		if reason.Code == "insufficient_resources" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) stopReplica(ctx context.Context, atom *domain.Atom, w *workload, replica int) error {
@@ -980,7 +1025,7 @@ func (c *Controller) stopReplica(ctx context.Context, atom *domain.Atom, w *work
 	return nil
 }
 
-func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *workload, planned map[int]bool, pending map[int]string) error {
+func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *workload, planned map[int]bool, pending map[int]scheduler.PendingReason) error {
 	for index := 0; index < atom.Spec.Replicas; index++ {
 		if _, exists := w.instances[index]; exists {
 			continue
@@ -1059,15 +1104,15 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 	}
 	if len(w.instances) > 0 {
 		for index := 0; index < atom.Spec.Replicas; index++ {
-			if _, running := w.instances[index]; !running && pending[index] != "" {
-				return c.updateStatus(ctx, atom, domain.PhaseRunning, "SchedulingPending", pending[index], ready, 0)
+			if _, running := w.instances[index]; !running && pending[index].Message != "" {
+				return c.updateStatus(ctx, atom, domain.PhaseRunning, "SchedulingPending", pending[index].Message, ready, 0)
 			}
 		}
 		return c.updateStatus(ctx, atom, domain.PhaseRunning, "RestartBackoff", w.lastError, ready, atom.Metadata.Generation)
 	}
 	for index := 0; index < atom.Spec.Replicas; index++ {
-		if pending[index] != "" {
-			return c.updateStatus(ctx, atom, domain.PhasePending, "SchedulingPending", pending[index], 0, 0)
+		if pending[index].Message != "" {
+			return c.updateStatus(ctx, atom, domain.PhasePending, "SchedulingPending", pending[index].Message, 0, 0)
 		}
 	}
 	return nil
@@ -1144,8 +1189,28 @@ func sameRollout(a, b *domain.RolloutStatus) bool {
 	return *a == *b
 }
 
+func sameRolloutState(a, b *domain.RolloutStatus) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.PreviousGeneration == b.PreviousGeneration && a.TargetGeneration == b.TargetGeneration &&
+		a.DesiredReplicas == b.DesiredReplicas && a.UpdatedReplicas == b.UpdatedReplicas &&
+		a.ReadyReplicas == b.ReadyReplicas && a.OldReplicas == b.OldReplicas &&
+		a.Phase == b.Phase && a.Reason == b.Reason
+}
+
 func (c *Controller) updateStatusWithRollout(ctx context.Context, atom *domain.Atom, phase domain.Phase, reason, message string, ready int, observed int64, rollout *domain.RolloutStatus) error {
 	status := atom.Status
+	previousRollout := status.Rollout
+	if rollout != nil {
+		copy := *rollout
+		rollout = &copy
+		if previousRollout != nil && sameRolloutState(rollout, previousRollout) {
+			rollout.UpdatedAt = previousRollout.UpdatedAt
+		} else if rollout.UpdatedAt.IsZero() {
+			rollout.UpdatedAt = time.Now().UTC()
+		}
+	}
 	status.Rollout = rollout
 	if status.DesiredReplicas == 0 {
 		status.DesiredReplicas = atom.Spec.Replicas
@@ -1159,7 +1224,7 @@ func (c *Controller) updateStatusWithRollout(ctx context.Context, atom *domain.A
 	}
 	healthConditionMatches := atom.Spec.Health.Kind == ""
 	for _, condition := range status.Conditions {
-		if condition.Type == "Ready" && status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && sameRollout(status.Rollout, atom.Status.Rollout) && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
+		if condition.Type == "Ready" && status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && sameRollout(rollout, previousRollout) && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
 			if atom.Spec.Health.Kind == "" {
 				return nil
 			}
@@ -1169,7 +1234,7 @@ func (c *Controller) updateStatusWithRollout(ctx context.Context, atom *domain.A
 			healthConditionMatches = condition.Status == conditionStatus && condition.Reason == conditionReason && condition.Message == healthConditionMessage(atom, phase, reason, message)
 		}
 	}
-	if status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && sameRollout(status.Rollout, atom.Status.Rollout) && healthConditionMatches {
+	if status.Phase == phase && status.ReadyReplicas == ready && status.ObservedGeneration == observed && status.Reason == reason && sameRollout(rollout, previousRollout) && healthConditionMatches {
 		for _, condition := range status.Conditions {
 			if condition.Type == "Ready" && condition.Status == readyStatus && condition.Reason == readyReason && condition.Message == message {
 				return nil
