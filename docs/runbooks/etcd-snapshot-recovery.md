@@ -1,6 +1,31 @@
 # Etcd snapshot and restore
 
-Atomik's Etcd backend is not enabled by this runbook. It documents a safe operator sequence for an Etcd-backed state directory while HA remains gated.
+Atomik's Etcd backend is experimental. This runbook covers the operator migration and recovery steps; HA and distributed-agent capabilities remain gated until quorum and recovery tests pass.
+
+## Migrate the SQLite state
+
+Stop Atomik and all agents, then export from the current SQLite schema. The exporter opens the database read-only and does not apply schema migrations. It refuses output overwrite and writes a bounded, digest-bound snapshot:
+
+```powershell
+go run ./cmd/atomik-etcd-migrate export `
+  --database C:\Atomik\data\atomik.db `
+  --snapshot C:\Atomik\secure\atomik-migration.json `
+  --confirm-stopped
+```
+
+Import into a new, empty Etcd namespace with an operator-managed TLS client certificate:
+
+```powershell
+go run ./cmd/atomik-etcd-migrate import `
+  --snapshot C:\Atomik\secure\atomik-migration.json `
+  --endpoints "https://etcd-1:2379,https://etcd-2:2379,https://etcd-3:2379" `
+  --tls-ca C:\Atomik\operator\ca.crt `
+  --tls-cert C:\Atomik\operator\migration.crt `
+  --tls-key C:\Atomik\operator\migration.key `
+  --confirm-stopped
+```
+
+The exporter limits SQLite database plus sidecars to 256 MiB and copies the database, WAL, and rollback journal into a private temporary directory outside the source directory. SQLite may create or recover sidecars only in that copy; export removes it when finished. Snapshots are limited to 512 MiB and use mode 0600 on POSIX. On Windows, keep the per-user temporary and snapshot directories ACL-protected. Import rejects unknown JSON fields, trailing JSON values, schema or digest mismatch, and invalid durable state. It preserves the importer's empty-target check, resumable same-digest behavior, bounded chunks, and final exact verification. These commands transfer Atomik database state only; credentials, secrets, artifacts, logs, and local volume contents need separate handling. Keep the source and all agents stopped through export and import, and do not resume the SQLite control plane after cutover.
 
 ## Save and validate a snapshot
 

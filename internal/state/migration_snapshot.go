@@ -230,6 +230,29 @@ func (s *Store) ExportMigrationSnapshot(ctx context.Context) (*MigrationSnapshot
 	return snapshot, nil
 }
 
+// VerifyMigrationSnapshot validates a serialized snapshot for offline import.
+// It requires the canonical digest to be present and match the complete
+// validated snapshot content.
+func VerifyMigrationSnapshot(snapshot *MigrationSnapshot) error {
+	if snapshot == nil {
+		return fmt.Errorf("%w: migration snapshot is required", ErrMigrationSnapshotCorrupt)
+	}
+	if err := validateMigrationSnapshot(snapshot); err != nil {
+		return err
+	}
+	if snapshot.Digest == "" {
+		return fmt.Errorf("%w: snapshot digest is required", ErrMigrationSnapshotCorrupt)
+	}
+	digest, err := migrationSnapshotDigest(snapshot)
+	if err != nil {
+		return err
+	}
+	if snapshot.Digest != digest {
+		return fmt.Errorf("%w: supplied snapshot digest does not match canonical content", ErrMigrationSnapshotCorrupt)
+	}
+	return nil
+}
+
 func exportMigrationAtoms(ctx context.Context, tx *sql.Tx, snapshot *MigrationSnapshot) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id,namespace,name,generation,resource_version,created_at,updated_at,spec_json,status_json FROM atoms ORDER BY id`)
 	if err != nil {

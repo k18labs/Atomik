@@ -80,7 +80,30 @@ atomikd standalone \
   --etcd-client-key /etc/atomik/atomik-client.key
 ```
 
-The daemon refuses to start unless the cluster has a completed migration ready marker bound to the live Etcd cluster ID and no active or invalid restore fence. `/readyz` repeats those checks, and every normal Etcd read/write requires the ready marker to remain present. Restoring a snapshot into Etcd creates a different cluster ID, so readiness stays blocked even if the restored snapshot has no recovery-fence key; the recovery acknowledgement must atomically clear the fence and rebind the marker. `OpenEtcd` alone only checks connectivity and is not a readiness signal. The backend remains experimental: daemon wiring does not enable `distributed_agents` or claim HA production readiness, and the offline migration/restore command workflow and quorum-loss release gates are not complete. Do not point live workloads at an Etcd cluster until those workflows and gates are complete. The fence acknowledgement records operator assertions; it cannot prove that credentials were actually rotated or old workloads were stopped.
+The daemon refuses to start unless the cluster has a completed migration ready marker bound to the live Etcd cluster ID and no active or invalid restore fence. `/readyz` repeats those checks, and every normal Etcd read/write requires the ready marker to remain present. Restoring a snapshot into Etcd creates a different cluster ID, so readiness stays blocked even if the restored snapshot has no recovery-fence key; the recovery acknowledgement must atomically clear the fence and rebind the marker. `OpenEtcd` alone only checks connectivity and is not a readiness signal. The backend remains experimental: daemon wiring does not enable `distributed_agents` or claim HA production readiness, and quorum-loss release gates remain open. The fence acknowledgement records operator assertions; it cannot prove that credentials were actually rotated or old workloads were stopped.
+
+Offline state migration is available with `atomik-etcd-migrate`. Stop Atomik and all agents first. Export reads the current-schema SQLite database without running migrations, writes a digest-bound JSON snapshot to a new private file, and refuses to overwrite an existing output:
+
+```sh
+go run ./cmd/atomik-etcd-migrate export \
+  --database /var/lib/atomik/atomik.db \
+  --snapshot /secure/atomik-migration.json \
+  --confirm-stopped
+```
+
+Import the snapshot into a new, empty Etcd namespace using an operator-provisioned mTLS client identity:
+
+```sh
+go run ./cmd/atomik-etcd-migrate import \
+  --snapshot /secure/atomik-migration.json \
+  --endpoints https://etcd-a.example:2379,https://etcd-b.example:2379,https://etcd-c.example:2379 \
+  --tls-ca /etc/atomik/etcd-ca.crt \
+  --tls-cert /etc/atomik/migration-client.crt \
+  --tls-key /etc/atomik/migration-client.key \
+  --confirm-stopped
+```
+
+The exporter accepts only the current SQLite schema and caps database plus sidecars at 256 MiB. It copies the database, WAL, and rollback journal to a private temporary directory outside the source directory before opening SQLite; any sidecar creation or journal recovery occurs only in that temporary copy, which is deleted when export finishes. Snapshot files are capped at 512 MiB, use mode 0600 on POSIX, and are published atomically without replacement. On Windows, keep the per-user temporary and snapshot directories protected by ACLs. Import checks the snapshot's schema, row invariants, canonical digest, JSON fields, and size before contacting Etcd; the existing importer still requires an empty target or a resumable import of the same digest and verifies all imported rows before marking it ready. This transfers Atomik state only; it does not transfer credentials, secrets, artifacts, logs, or volume contents. It does not complete quorum-loss or restore-recovery release tests, so Etcd mode remains experimental and distributed/HA capabilities stay disabled.
 
 ### Etcd integration checks
 

@@ -107,9 +107,11 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [ ] Complete distributed partition/recovery failure coverage and shared-state fencing before enabling general distributed operation.
 - [ ] Complete Linux and end-to-end performance measurements, validate a published release's SBOM/attestations, and obtain an independent security review before production claims.
 - [x] Select etcd v3 as the optional Raft-backed HA state direction; document atomicity, partition, migration, and recovery gates in ADR 0003.
-- [x] Centralize API, controller, and agent persistence contracts in `internal/state` while keeping SQLite as the only implementation.
-- [x] Add the initial versioned etcd key namespace and bounded, strict record envelope encoding; no etcd service is enabled yet.
-- [x] Add a TLS-only etcd client with linearizable reads, snapshot pagination, compare-and-swap writes, and exact transaction size bounds; it does not implement or enable HA management state.
-- [x] Add an opt-in integration harness against a real mutual-TLS three-member etcd quorum for the bounded client primitives; assignment/reservation state remains SQLite-only.
-- [ ] Implement the etcd backend and prove atomic assignment/reservation behavior against a real quorum cluster.
+- [x] Centralize API, controller, and agent persistence contracts in `internal/state`, retaining SQLite as the standalone default and adding an experimental etcd implementation.
+- [x] Add the versioned etcd key namespace, bounded strict record envelopes, TLS-only client, linearizable reads, snapshot pagination, compare-and-swap writes, and exact transaction size bounds.
+- [x] Implement versioned etcd management, assignment, reservation, node, audit, and agent lifecycle operations behind the backend interfaces.
+- [x] Wire explicit daemon etcd selection with mTLS, imported-marker readiness, restore fencing, and no HA/distributed capability claim.
+- [x] Add a validated offline export/import CLI against a real ready-marked etcd target; export is read-only and import is digest-bound, resumable, bounded, and verified before readiness.
+- [x] Add an integration harness against a real mutual-TLS three-member etcd quorum for management and assignment/reservation conformance.
+- [ ] Complete quorum-loss tests for assignment creation, stop confirmation, node revocation, and audit commits, plus end-to-end restore/recovery against a real three-member cluster before enabling HA or distributed-agent capabilities.
 

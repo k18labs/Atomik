@@ -91,15 +91,18 @@ requires an imported ready marker and refuses startup when a restore fence is
 active or invalid; `/readyz` repeats this operational readiness probe. The
 default SQLite path and its zero-service standalone mode are unchanged. The
 Etcd backend does not enable distributed-agent capability or claim production
-HA readiness. The offline migration/restore command workflow remains
-incomplete, as do quorum-loss tests for assignment creation, stop confirmation,
-node revocation, and audit commits and an end-to-end restore/recovery run
-against a real three-member cluster. The restore helper records operator
-assertions; it does not prove credentials were rotated or old workloads were
-stopped. Snapshot identity is also bound in the migration marker: after a
-restore into a different Etcd cluster, readiness and normal state operations
-remain blocked even if the recovery-fence key is missing. The fence
-acknowledgement atomically rebinds the marker to the restored cluster ID.
+HA readiness. The `atomik-etcd-migrate` offline export/import command workflow
+is implemented, as are the Etcd snapshot and restore tools. The CLI requires
+the operator to confirm Atomik and all agents are stopped; it transfers only
+database state, not credentials, secrets, artifacts, logs, or volume data.
+Quorum-loss tests for assignment creation, stop confirmation, node revocation,
+and audit commits remain open. An end-to-end restore/recovery run against a
+real three-member cluster also remains open. The restore helper records
+operator assertions; it does not prove credentials were rotated or old
+workloads were stopped. Snapshot identity is also bound in the migration
+marker: after a restore into a different Etcd cluster, readiness and normal
+state operations remain blocked even if the recovery-fence key is missing. The
+fence acknowledgement atomically rebinds the marker to the restored cluster ID.
 
 ## Alternatives considered
 
@@ -125,7 +128,8 @@ acknowledgement atomically rebinds the marker to the restored cluster ID.
    complete replica-set and reservation operations fit configured server
    limits.
 3. Implement a validated offline SQLite-to-etcd import and etcd snapshot/restore
-   workflow; prohibit cross-backend backup interchange.
+   workflow; prohibit cross-backend backup interchange. (The CLI and runbook are
+   implemented; the real three-member end-to-end recovery test remains open.)
 4. Demonstrate quorum loss during assignment creation, stop confirmation,
    revocation, and audit commit without duplicate execution or released
    reservations.

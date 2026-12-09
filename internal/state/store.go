@@ -31,7 +31,8 @@ const MaxPageLimit = 500
 // Store is a durable, single-writer SQLite store. One open connection ensures
 // that SQLite pragmas and transaction ordering are consistent for this process.
 type Store struct {
-	db *sql.DB
+	db          *sql.DB
+	cleanupPath string
 }
 
 func Open(path string) (*Store, error) {
@@ -409,7 +410,22 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	var closeErr error
+	db := s.db
+	s.db = nil
+	if db != nil {
+		closeErr = db.Close()
+	}
+	if s.cleanupPath != "" {
+		closeErr = errors.Join(closeErr, os.RemoveAll(s.cleanupPath))
+		s.cleanupPath = ""
+	}
+	return closeErr
+}
 
 // Ping verifies that the durable state connection is available for readiness
 // checks without exposing database errors through the health response.
