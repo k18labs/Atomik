@@ -4,11 +4,14 @@ package state
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/k18labs/atomik/internal/domain"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -48,6 +51,83 @@ func runEtcdAssignmentBackendConformance(t *testing.T, store *EtcdStore, ctx con
 		t.Fatal(err)
 	}
 	runAssignmentReadBackendConformance(t, backend, atom, node, heartbeat)
+	runEtcdConcurrentReservationConformance(t, backend)
+}
+
+// runEtcdConcurrentReservationConformance makes independent workload requests
+// race for a single-slot node. The reservation-head CAS must admit one complete
+// assignment and reject the other without overbooking capacity.
+func runEtcdConcurrentReservationConformance(t *testing.T, backend *EtcdAtomBackend) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	uniqueID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := "reservation-race-node-" + uniqueID
+	fingerprint := nodeFingerprint(uniqueID, "reservation-race")
+	if _, err := backend.RegisterNodeAudited(ctx, "reservation-race-fixture", NodeRegistration{ID: nodeID, CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 100, MemoryBytes: 1 << 20, PIDs: 1}, Runtimes: []string{"native"}}
+	if _, err := backend.RecordNodeHeartbeat(ctx, nodeID, fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	node, err := backend.GetNode(ctx, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atoms := make([]domain.Atom, 2)
+	for i := range atoms {
+		atom := testAtom("reservation-race-" + uniqueID + "-" + strconv.Itoa(i))
+		atom.Spec.Replicas = 1
+		atom.Spec.Digest = "sha256:" + strings.Repeat(strconv.Itoa(i+1), 64)
+		atom.Spec.Resources = domain.ResourceRequest{CPUMilli: 100, MemoryBytes: 1 << 20, PIDs: 1}
+		atoms[i], err = backend.CreateAtomAudited(ctx, "reservation-race-fixture", atom)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	type result struct {
+		items []AssignmentRecord
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan result, len(atoms))
+	var wg sync.WaitGroup
+	for _, atom := range atoms {
+		wg.Add(1)
+		go func(atom domain.Atom) {
+			defer wg.Done()
+			<-start
+			items, err := backend.CreateAssignmentSet(ctx, "scheduler-race", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: nodeID, ExpectedHeartbeat: node.Heartbeat, ExpectedHeartbeatAt: node.LastHeartbeat}}, time.Minute, time.Minute)
+			results <- result{items: items, err: err}
+		}(atom)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	wins, conflicts := 0, 0
+	for result := range results {
+		if result.err == nil {
+			if len(result.items) != 1 {
+				t.Fatalf("successful assignment count=%d, want 1", len(result.items))
+			}
+			wins++
+		} else if errors.Is(result.err, ErrConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent assignment error: %v", result.err)
+		}
+	}
+	if wins != 1 || conflicts != 1 {
+		t.Fatalf("concurrent reservation outcomes: wins=%d conflicts=%d, want 1 each", wins, conflicts)
+	}
+	active, err := backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(active) != 1 || active[0].Reserved.CPUMilli != 100 || active[0].Reserved.MemoryBytes != 1<<20 || active[0].Reserved.PIDs != 1 {
+		t.Fatalf("racing assignments overbooked node: active=%#v err=%v", active, err)
+	}
 }
 
 // runEtcdAssignmentLifecycleConformance exercises reservation retention and
