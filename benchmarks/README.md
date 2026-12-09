@@ -51,6 +51,15 @@ this Docker Desktop set is still preliminary and does not close the Linux
 performance gate. Repeat on a quieter, representative Linux host before using
 the numbers for capacity decisions.
 
+Five further 100-sample runs from commit `7862323` are recorded as
+`linux-amd64-docker-desktop-7862323-run1.json` through `run5.json`. The median
+per-run p95 sample mean was 163.4 µs for 10 nodes/10 replicas (range
+79.9–370.6 µs) and 7.37 ms for 100 nodes/100 replicas (range 4.27–44.56 ms).
+This run set has substantial variance and is slower than the earlier five-run
+set at both sizes. The host was not isolated from background work, so this is
+evidence of benchmark instability rather than a reliable capacity comparison;
+the Linux performance gate remains open.
+
 Example:
 
 ```sh
