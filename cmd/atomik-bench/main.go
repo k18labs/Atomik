@@ -17,17 +17,17 @@ import (
 )
 
 type scenario struct {
-	Nodes             int     `json:"nodes"`
-	Replicas          int     `json:"replicas"`
-	Samples           int     `json:"samples"`
-	AvgPlansPerSample float64 `json:"avg_plans_per_sample"`
-	P50Micros         float64 `json:"p50_us"`
-	P95Micros         float64 `json:"p95_us"`
-	P99Micros         float64 `json:"p99_us"`
-	MeanMicros        float64 `json:"mean_us"`
-	PlansPerSec       float64 `json:"plans_per_second"`
-	AvgAllocBytes     uint64  `json:"avg_alloc_bytes_per_plan"`
-	AvgAllocs         uint64  `json:"avg_allocations_per_plan"`
+	Nodes               int     `json:"nodes"`
+	Replicas            int     `json:"replicas"`
+	Samples             int     `json:"samples"`
+	AvgPlansPerSample   float64 `json:"avg_plans_per_sample"`
+	P50SampleMeanMicros float64 `json:"sample_mean_p50_us"`
+	P95SampleMeanMicros float64 `json:"sample_mean_p95_us"`
+	P99SampleMeanMicros float64 `json:"sample_mean_p99_us"`
+	MeanMicros          float64 `json:"mean_us"`
+	PlansPerSec         float64 `json:"plans_per_second"`
+	AvgAllocBytes       uint64  `json:"avg_alloc_bytes_per_plan"`
+	AvgAllocs           uint64  `json:"avg_allocations_per_plan"`
 }
 
 type report struct {
@@ -137,14 +137,14 @@ func measure(nodeCount, replicaCount, samples, warmups int, minimumSampleDuratio
 	meanMicros := float64(totalElapsed) / float64(totalPlans) / float64(time.Microsecond)
 	return scenario{
 		Nodes: nodeCount, Replicas: replicaCount, Samples: samples,
-		AvgPlansPerSample: float64(totalPlans) / float64(samples),
-		P50Micros:         percentileMicros(latencies, 0.50),
-		P95Micros:         percentileMicros(latencies, 0.95),
-		P99Micros:         percentileMicros(latencies, 0.99),
-		MeanMicros:        meanMicros,
-		PlansPerSec:       float64(totalPlans) * float64(time.Second) / float64(totalElapsed),
-		AvgAllocBytes:     (after.TotalAlloc - before.TotalAlloc) / totalPlans,
-		AvgAllocs:         (after.Mallocs - before.Mallocs) / totalPlans,
+		AvgPlansPerSample:   float64(totalPlans) / float64(samples),
+		P50SampleMeanMicros: percentileMicros(latencies, 0.50),
+		P95SampleMeanMicros: percentileMicros(latencies, 0.95),
+		P99SampleMeanMicros: percentileMicros(latencies, 0.99),
+		MeanMicros:          meanMicros,
+		PlansPerSec:         float64(totalPlans) * float64(time.Second) / float64(totalElapsed),
+		AvgAllocBytes:       (after.TotalAlloc - before.TotalAlloc) / totalPlans,
+		AvgAllocs:           (after.Mallocs - before.Mallocs) / totalPlans,
 	}, nil
 }
 

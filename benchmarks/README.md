@@ -7,8 +7,10 @@ JSON containing the Go version, OS, architecture, CPU count, `GOMAXPROCS`, and
 per-scenario p50/p95/p99 latency, mean latency, planning throughput, and
 average allocations. Scenarios cover 1, 10, and 100 nodes crossed with 1, 10,
 and 100 replicas. Each scenario warms up for 20 plans, then each sample runs
-until it has taken at least 50 ms to reduce clock-resolution noise. The report
-includes the average number of plans in each timed sample.
+until it has taken at least 50 ms to reduce clock-resolution noise. The p50,
+p95, and p99 fields describe the distribution of per-sample mean plan latency,
+not the distribution of individual call timings. The report includes the
+average number of plans in each timed sample.
 
 The nodes are synthetic Linux workers with native/trusted support, equal
 capacity, and three failure domains. Each requested replica reserves 100
@@ -26,8 +28,8 @@ measurements should be collected separately before making platform claims.
 
 `windows-amd64-scheduler.json` records one 100-sample run on an AMD Ryzen 7
 7800X3D development host with Go 1.27.4. The 10-node/10-replica scenario
-measured 74.9 µs p95, and the 100-node/100-replica scenario measured 4.77 ms
-p95. This is preliminary Windows evidence only; it does not satisfy Linux
+measured a 74.9 µs p95 sample mean, and the 100-node/100-replica scenario
+measured a 4.77 ms p95 sample mean. This is preliminary Windows evidence only; it does not satisfy Linux
 release performance gates or the broader RSS, CPU, startup, and recovery
 measurements in DESIGN.md §20.
 

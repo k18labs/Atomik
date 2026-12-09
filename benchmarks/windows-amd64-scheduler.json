@@ -13,117 +13,117 @@
       "replicas": 1,
       "samples": 100,
       "avg_plans_per_sample": 126854.4,
-      "p50_us": 0.38925934436274506,
-      "p95_us": 0.5047687278010978,
-      "p99_us": 0.7872264839034205,
       "mean_us": 0.39924627762221887,
       "plans_per_second": 2504719.658141023,
       "avg_alloc_bytes_per_plan": 584,
-      "avg_allocations_per_plan": 4
+      "avg_allocations_per_plan": 4,
+      "sample_mean_p50_us": 0.38925934436274506,
+      "sample_mean_p95_us": 0.5047687278010978,
+      "sample_mean_p99_us": 0.7872264839034205
     },
     {
       "nodes": 1,
       "replicas": 10,
       "samples": 100,
       "avg_plans_per_sample": 16332.16,
-      "p50_us": 2.860563063063063,
-      "p95_us": 5.873665730337079,
-      "p99_us": 26.67760416666667,
       "mean_us": 3.1541759938673146,
       "plans_per_second": 317040.0136023819,
       "avg_alloc_bytes_per_plan": 3744,
-      "avg_allocations_per_plan": 22
+      "avg_allocations_per_plan": 22,
+      "sample_mean_p50_us": 2.860563063063063,
+      "sample_mean_p95_us": 5.873665730337079,
+      "sample_mean_p99_us": 26.67760416666667
     },
     {
       "nodes": 1,
       "replicas": 100,
       "samples": 100,
       "avg_plans_per_sample": 1828.8,
-      "p50_us": 27.131938559322034,
-      "p95_us": 35.13654891304348,
-      "p99_us": 40.55104166666666,
       "mean_us": 27.69965113735783,
       "plans_per_second": 36101.537706780895,
       "avg_alloc_bytes_per_plan": 34768,
-      "avg_allocations_per_plan": 202
+      "avg_allocations_per_plan": 202,
+      "sample_mean_p50_us": 27.131938559322034,
+      "sample_mean_p95_us": 35.13654891304348,
+      "sample_mean_p99_us": 40.55104166666666
     },
     {
       "nodes": 10,
       "replicas": 1,
       "samples": 100,
       "avg_plans_per_sample": 11646.08,
-      "p50_us": 4.13602407651715,
-      "p95_us": 6.72398470464135,
-      "p99_us": 9.600536809815951,
       "mean_us": 4.334708245177777,
       "plans_per_second": 230696.03383629516,
       "avg_alloc_bytes_per_plan": 12576,
-      "avg_allocations_per_plan": 28
+      "avg_allocations_per_plan": 28,
+      "sample_mean_p50_us": 4.13602407651715,
+      "sample_mean_p95_us": 6.72398470464135,
+      "sample_mean_p99_us": 9.600536809815951
     },
     {
       "nodes": 10,
       "replicas": 10,
       "samples": 100,
       "avg_plans_per_sample": 1335.68,
-      "p50_us": 37.84389880952381,
-      "p95_us": 74.85773809523809,
-      "p99_us": 86.91215277777778,
       "mean_us": 38.3219730773838,
       "plans_per_second": 26094.68980056673,
       "avg_alloc_bytes_per_plan": 87592,
-      "avg_allocations_per_plan": 100
+      "avg_allocations_per_plan": 100,
+      "sample_mean_p50_us": 37.84389880952381,
+      "sample_mean_p95_us": 74.85773809523809,
+      "sample_mean_p99_us": 86.91215277777778
     },
     {
       "nodes": 10,
       "replicas": 100,
       "samples": 100,
       "avg_plans_per_sample": 163.52,
-      "p50_us": 333.88125,
-      "p95_us": 575.05078125,
-      "p99_us": 842.1390625,
       "mean_us": 353.3815435420744,
       "plans_per_second": 2829.802569700242,
       "avg_alloc_bytes_per_plan": 837183,
-      "avg_allocations_per_plan": 820
+      "avg_allocations_per_plan": 820,
+      "sample_mean_p50_us": 333.88125,
+      "sample_mean_p95_us": 575.05078125,
+      "sample_mean_p99_us": 842.1390625
     },
     {
       "nodes": 100,
       "replicas": 1,
       "samples": 100,
       "avg_plans_per_sample": 1668.16,
-      "p50_us": 27.73977754237288,
-      "p95_us": 100.16875,
-      "p99_us": 255.26658653846152,
       "mean_us": 31.294811648762707,
       "plans_per_second": 31954.178578337494,
       "avg_alloc_bytes_per_plan": 103233,
-      "avg_allocations_per_plan": 121
+      "avg_allocations_per_plan": 121,
+      "sample_mean_p50_us": 27.73977754237288,
+      "sample_mean_p95_us": 100.16875,
+      "sample_mean_p99_us": 255.26658653846152
     },
     {
       "nodes": 100,
       "replicas": 10,
       "samples": 100,
       "avg_plans_per_sample": 177.28,
-      "p50_us": 292.7880208333333,
-      "p95_us": 708.5041666666666,
-      "p99_us": 1090.0046875,
       "mean_us": 316.406526398917,
       "plans_per_second": 3160.4910662911752,
       "avg_alloc_bytes_per_plan": 694350,
-      "avg_allocations_per_plan": 220
+      "avg_allocations_per_plan": 220,
+      "sample_mean_p50_us": 292.7880208333333,
+      "sample_mean_p95_us": 708.5041666666666,
+      "sample_mean_p99_us": 1090.0046875
     },
     {
       "nodes": 100,
       "replicas": 100,
       "samples": 100,
       "avg_plans_per_sample": 32,
-      "p50_us": 2807.996875,
-      "p95_us": 4766.175,
-      "p99_us": 6547.659375,
       "mean_us": 3129.66134375,
       "plans_per_second": 319.5233893267785,
       "avg_alloc_bytes_per_plan": 6604945,
-      "avg_allocations_per_plan": 1210
+      "avg_allocations_per_plan": 1210,
+      "sample_mean_p50_us": 2807.996875,
+      "sample_mean_p95_us": 4766.175,
+      "sample_mean_p99_us": 6547.659375
     }
   ]
 }
