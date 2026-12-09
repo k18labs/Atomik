@@ -100,5 +100,6 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.
 - [x] Select etcd v3 as the optional Raft-backed HA state direction; document atomicity, partition, migration, and recovery gates in ADR 0003.
 - [x] Centralize API, controller, and agent persistence contracts in `internal/state` while keeping SQLite as the only implementation.
+- [x] Add the initial versioned etcd key namespace and bounded, strict record envelope encoding; no etcd service is enabled yet.
 - [ ] Implement the etcd backend and prove atomic assignment/reservation behavior against a real quorum cluster.
 
