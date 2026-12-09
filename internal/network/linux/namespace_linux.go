@@ -161,29 +161,44 @@ func (k *kernelOps) applyNamespace(o KernelObject) error {
 // namespace. Keep the operation pinned to one thread and restore its original
 // namespace even when NewNamed fails after unshare.
 func newNamedNamespace(name string) (netns.NsHandle, error) {
-	return createNamedNamespaceWith(name, netns.NewNamed, netns.Get, netns.Set, func(h netns.NsHandle) error { return h.Close() })
+	return createNamedNamespaceWith(name, netns.NewNamed, netns.Get, netns.Set, func(h netns.NsHandle) error { return h.Close() }, runtime.LockOSThread, runtime.UnlockOSThread)
 }
 
-func createNamedNamespaceWith(name string, create func(string) (netns.NsHandle, error), get func() (netns.NsHandle, error), set func(netns.NsHandle) error, closeHandle func(netns.NsHandle) error) (netns.NsHandle, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	original, err := get()
-	if err != nil {
-		return netns.None(), err
+func createNamedNamespaceWith(name string, create func(string) (netns.NsHandle, error), get func() (netns.NsHandle, error), set func(netns.NsHandle) error, closeHandle func(netns.NsHandle) error, lock, unlock func()) (netns.NsHandle, error) {
+	type result struct {
+		handle netns.NsHandle
+		err    error
 	}
-	created, createErr := create(name)
-	restoreErr := set(original)
-	_ = closeHandle(original)
-	if restoreErr != nil {
-		if created != netns.None() {
-			_ = closeHandle(created)
+	done := make(chan result, 1)
+	go func() {
+		lock()
+		original, err := get()
+		if err != nil {
+			unlock()
+			done <- result{handle: netns.None(), err: err}
+			return
 		}
-		return netns.None(), errors.Join(createErr, fmt.Errorf("restore calling thread network namespace: %w", restoreErr))
-	}
-	if createErr != nil {
-		return netns.None(), createErr
-	}
-	return created, nil
+		created, createErr := create(name)
+		restoreErr := set(original)
+		_ = closeHandle(original)
+		if restoreErr != nil {
+			if created != netns.None() {
+				_ = closeHandle(created)
+			}
+			// A locked goroutine that exits causes the runtime to discard its OS
+			// thread. Never unlock a thread whose namespace could not be restored.
+			done <- result{handle: netns.None(), err: errors.Join(createErr, fmt.Errorf("restore calling thread network namespace: %w", restoreErr))}
+			return
+		}
+		unlock()
+		if createErr != nil {
+			done <- result{handle: netns.None(), err: createErr}
+			return
+		}
+		done <- result{handle: created}
+	}()
+	r := <-done
+	return r.handle, r.err
 }
 func namespaceMarker(name string) string {
 	return filepath.Join("/var/run/netns", name+".atomik-owner")

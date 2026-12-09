@@ -24,6 +24,7 @@ func TestNewNamedNamespaceRestoresCallingThreadAfterSuccess(t *testing.T) {
 		func() (netns.NsHandle, error) { return current, nil },
 		func(ns netns.NsHandle) error { current = ns; return nil },
 		func(netns.NsHandle) error { return nil },
+		func() {}, func() {},
 	)
 	if err != nil || created != 22 || current != 11 {
 		t.Fatalf("created=%d current=%d err=%v", created, current, err)
@@ -39,9 +40,26 @@ func TestNewNamedNamespaceRestoresCallingThreadAfterCreationError(t *testing.T) 
 		func() (netns.NsHandle, error) { return current, nil },
 		func(ns netns.NsHandle) error { current = ns; return nil },
 		func(netns.NsHandle) error { return nil },
+		func() {}, func() {},
 	)
 	if created != netns.None() || !errors.Is(err, want) || current != 31 {
 		t.Fatalf("created=%d current=%d err=%v", created, current, err)
+	}
+}
+
+func TestNewNamedNamespaceDiscardsThreadWhenRestoreFails(t *testing.T) {
+	current := netns.NsHandle(41)
+	unlocked := false
+	created, err := createNamedNamespaceWith(
+		"restore-failure",
+		func(string) (netns.NsHandle, error) { current = 42; return 42, nil },
+		func() (netns.NsHandle, error) { return current, nil },
+		func(netns.NsHandle) error { return errors.New("setns denied") },
+		func(netns.NsHandle) error { return nil },
+		func() {}, func() { unlocked = true },
+	)
+	if created != netns.None() || err == nil || unlocked {
+		t.Fatalf("created=%d err=%v unlocked=%v", created, err, unlocked)
 	}
 }
 
