@@ -203,13 +203,14 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			}
 			continue
 		}
-		if w.stopping || item.Spec == nil || assignment.State != state.AssignmentProposed || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) {
+		if w.stopping || item.Spec == nil || assignment.State != state.AssignmentProposed && assignment.State != state.AssignmentAcknowledged || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) {
 			continue
 		}
 		if assignment.Generation <= 0 || assignment.Replica < 0 || assignment.AtomID == "" || item.Spec.Runtime != domain.RuntimeNative || item.Spec.Digest == "" {
 			continue
 		}
-		if err := w.startProposal(ctx, assignment, *item.Spec); err != nil {
+		alreadyAcknowledged := assignment.State == state.AssignmentAcknowledged
+		if err := w.startProposal(ctx, assignment, *item.Spec, alreadyAcknowledged); err != nil {
 			errs = append(errs, fmt.Errorf("start assignment %s: %w", assignment.ID, err))
 			_, alreadyManaged := w.processes[key]
 			_, ambiguous := w.blocked[key]
@@ -223,7 +224,7 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec) error {
+func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
 	file, err := w.artifacts.OpenDigest(spec.Digest)
 	if err != nil {
 		return fmt.Errorf("open verified artifact: %w", err)
@@ -237,8 +238,10 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
 		return errors.New("assignment lease expired or reconcile was cancelled before acknowledgement")
 	}
-	if err := w.control.AcknowledgeAssignment(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
-		return fmt.Errorf("acknowledge assignment: %w", err)
+	if !alreadyAcknowledged {
+		if err := w.control.AcknowledgeAssignment(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
+			return fmt.Errorf("acknowledge assignment: %w", err)
+		}
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
 		return errors.New("assignment lease expired or reconcile was cancelled after acknowledgement")

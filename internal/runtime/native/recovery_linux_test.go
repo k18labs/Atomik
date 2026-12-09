@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -233,6 +234,25 @@ func TestRecoverAdoptsVerifiedProcessAndPIDLessIntent(t *testing.T) {
 	var snapshot recoveryFile
 	if err := json.Unmarshal(data, &snapshot); err != nil || len(snapshot.Entries) != 0 {
 		t.Fatalf("recovery registry after cleanup = %#v, %v", snapshot, err)
+	}
+}
+
+func TestRecoverRejectsMissingRegistryAfterInitialization(t *testing.T) {
+	ctx := context.Background()
+	registry := filepath.Join(t.TempDir(), "processes.json")
+	first := New(WithRecoveryFile(registry))
+	if recovered, err := first.Recover(ctx); err != nil || len(recovered) != 0 {
+		t.Fatalf("initial recovery = %#v, %v", recovered, err)
+	}
+	if _, err := os.Stat(registry + ".initialized"); err != nil {
+		t.Fatalf("recovery initialization marker missing: %v", err)
+	}
+	if err := os.Remove(registry); err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(WithRecoveryFile(registry))
+	if recovered, err := restarted.Recover(ctx); err == nil || recovered != nil {
+		t.Fatalf("missing initialized registry was treated as empty: recovered=%#v err=%v", recovered, err)
 	}
 }
 

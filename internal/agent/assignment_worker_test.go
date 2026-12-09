@@ -354,6 +354,39 @@ func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *te
 	}
 }
 
+func TestAssignmentWorkerResumesAcknowledgedAssignmentWithoutLaunchIntent(t *testing.T) {
+	_, control, _, assignment := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentAcknowledged
+	runtime := &workerRuntime{}
+	worker, err := NewAssignmentWorker(context.Background(), "node-a", control, runtime, mustWorkerArtifacts(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.startCalls() != 1 || control.acknowledge != 0 || runtime.owner.AssignmentID != assignment.ID || runtime.owner.FencingEpoch != assignment.FencingEpoch {
+		t.Fatalf("acknowledged assignment did not resume under its existing epoch: starts=%d ACKs=%d owner=%#v", runtime.startCalls(), control.acknowledge, runtime.owner)
+	}
+}
+
+func mustWorkerArtifacts(t *testing.T) *artifact.Store {
+	t.Helper()
+	root := t.TempDir()
+	source := filepath.Join(root, "program")
+	if err := os.WriteFile(source, []byte("trusted native fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := artifact.Open(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Import(source); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func TestAssignmentWorkerStopAllPreventsFutureStarts(t *testing.T) {
 	worker, control, runtime, _ := workerFixture(t)
 	if err := worker.Reconcile(context.Background()); err != nil {

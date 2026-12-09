@@ -181,8 +181,22 @@ func (r *Runtime) loadRecoveryLocked() error {
 	if r.recoveryLoaded {
 		return nil
 	}
+	markerPath := r.recoveryFile + ".initialized"
 	file, err := os.Open(r.recoveryFile)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, markerErr := os.Lstat(markerPath); markerErr == nil {
+			return errors.New("process recovery registry is missing after initialization; refusing to assume no workloads are running")
+		} else if !errors.Is(markerErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect process recovery marker: %w", markerErr)
+		}
+		// Publish an empty registry and its marker before the runtime can start
+		// any owned workload. On later boots, a missing registry is ambiguous.
+		if err := r.persistRecoveryLocked(); err != nil {
+			return fmt.Errorf("initialize process recovery registry: %w", err)
+		}
+		if err := createRecoveryMarker(markerPath); err != nil {
+			return err
+		}
 		r.recoveryLoaded = true
 		return nil
 	}
@@ -227,7 +241,56 @@ func (r *Runtime) loadRecoveryLocked() error {
 		}
 		r.recovery[entry.HandleID] = entry
 	}
+	if err := createRecoveryMarker(markerPath); err != nil {
+		return err
+	}
 	r.recoveryLoaded = true
+	return nil
+}
+
+func createRecoveryMarker(path string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return fmt.Errorf("inspect process recovery marker: %w", statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return errors.New("process recovery marker is not a regular file")
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return errors.New("process recovery marker permissions are too broad; require mode 0600")
+		}
+		content, readErr := os.ReadFile(path)
+		if readErr != nil || string(content) != "atomik-process-recovery-v1\n" {
+			return errors.New("process recovery marker is invalid")
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create process recovery marker: %w", err)
+	}
+	if _, err := file.WriteString("atomik-process-recovery-v1\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("write process recovery marker: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("sync process recovery marker: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close process recovery marker: %w", err)
+	}
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("open process recovery directory: %w", err)
+	}
+	defer directory.Close()
+	if err := directory.Sync(); err != nil {
+		return fmt.Errorf("sync process recovery directory: %w", err)
+	}
 	return nil
 }
 
