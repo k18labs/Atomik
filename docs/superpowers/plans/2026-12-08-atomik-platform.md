@@ -103,7 +103,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Inspect Seal and vNET integration surfaces; document the trust, enforcement-evidence, recovery, and unsupported-provider boundaries in ADR 0002.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
 - [x] Add reproducible Linux release builds with local archive/checksum verification and a tag-only SBOM/provenance attestation workflow; the release workflow has not yet been run on a version tag.
-- [x] Add a scheduler benchmark tool and a preliminary Windows AMD64 report; broader Linux, durable-commit, startup, RSS, CPU, and recovery measurements remain open.
+- [x] Add the scheduler benchmark tool and preliminary Windows AMD64 and Linux AMD64 reports; repeat Linux runs, Linux ARM64, durable-commit, startup, RSS, CPU, and recovery measurements remain open.
 - [ ] Complete distributed partition/recovery failure coverage and shared-state fencing before enabling general distributed operation.
 - [ ] Complete Linux and end-to-end performance measurements, validate a published release's SBOM/attestations, and obtain an independent security review before production claims.
 - [x] Select etcd v3 as the optional Raft-backed HA state direction; document atomicity, partition, migration, and recovery gates in ADR 0003.

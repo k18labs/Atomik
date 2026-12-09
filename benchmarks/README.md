@@ -33,6 +33,15 @@ measured a 4.77 ms p95 sample mean. This is preliminary Windows evidence only; i
 release performance gates or the broader RSS, CPU, startup, and recovery
 measurements in DESIGN.md §20.
 
+`linux-amd64-docker-desktop-88a8dd8.json` records one 100-sample run using
+Go 1.27.4 in Docker Desktop's Linux VM on an AMD Ryzen 7 7800X3D host. The
+container reported 32 GiB of memory and 8 visible CPUs. The 10-node/10-replica
+scenario measured a 66.1 µs p95 sample mean; 100 nodes/100 replicas measured
+3.55 ms. The filename records the source commit (`88a8dd8`). This single
+containerized run is preliminary Linux evidence, not a bare-metal comparison;
+repeat runs and Linux ARM64 plus persistent-commit, startup, RSS, CPU, and
+recovery measurements remain open.
+
 Example:
 
 ```sh
