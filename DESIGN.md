@@ -63,7 +63,7 @@ A single binary may expose `atomikd server`, `atomikd agent` and `atomikd standa
 | HA state | Established Raft-backed store, candidate etcd; no custom consensus |
 | Configuration | TOML with strict schema validation |
 | OCI | Existing OCI-compatible runtime adapter |
-| WASM | Existing WASI-compatible engine, candidate wazero |
+| WASM | wazero, WASI Preview 1 |
 | MicroVM | Existing VMM, candidate Firecracker on supported Linux hosts |
 | Metrics | Prometheus-compatible endpoint |
 | Logs | Structured slog / JSON |
@@ -126,6 +126,8 @@ type Runtime interface {
 ```
 
 Native: supervised, explicitly authorized local applications; do not claim process supervision is a sandbox. OCI: delegate isolation and image lifecycle to an established runtime. WASM: explicit host capabilities and resource limits, with documented WASI compatibility. MicroVM: hardware-backed isolation through an established VMM, with platform capability checks. k18 support is experimental and deferred.
+
+The supported WASM adapter embeds wazero and implements WASI Preview 1. Guests receive only manifest arguments and environment values; host directories and network sockets are not exposed. A required hard limit from 64 KiB through 4 GiB caps guest linear memory in 64 KiB pages. CPU/PID requests are placement metadata and hard CPU/PID limits are unsupported. Guests run in the daemon process, end when it exits, and restart from desired state. This does not cap total daemon memory or create an operating-system security boundary.
 
 ## 8. Scheduling
 
@@ -320,7 +322,7 @@ These are unmeasured targets. Benchmark on documented hardware with fixed worklo
 | 0.5 | Security contracts and Bonds; mandatory enforcement checks |
 | 0.6 | Optional vNET and memguard adapters; compatibility and failure tests |
 | 0.7 | Revisioned rolling deployment and rollback; readiness and recovery tests |
-| 0.8 | WASM adapter; capability and resource enforcement tests |
+| 0.8 | WASI Preview 1 adapter; guest-memory capability and resource enforcement tests |
 | 0.9 | HA state backend; quorum, backup and partition tests |
 | 1.0 | Stable APIs, documented guarantees, security review and published benchmarks |
 | 2.0+ | MicroVMs, edge orchestration, Reactions, adaptive isolation and advanced attestation |
@@ -335,7 +337,7 @@ A single Linux node can initialize atomik, validate a manifest, deploy an author
 
 - Select minimum Go and Linux kernel versions after compatibility testing.
 - Validate SQLite driver and HA state backend; decide whether gRPC is justified.
-- Select OCI and WASM engines and review licenses.
+- Select an OCI engine and review its license; wazero is selected for WASI Preview 1 under Apache-2.0.
 - Define exact isolation classes and provider capability evidence.
 - Decide whether Molecule, Bond and Reaction terminology remains public.
 - Confirm the Atomik product name with the K18Labs maintainers before stable release.

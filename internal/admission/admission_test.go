@@ -85,6 +85,58 @@ func TestValidateAcceptsRollingStrategy(t *testing.T) {
 	}
 }
 
+func TestValidateWASMEnforcesOnlySupportedMemoryLimit(t *testing.T) {
+	caps := WithRuntimeCapabilities(NativeCapabilities(), domain.RuntimeWASM, RuntimeCapabilities{
+		Available:        true,
+		IsolationClasses: map[domain.IsolationClass]bool{domain.IsolationTrusted: true},
+		EnforcesMemory:   true,
+		HealthChecks:     map[string]bool{"process": true},
+	})
+	wasmSpec := func() domain.AtomSpec {
+		spec := nativeSpec()
+		spec.Runtime = domain.RuntimeWASM
+		spec.Resources.MemoryBytes = 8 << 20
+		spec.Resources.Limits = &domain.ResourceLimits{MemoryBytes: 16 << 20}
+		spec.Digest = "sha256:" + strings.Repeat("0", 64)
+		return spec
+	}
+	if result, err := Validate(wasmSpec(), caps); err != nil || result.Spec.Runtime != domain.RuntimeWASM {
+		t.Fatalf("WASM with an enforced memory ceiling rejected: result=%#v err=%v", result, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*domain.AtomSpec)
+	}{
+		{"missing memory ceiling", func(s *domain.AtomSpec) { s.Resources.Limits = nil }},
+		{"memory ceiling below a WASM page", func(s *domain.AtomSpec) {
+			s.Resources.MemoryBytes = 1
+			s.Resources.Limits.MemoryBytes = 1
+		}},
+		{"memory ceiling above wasm32 maximum", func(s *domain.AtomSpec) {
+			s.Resources.MemoryBytes = 4<<30 + 1
+			s.Resources.Limits.MemoryBytes = 4<<30 + 1
+		}},
+		{"cpu ceiling", func(s *domain.AtomSpec) { s.Resources.Limits.CPUMilli = 1000 }},
+		{"pid ceiling", func(s *domain.AtomSpec) { s.Resources.Limits.PIDs = 20 }},
+		{"missing digest", func(s *domain.AtomSpec) { s.Digest = "" }},
+		{"required network", func(s *domain.AtomSpec) { s.Network.Required = true }},
+		{"optional network provider", func(s *domain.AtomSpec) { s.Network.Provider = "vnet" }},
+		{"host working directory", func(s *domain.AtomSpec) { s.WorkingDir = "/tmp" }},
+		{"HTTP health probe", func(s *domain.AtomSpec) {
+			s.Health = domain.HealthCheck{Kind: "http", Target: "https://example.test/health", Timeout: time.Second}
+		}},
+		{"restricted isolation", func(s *domain.AtomSpec) { s.Security.Isolation = domain.IsolationRestricted }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := wasmSpec()
+			tc.mutate(&spec)
+			if _, err := Validate(spec, caps); err == nil {
+				t.Fatalf("unsupported WASM resource policy was accepted: %#v", spec.Resources.Limits)
+			}
+		})
+	}
+}
+
 func TestValidateAcceptsAutomaticRollbackForRecreate(t *testing.T) {
 	spec := nativeSpec()
 	spec.Deployment.RollbackOnFailure = true

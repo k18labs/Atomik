@@ -129,7 +129,7 @@ pids = 128
 	if limits == nil || limits.CPUMilli != 3000 || limits.MemoryBytes != 1073741824 || limits.PIDs != 128 {
 		t.Fatalf("hard resource limits were not parsed separately: %#v", limits)
 	}
-	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cgroup v2") {
+	if _, err := Parse(strings.NewReader(manifest)); err == nil || !strings.Contains(err.Error(), "cannot enforce a hard CPU limit") {
 		t.Fatalf("Parse() without configured native cgroups should reject limits, got %v", err)
 	}
 }

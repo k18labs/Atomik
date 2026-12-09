@@ -28,6 +28,8 @@ const (
 	maxMemoryLimit      = int64(1 << 50)
 	maxPIDLimit         = int64(1_000_000)
 	maxArtifactPathSize = 4096
+	minWASMMemoryLimit  = int64(64 << 10)
+	maxWASMMemoryLimit  = int64(4 << 30)
 )
 
 type Code string
@@ -132,6 +134,17 @@ func NativeCapabilities() Capabilities {
 	}
 }
 
+// WASMRuntimeCapabilities describes the in-process WASI runtime. It enforces
+// guest linear memory only; CPU and PID ceilings are not advertised.
+func WASMRuntimeCapabilities() RuntimeCapabilities {
+	return RuntimeCapabilities{
+		Available:        true,
+		IsolationClasses: map[domain.IsolationClass]bool{domain.IsolationTrusted: true},
+		EnforcesMemory:   true,
+		HealthChecks:     map[string]bool{"process": true},
+	}
+}
+
 // WithRuntimeCapabilities returns a copy of the configured capability set with
 // one explicitly selected runtime added or replaced. Callers must supply facts
 // from the initialized runtime; this helper never infers support.
@@ -213,12 +226,35 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	if spec.Resources.PIDs > 0 && limits.PIDs > 0 && limits.PIDs < spec.Resources.PIDs {
 		return Result{}, invalid("resources.limits.pids", "must be at least the PID scheduling request")
 	}
-	if (limits.CPUMilli > 0 || limits.MemoryBytes > 0 || limits.PIDs > 0) &&
-		(!capabilities.Runtimes[spec.Runtime].EnforcesCPU || !capabilities.Runtimes[spec.Runtime].EnforcesMemory || !capabilities.Runtimes[spec.Runtime].EnforcesPIDs) {
-		if spec.Runtime == domain.RuntimeOCI {
-			return Result{}, unsupported("resources.limits", "the selected OCI runtime cannot enforce all requested hard limits")
+	runtimeLimitCaps := capabilities.Runtimes[spec.Runtime]
+	if limits.CPUMilli > 0 && !runtimeLimitCaps.EnforcesCPU {
+		return Result{}, unsupported("resources.limits.cpu_millicores", "runtime %q cannot enforce a hard CPU limit", spec.Runtime)
+	}
+	if limits.MemoryBytes > 0 && !runtimeLimitCaps.EnforcesMemory {
+		return Result{}, unsupported("resources.limits.memory_bytes", "runtime %q cannot enforce a hard memory limit", spec.Runtime)
+	}
+	if limits.PIDs > 0 && !runtimeLimitCaps.EnforcesPIDs {
+		return Result{}, unsupported("resources.limits.pids", "runtime %q cannot enforce a hard PID limit", spec.Runtime)
+	}
+	if spec.Runtime == domain.RuntimeWASM {
+		if limits.MemoryBytes == 0 {
+			return Result{}, unsupported("resources.limits.memory_bytes", "WASM workloads require an explicit guest memory ceiling")
 		}
-		return Result{}, unsupported("resources.limits", "hard resource limits require a delegated cgroup v2 root with CPU, memory, PID, and clone3 support")
+		if limits.MemoryBytes < minWASMMemoryLimit {
+			return Result{}, invalid("resources.limits.memory_bytes", "WASM guest memory ceiling must be at least %d bytes", minWASMMemoryLimit)
+		}
+		if limits.MemoryBytes > maxWASMMemoryLimit {
+			return Result{}, invalid("resources.limits.memory_bytes", "WASM guest memory ceiling cannot exceed %d bytes", maxWASMMemoryLimit)
+		}
+		if spec.Digest == "" {
+			return Result{}, invalid("digest", "WASM workloads require a pinned SHA-256 artifact digest")
+		}
+		if spec.WorkingDir != "" {
+			return Result{}, unsupported("working_dir", "WASM guests have no host filesystem or working directory")
+		}
+		if spec.Security.NetworkProvider != "" || spec.Security.NetworkRequired || spec.Network.Provider != "" || spec.Network.Network != "" || spec.Network.Required || spec.Network.Public || len(spec.Network.Bonds) > 0 {
+			return Result{}, unsupported("network", "WASM guests have no network socket access")
+		}
 	}
 	seenArchitectures := make(map[string]struct{}, len(spec.Placement.Architectures))
 	for _, architecture := range spec.Placement.Architectures {

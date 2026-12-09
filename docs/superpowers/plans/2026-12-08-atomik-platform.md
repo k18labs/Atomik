@@ -91,7 +91,8 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests; assignment proposals are not execution.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
-- [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.
+- [x] Add the wazero WASI Preview 1 adapter with bounded guest memory, explicit environment/arguments, no host directories or sockets, and truthful runtime capability reporting.
+- [ ] Add a supported OCI adapter and evaluate microVM and optional K18 integrations without overstating their guarantees.
 - [ ] Implement enforceable Bonds and signature verification for staged immutable artifacts.
 - [ ] Add integration, failure-injection, security, and fuzz coverage for disk errors, failed preparation, rollback, and network partitions.
 - [ ] Add reproducible release builds, SBOMs, signed artifacts, and measured benchmarks; require independent security review before production claims.

@@ -1440,6 +1440,73 @@ func TestAdmissionReadinessBlockKeepsAtomPending(t *testing.T) {
 	}
 }
 
+type fakeWASMControllerRuntime struct {
+	starts int
+}
+
+func (*fakeWASMControllerRuntime) Available(kind domain.RuntimeKind) bool {
+	return kind == domain.RuntimeWASM
+}
+func (*fakeWASMControllerRuntime) Prepare(context.Context, domain.AtomSpec) (adapter.Prepared, error) {
+	return adapter.Prepared{}, nil
+}
+func (r *fakeWASMControllerRuntime) Start(context.Context, adapter.Prepared) (adapter.Handle, error) {
+	r.starts++
+	return adapter.Handle{Runtime: domain.RuntimeWASM, ID: fmt.Sprintf("guest-%d", r.starts)}, nil
+}
+func (r *fakeWASMControllerRuntime) StartOwned(ctx context.Context, prepared adapter.Prepared, _ adapter.WorkloadIdentity) (adapter.Handle, error) {
+	return r.Start(ctx, prepared)
+}
+func (*fakeWASMControllerRuntime) Inspect(_ context.Context, handle adapter.Handle) (adapter.ProcessStatus, error) {
+	return adapter.ProcessStatus{ID: handle.ID, State: adapter.ProcessRunning}, nil
+}
+func (*fakeWASMControllerRuntime) Logs(context.Context, adapter.Handle) (adapter.LogOutput, error) {
+	return adapter.LogOutput{Limit: adapter.MaxLogBytes}, nil
+}
+func (*fakeWASMControllerRuntime) Stop(context.Context, adapter.Handle, time.Duration) error {
+	return nil
+}
+func (*fakeWASMControllerRuntime) Cleanup(context.Context, adapter.Handle) error { return nil }
+func (*fakeWASMControllerRuntime) Recover(context.Context) ([]adapter.RecoveredProcess, error) {
+	return nil, nil
+}
+
+func TestActiveWASMDesiredStateRestartsAfterDaemonRestart(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Runtime = domain.RuntimeWASM
+	atom.Spec.Resources.Limits = &domain.ResourceLimits{MemoryBytes: 16 << 20}
+	atom.Status.Phase = domain.PhaseFailed
+	atom.Status.Reason = "RuntimeStateUnknown"
+	atom.Status.Conditions = []domain.Condition{{Type: "RuntimeStateUnknown", Status: "True", Reason: "ProcessIdentityUnavailable", Message: "legacy in-process runtime status"}}
+	atom.Status.ObservedGeneration = atom.Metadata.Generation
+	store := newMemoryStore(atom)
+	runtime := &fakeWASMControllerRuntime{}
+	c := New(store, runtime)
+	c.nodeProvider = func() (scheduler.Node, error) {
+		return scheduler.Node{ID: localNodeID, OperatingSystem: "linux", Architecture: "amd64", Online: true,
+			Runtimes: []domain.RuntimeKind{domain.RuntimeWASM}, Capacity: domain.ResourceRequest{CPUMilli: 10000, MemoryBytes: 1 << 30, PIDs: 4096},
+			IsolationClasses: []domain.IsolationClass{domain.IsolationTrusted}}, nil
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := store.atom().Status
+	if runtime.starts != 1 || got.Phase != domain.PhaseReady || got.Reason == "RuntimeStateUnknown" {
+		t.Fatalf("daemon restart did not safely restart the in-process WASM guest: starts=%d status=%#v", runtime.starts, got)
+	}
+}
+
+func TestControllerAdvertisesConfiguredWASMRuntimeToLocalScheduler(t *testing.T) {
+	c := New(nil, &fakeWASMControllerRuntime{})
+	node, err := c.nodeProvider()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsRuntime(node.Runtimes, domain.RuntimeWASM) {
+		t.Fatalf("configured WASM runtime is missing from local scheduler capabilities: %#v", node.Runtimes)
+	}
+}
+
 func TestSnapshotReplicaReturnsOnlyRequestedCappedLogTail(t *testing.T) {
 	atom := testAtom()
 	atom.Spec.Replicas = 2

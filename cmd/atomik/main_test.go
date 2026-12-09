@@ -39,6 +39,13 @@ verify_signature = false
 privileged = false
 `
 
+func TestManifestCapabilitiesIncludeEmbeddedWASMButNotDisabledOCI(t *testing.T) {
+	caps := manifestCapabilities(false)
+	if !caps.Runtimes[domain.RuntimeWASM].Available || caps.Runtimes[domain.RuntimeOCI].Available {
+		t.Fatalf("manifest runtime availability mismatch: wasm=%#v oci=%#v", caps.Runtimes[domain.RuntimeWASM], caps.Runtimes[domain.RuntimeOCI])
+	}
+}
+
 func TestArtifactImportStoresImmutableDigestAddressedCopy(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "program")
 	contents := []byte("trusted local executable fixture")
@@ -163,6 +170,42 @@ func TestPlanStatesNativeEnforcementLimitsHonestly(t *testing.T) {
 	for _, phrase := range []string{"[resources] values are scheduling requests, not hard limits.", "does not enforce a hard CPU limit", "No workload has been started"} {
 		if !strings.Contains(out.String(), phrase) {
 			t.Fatalf("plan missing %q: %s", phrase, out.String())
+		}
+	}
+}
+
+func TestPlanReportsWASIGuestLimitsAndHostRestrictions(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "wasm.toml")
+	contents := `schema_version = 1
+[atom]
+name = "guest"
+runtime = "wasm"
+artifact = "/tmp/guest.wasm"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+replicas = 1
+[resources]
+cpu_millicores = 100
+memory_bytes = 8388608
+[resources.limits]
+memory_bytes = 16777216
+[security]
+isolation = "trusted"
+`
+	if err := os.WriteFile(manifest, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"plan", manifest}, &out, &errOut); code != 0 {
+		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
+	}
+	for _, phrase := range []string{
+		"Plan: in-process WASI Preview 1 module, host filesystem and network disabled",
+		"enforces guest linear memory up to 16777216 bytes",
+		"hard CPU/PID ceilings are unsupported",
+		"No workload has been started",
+	} {
+		if !strings.Contains(out.String(), phrase) {
+			t.Fatalf("WASM plan missing %q: %s", phrase, out.String())
 		}
 	}
 }

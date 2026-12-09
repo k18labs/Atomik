@@ -298,6 +298,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 		}
 		nativeCaps := s.capabilities.Runtimes[domain.RuntimeNative]
 		ociCaps := s.capabilities.Runtimes[domain.RuntimeOCI]
+		wasmCaps := s.capabilities.Runtimes[domain.RuntimeWASM]
 		hardResourceLimits := nativeCaps.EnforcesCPU && nativeCaps.EnforcesMemory && nativeCaps.EnforcesPIDs
 		writeJSON(w, http.StatusOK, map[string]any{
 			"api_version": "v1",
@@ -315,7 +316,12 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 					"enforces_cpu_limits": ociCaps.EnforcesCPU, "enforces_memory_limits": ociCaps.EnforcesMemory,
 					"enforces_pid_limits": ociCaps.EnforcesPIDs,
 				},
-				"wasm":    map[string]any{"available": false},
+				"wasm": map[string]any{
+					"available": wasmCaps.Available, "isolation_classes": wasmCaps.IsolationClasses,
+					"health_checks":       wasmCaps.HealthChecks,
+					"enforces_cpu_limits": wasmCaps.EnforcesCPU, "enforces_memory_limits": wasmCaps.EnforcesMemory,
+					"enforces_pid_limits": wasmCaps.EnforcesPIDs,
+				},
 				"microvm": map[string]any{"available": false},
 			},
 			"features": map[string]bool{

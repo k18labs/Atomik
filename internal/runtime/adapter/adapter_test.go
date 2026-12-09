@@ -10,6 +10,7 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/runtime/oci"
+	"github.com/k18labs/atomik/internal/runtime/wasm"
 )
 
 type nativeRecorder struct {
@@ -58,6 +59,46 @@ type ociRecorder struct {
 	logs                                string
 }
 
+type wasmRecorder struct {
+	prepared, started, stopped, cleaned int
+	owner                               wasm.WorkloadIdentity
+	logs                                wasm.LogOutput
+	closeCount                          int
+}
+
+func (r *wasmRecorder) Prepare(context.Context, domain.AtomSpec) (wasm.Prepared, error) {
+	r.prepared++
+	return wasm.Prepared{}, nil
+}
+func (r *wasmRecorder) Start(context.Context, wasm.Prepared) (wasm.Handle, error) {
+	r.started++
+	return wasm.Handle{ID: "wasm-handle"}, nil
+}
+func (r *wasmRecorder) StartOwned(_ context.Context, _ wasm.Prepared, owner wasm.WorkloadIdentity) (wasm.Handle, error) {
+	r.owner = owner
+	r.started++
+	return wasm.Handle{ID: "wasm-owned"}, nil
+}
+func (*wasmRecorder) Inspect(_ context.Context, handle wasm.Handle) (wasm.ProcessStatus, error) {
+	return wasm.ProcessStatus{ID: handle.ID, State: wasm.ProcessRunning}, nil
+}
+func (r *wasmRecorder) Logs(context.Context, wasm.Handle) (wasm.LogOutput, error) {
+	if r.logs.Limit != 0 {
+		return r.logs, nil
+	}
+	return wasm.LogOutput{Stdout: "guest output", Stderr: "guest error", Limit: 32}, nil
+}
+func (r *wasmRecorder) Stop(context.Context, wasm.Handle, time.Duration) error {
+	r.stopped++
+	return nil
+}
+func (r *wasmRecorder) Cleanup(context.Context, wasm.Handle) error {
+	r.cleaned++
+	return nil
+}
+func (*wasmRecorder) Recover(context.Context) ([]wasm.RecoveredProcess, error) { return nil, nil }
+func (r *wasmRecorder) Close() error                                           { r.closeCount++; return nil }
+
 func (r *ociRecorder) Prepare(context.Context, domain.AtomSpec) (oci.Prepared, error) {
 	r.prepared++
 	return oci.Prepared{}, nil
@@ -90,13 +131,13 @@ func (*ociRecorder) Recover(context.Context) ([]oci.RecoveredContainer, error) {
 }
 
 func TestRuntimeDispatchesPrepareAndOwnedStartByRuntimeKind(t *testing.T) {
-	nativeAdapter, ociAdapter := &nativeRecorder{}, &ociRecorder{}
-	runtime, err := New(nativeAdapter, ociAdapter)
+	nativeAdapter, ociAdapter, wasmAdapter := &nativeRecorder{}, &ociRecorder{}, &wasmRecorder{}
+	runtime, err := New(nativeAdapter, ociAdapter, wasmAdapter)
 	if err != nil {
 		t.Fatal(err)
 	}
 	owner := WorkloadIdentity{AtomID: "atom-a", Generation: 3, Replica: 2, AssignmentID: "assignment-a", FencingEpoch: 4}
-	for _, kind := range []domain.RuntimeKind{domain.RuntimeNative, domain.RuntimeOCI} {
+	for _, kind := range []domain.RuntimeKind{domain.RuntimeNative, domain.RuntimeOCI, domain.RuntimeWASM} {
 		prepared, err := runtime.Prepare(context.Background(), domain.AtomSpec{Runtime: kind})
 		if err != nil {
 			t.Fatalf("prepare %s: %v", kind, err)
@@ -125,6 +166,12 @@ func TestRuntimeDispatchesPrepareAndOwnedStartByRuntimeKind(t *testing.T) {
 	if ociAdapter.prepared != 1 || ociAdapter.started != 1 || ociAdapter.owner.AssignmentID != owner.AssignmentID || ociAdapter.owner.FencingEpoch != owner.FencingEpoch {
 		t.Fatalf("OCI dispatch=%#v", ociAdapter)
 	}
+	if wasmAdapter.prepared != 1 || wasmAdapter.started != 1 || wasmAdapter.owner.AssignmentID != owner.AssignmentID || wasmAdapter.owner.FencingEpoch != owner.FencingEpoch {
+		t.Fatalf("WASM dispatch=%#v", wasmAdapter)
+	}
+	if err := runtime.Close(); err != nil || wasmAdapter.closeCount != 1 {
+		t.Fatalf("WASM close count=%d err=%v", wasmAdapter.closeCount, err)
+	}
 }
 
 func TestRuntimeFailsClosedForUnavailableAndForgedPreparedRuntime(t *testing.T) {
@@ -137,6 +184,12 @@ func TestRuntimeFailsClosedForUnavailableAndForgedPreparedRuntime(t *testing.T) 
 	}
 	if _, err := runtime.Start(context.Background(), Prepared{runtime: domain.RuntimeOCI}); err == nil {
 		t.Fatal("forged OCI prepared object was accepted")
+	}
+	if _, err := runtime.Prepare(context.Background(), domain.AtomSpec{Runtime: domain.RuntimeWASM}); err == nil {
+		t.Fatal("unavailable WASM runtime was accepted")
+	}
+	if _, err := runtime.Start(context.Background(), Prepared{runtime: domain.RuntimeWASM}); err == nil {
+		t.Fatal("forged WASM prepared object was accepted")
 	}
 	if _, err := New(nil, nil); err == nil {
 		t.Fatal("empty runtime registry was accepted")
@@ -197,6 +250,29 @@ func TestRuntimeRedactsSecretValuesFromOCIAndNativeLogSnapshots(t *testing.T) {
 	}
 }
 
+func TestRuntimeRedactsSecretValuesFromWASMLogSnapshots(t *testing.T) {
+	const secret = "private-wasm-token-73"
+	wasmAdapter := &wasmRecorder{logs: wasm.LogOutput{Stdout: "before " + secret + " after", Stderr: secret, Limit: MaxLogBytes}}
+	runtime, err := New(&nativeRecorder{}, nil, wasmAdapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := runtime.Prepare(context.Background(), domain.AtomSpec{
+		Runtime: domain.RuntimeWASM, Environment: map[string]string{"TOKEN": secret}, SecretEnvKeys: []string{"TOKEN"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := runtime.StartOwned(context.Background(), prepared, WorkloadIdentity{AtomID: "atom-a", Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := runtime.Logs(context.Background(), handle)
+	if err != nil || strings.Contains(logs.Stdout+logs.Stderr, secret) || !strings.Contains(logs.Stdout, "[REDACTED]") {
+		t.Fatalf("WASM secret log redaction=%#v err=%v", logs, err)
+	}
+}
+
 func TestAdapterReportsOnlyConfiguredRuntimes(t *testing.T) {
 	nativeOnly, err := New(&nativeRecorder{}, nil)
 	if err != nil {
@@ -211,5 +287,12 @@ func TestAdapterReportsOnlyConfiguredRuntimes(t *testing.T) {
 	}
 	if !withOCI.Available(domain.RuntimeNative) || !withOCI.Available(domain.RuntimeOCI) {
 		t.Fatal("configured runtime adapter did not report both available runtimes")
+	}
+	withWASM, err := New(&nativeRecorder{}, nil, &wasmRecorder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !withWASM.Available(domain.RuntimeWASM) {
+		t.Fatal("configured WASM adapter was not reported available")
 	}
 }

@@ -1,0 +1,22 @@
+schema_version = 1
+
+[atom]
+name = "guest"
+namespace = "default"
+runtime = "wasm"
+artifact = "/var/lib/atomik/artifacts/<64-character-sha256-hex>"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+replicas = 1
+args = ["--help"]
+
+[resources]
+cpu_millicores = 250
+memory_bytes = 16777216
+
+[resources.limits]
+memory_bytes = 33554432
+
+[security]
+isolation = "trusted"
+verify_signature = false
+privileged = false

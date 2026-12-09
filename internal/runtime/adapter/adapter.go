@@ -15,6 +15,7 @@ import (
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/runtime/oci"
+	"github.com/k18labs/atomik/internal/runtime/wasm"
 )
 
 const MaxLogBytes = 64 << 10
@@ -43,6 +44,17 @@ type OCIRuntime interface {
 	Recover(context.Context) ([]oci.RecoveredContainer, error)
 }
 
+type WASMRuntime interface {
+	Prepare(context.Context, domain.AtomSpec) (wasm.Prepared, error)
+	Start(context.Context, wasm.Prepared) (wasm.Handle, error)
+	StartOwned(context.Context, wasm.Prepared, wasm.WorkloadIdentity) (wasm.Handle, error)
+	Inspect(context.Context, wasm.Handle) (wasm.ProcessStatus, error)
+	Logs(context.Context, wasm.Handle) (wasm.LogOutput, error)
+	Stop(context.Context, wasm.Handle, time.Duration) error
+	Cleanup(context.Context, wasm.Handle) error
+	Recover(context.Context) ([]wasm.RecoveredProcess, error)
+}
+
 type WorkloadIdentity struct {
 	AtomID       string
 	Generation   int64
@@ -57,6 +69,7 @@ type Prepared struct {
 	runtime domain.RuntimeKind
 	native  native.Prepared
 	oci     oci.Prepared
+	wasm    wasm.Prepared
 	secrets []string
 }
 
@@ -65,6 +78,7 @@ type Handle struct {
 	ID      string             `json:"id"`
 	native  native.Handle
 	oci     oci.Handle
+	wasm    wasm.Handle
 	secrets []string
 }
 
@@ -103,6 +117,7 @@ type RecoveredProcess struct {
 type Runtime struct {
 	native NativeRuntime
 	oci    OCIRuntime
+	wasm   WASMRuntime
 }
 
 func secretValuesForSpec(spec domain.AtomSpec) []string {
@@ -129,11 +144,18 @@ func redactLogOutput(logs LogOutput, values []string) LogOutput {
 	return logs
 }
 
-func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime) (*Runtime, error) {
-	if nativeRuntime == nil && ociRuntime == nil {
+func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime, wasmRuntimes ...WASMRuntime) (*Runtime, error) {
+	if len(wasmRuntimes) > 1 {
+		return nil, errors.New("only one WASM runtime adapter may be configured")
+	}
+	var wasmRuntime WASMRuntime
+	if len(wasmRuntimes) == 1 {
+		wasmRuntime = wasmRuntimes[0]
+	}
+	if nativeRuntime == nil && ociRuntime == nil && wasmRuntime == nil {
 		return nil, errors.New("at least one runtime adapter is required")
 	}
-	return &Runtime{native: nativeRuntime, oci: ociRuntime}, nil
+	return &Runtime{native: nativeRuntime, oci: ociRuntime, wasm: wasmRuntime}, nil
 }
 
 // Available reports whether this adapter has a concrete implementation for a
@@ -144,6 +166,8 @@ func (r *Runtime) Available(kind domain.RuntimeKind) bool {
 		return r.native != nil
 	case domain.RuntimeOCI:
 		return r.oci != nil
+	case domain.RuntimeWASM:
+		return r.wasm != nil
 	default:
 		return false
 	}
@@ -167,6 +191,12 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 		}
 		prepared, err := r.oci.Prepare(ctx, spec)
 		return Prepared{runtime: domain.RuntimeOCI, oci: prepared, secrets: secretValues}, err
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return Prepared{}, fmt.Errorf("wasm: %w", ErrRuntimeUnavailable)
+		}
+		prepared, err := r.wasm.Prepare(ctx, spec)
+		return Prepared{runtime: domain.RuntimeWASM, wasm: prepared, secrets: secretValues}, err
 	default:
 		return Prepared{}, fmt.Errorf("runtime %q: %w", spec.Runtime, ErrRuntimeUnavailable)
 	}
@@ -186,6 +216,12 @@ func (r *Runtime) Start(ctx context.Context, prepared Prepared) (Handle, error) 
 		}
 		handle, err := r.oci.Start(ctx, prepared.oci)
 		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle, secrets: append([]string(nil), prepared.secrets...)}, err
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.wasm.Start(ctx, prepared.wasm)
+		return Handle{Runtime: domain.RuntimeWASM, ID: handle.ID, wasm: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	default:
 		return Handle{}, errors.New("prepared workload has no supported runtime identity")
 	}
@@ -211,6 +247,15 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
 		})
 		return Handle{Runtime: domain.RuntimeOCI, ID: handle.ID, oci: handle, secrets: append([]string(nil), prepared.secrets...)}, err
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return Handle{}, ErrRuntimeUnavailable
+		}
+		handle, err := r.wasm.StartOwned(ctx, prepared.wasm, wasm.WorkloadIdentity{
+			AtomID: owner.AtomID, Generation: owner.Generation, Replica: owner.Replica,
+			AssignmentID: owner.AssignmentID, FencingEpoch: owner.FencingEpoch,
+		})
+		return Handle{Runtime: domain.RuntimeWASM, ID: handle.ID, wasm: handle, secrets: append([]string(nil), prepared.secrets...)}, err
 	default:
 		return Handle{}, errors.New("prepared workload has no supported runtime identity")
 	}
@@ -236,6 +281,12 @@ func (r *Runtime) Inspect(ctx context.Context, handle Handle) (ProcessStatus, er
 			exitCode = &code
 		}
 		return ProcessStatus{ID: status.ID, State: ProcessState(status.State), ExitCode: exitCode}, err
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return ProcessStatus{}, ErrRuntimeUnavailable
+		}
+		status, err := r.wasm.Inspect(ctx, handle.wasm)
+		return ProcessStatus{ID: status.ID, State: ProcessState(status.State), ExitCode: status.ExitCode, Error: status.Error}, err
 	default:
 		return ProcessStatus{}, errors.New("process handle has no supported runtime identity")
 	}
@@ -272,6 +323,15 @@ func (r *Runtime) Logs(ctx context.Context, handle Handle) (LogOutput, error) {
 			return LogOutput{}, fmt.Errorf("read OCI logs: %w", err)
 		}
 		return redactLogOutput(LogOutput{Stdout: tail(string(limited), MaxLogBytes), Limit: MaxLogBytes}, handle.secrets), nil
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return LogOutput{}, ErrRuntimeUnavailable
+		}
+		logs, err := r.wasm.Logs(ctx, handle.wasm)
+		if err != nil {
+			return LogOutput{}, err
+		}
+		return redactLogOutput(LogOutput{Stdout: logs.Stdout, Stderr: logs.Stderr, Limit: logs.Limit}, handle.secrets), nil
 	default:
 		return LogOutput{}, errors.New("process handle has no supported runtime identity")
 	}
@@ -296,6 +356,11 @@ func (r *Runtime) Stop(ctx context.Context, handle Handle, grace time.Duration) 
 			return ErrRuntimeUnavailable
 		}
 		return r.oci.Stop(ctx, handle.oci, grace)
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.wasm.Stop(ctx, handle.wasm, grace)
 	default:
 		return errors.New("process handle has no supported runtime identity")
 	}
@@ -313,6 +378,11 @@ func (r *Runtime) Cleanup(ctx context.Context, handle Handle) error {
 			return ErrRuntimeUnavailable
 		}
 		return r.oci.Cleanup(ctx, handle.oci)
+	case domain.RuntimeWASM:
+		if r.wasm == nil {
+			return ErrRuntimeUnavailable
+		}
+		return r.wasm.Cleanup(ctx, handle.wasm)
 	default:
 		return errors.New("process handle has no supported runtime identity")
 	}
@@ -351,6 +421,21 @@ func (r *Runtime) Recover(ctx context.Context) ([]RecoveredProcess, error) {
 			return recovered, fmt.Errorf("recover OCI containers: %w", err)
 		}
 	}
+	if r.wasm != nil {
+		items, err := r.wasm.Recover(ctx)
+		for _, item := range items {
+			recovered = append(recovered, RecoveredProcess{
+				Runtime: domain.RuntimeWASM,
+				Owner: WorkloadIdentity{AtomID: item.Owner.AtomID, Generation: item.Owner.Generation, Replica: item.Owner.Replica,
+					AssignmentID: item.Owner.AssignmentID, FencingEpoch: item.Owner.FencingEpoch},
+				Handle: Handle{Runtime: domain.RuntimeWASM, ID: item.Handle.ID, wasm: item.Handle},
+				Status: ProcessStatus{ID: item.Status.ID, State: ProcessState(item.Status.State), ExitCode: item.Status.ExitCode, Error: item.Status.Error}, Unknown: item.Unknown,
+			})
+		}
+		if err != nil {
+			return recovered, fmt.Errorf("recover WASM guests: %w", err)
+		}
+	}
 	return recovered, nil
 }
 
@@ -360,6 +445,9 @@ func (r *Runtime) Close() error {
 		errs = append(errs, closer.Close())
 	}
 	if closer, ok := r.oci.(interface{ Close() error }); ok {
+		errs = append(errs, closer.Close())
+	}
+	if closer, ok := r.wasm.(interface{ Close() error }); ok {
 		errs = append(errs, closer.Close())
 	}
 	return errors.Join(errs...)

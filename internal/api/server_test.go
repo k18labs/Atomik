@@ -1438,6 +1438,36 @@ func TestInjectedOCICapabilitiesEnableOCIAdmissionAndReporting(t *testing.T) {
 	}
 }
 
+func TestInjectedWASMCapabilitiesReportOnlyEnforcedMemory(t *testing.T) {
+	server, token, _ := newTestServer(t, auth.RoleAdmin, "")
+	runtimeCapabilities := admission.WithRuntimeCapabilities(admission.NativeCapabilities(), domain.RuntimeWASM, admission.WASMRuntimeCapabilities())
+	server = NewWithCapabilities(server.store, server.credentials, server.metrics, runtimeCapabilities)
+	w := request(server, http.MethodGet, "/v1/capabilities", token, "")
+	var result struct {
+		Runtimes map[string]map[string]any `json:"runtimes"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+		t.Fatalf("WASM capabilities status=%d body=%s", w.Code, w.Body.String())
+	}
+	wasmCaps := result.Runtimes["wasm"]
+	if wasmCaps["available"] != true || wasmCaps["enforces_memory_limits"] != true || wasmCaps["enforces_cpu_limits"] != false || wasmCaps["enforces_pid_limits"] != false {
+		t.Fatalf("WASM capabilities overstated or omitted enforcement: %s", w.Body.String())
+	}
+	spec := validSpec()
+	spec.Runtime = domain.RuntimeWASM
+	spec.Digest = "sha256:" + strings.Repeat("a", 64)
+	spec.Resources.MemoryBytes = 8 << 20
+	spec.Resources.Limits = &domain.ResourceLimits{MemoryBytes: 32 << 20}
+	body, err := json.Marshal(createDeploymentRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := request(server, http.MethodPost, "/v1/deployments", token, string(body))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("valid WASM deployment status=%d body=%s", created.Code, created.Body.String())
+	}
+}
+
 func TestAtomPaginationMetadataAndBounds(t *testing.T) {
 	s, token, store := newTestServer(t, auth.RoleAdmin, "")
 	for _, name := range []string{"api-one", "api-two", "api-three"} {

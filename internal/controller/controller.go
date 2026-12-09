@@ -179,8 +179,16 @@ func New(store Store, runtime Runtime, options ...Option) *Controller {
 		nodeProvider: localNode,
 		workloads:    make(map[string]map[int64]*workload),
 	}
-	if runtimes, ok := runtime.(interface{ Available(domain.RuntimeKind) bool }); ok && runtimes.Available(domain.RuntimeOCI) {
-		c.nodeProvider = localNodeWithOCI
+	if runtimes, ok := runtime.(interface{ Available(domain.RuntimeKind) bool }); ok {
+		hasOCI, hasWASM := runtimes.Available(domain.RuntimeOCI), runtimes.Available(domain.RuntimeWASM)
+		switch {
+		case hasOCI && hasWASM:
+			c.nodeProvider = localNodeWithOCIAndWASM
+		case hasOCI:
+			c.nodeProvider = localNodeWithOCI
+		case hasWASM:
+			c.nodeProvider = localNodeWithWASM
+		}
 	}
 	for _, option := range options {
 		if option != nil {
@@ -427,11 +435,12 @@ func (c *Controller) ReconcileOnce(ctx context.Context) (result error) {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		skipPlanning := atoms[i].Spec.Suspended || atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status) || unknownByAtom[atoms[i].Metadata.ID] != ""
+		wasmCanRestart := startup && atoms[i].Spec.Runtime == domain.RuntimeWASM
+		skipPlanning := atoms[i].Spec.Suspended || atoms[i].Status.Phase == domain.PhaseStopped || runtimeIdentityUnknown(atoms[i].Status) && !wasmCanRestart || unknownByAtom[atoms[i].Metadata.ID] != ""
 		if _, _, blocked := readinessBlock(atoms[i].Status); blocked {
 			skipPlanning = true
 		}
-		if startup && isActivePhase(atoms[i].Status.Phase) && !c.hasOwnedWorkload(atoms[i]) {
+		if startup && isActivePhase(atoms[i].Status.Phase) && !c.hasOwnedWorkload(atoms[i]) && atoms[i].Spec.Runtime != domain.RuntimeWASM {
 			skipPlanning = true
 		}
 		plan, plannedReplicas := scheduler.Plan{}, []int{}
@@ -481,6 +490,18 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	if atom.Metadata.ID == "" {
 		return errors.New("atom has no stable ID")
 	}
+	if startup && atom.Spec.Runtime == domain.RuntimeWASM && runtimeIdentityUnknown(atom.Status) {
+		conditions := make([]domain.Condition, 0, len(atom.Status.Conditions))
+		for _, condition := range atom.Status.Conditions {
+			if condition.Type != "RuntimeStateUnknown" {
+				conditions = append(conditions, condition)
+			}
+		}
+		atom.Status.Conditions = conditions
+		if err := c.updateStatus(ctx, atom, domain.PhasePending, "WASMRestarted", "prior in-process WASM guests ended with the previous daemon and will be started from desired state", 0, 0); err != nil {
+			return err
+		}
+	}
 	if runtimeIdentityUnknown(atom.Status) {
 		if reason, message, blocked := readinessBlock(atom.Status); blocked {
 			if atom.Status.Phase == domain.PhasePending && (atom.Status.Reason == reason || atom.Status.Reason == "NetworkPolicyEnforcementPending") {
@@ -493,7 +514,7 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 		}
 		return c.updateStatus(ctx, atom, domain.PhaseFailed, "RuntimeStateUnknown", "persisted workload has no verifiable process identity; automatic restart is blocked", atom.Status.ReadyReplicas, 0)
 	}
-	if startup && isActivePhase(atom.Status.Phase) && !c.hasOwnedWorkload(*atom) {
+	if startup && isActivePhase(atom.Status.Phase) && !c.hasOwnedWorkload(*atom) && atom.Spec.Runtime != domain.RuntimeWASM {
 		if _, _, blocked := readinessBlock(atom.Status); blocked {
 			addUnknownRuntimeCondition(atom)
 		} else {
@@ -564,7 +585,7 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	}
 	if w == nil {
 		_, _, admissionBlocked := readinessBlock(atom.Status)
-		if startup && len(previous) == 0 && isActivePhase(atom.Status.Phase) && !admissionBlocked {
+		if startup && len(previous) == 0 && isActivePhase(atom.Status.Phase) && !admissionBlocked && atom.Spec.Runtime != domain.RuntimeWASM {
 			c.mu.Unlock()
 			addUnknownRuntimeCondition(atom)
 			return c.updateStatus(ctx, atom, domain.PhaseFailed, "RuntimeStateUnknown", "persisted status is active but this daemon has no verifiable process identity; automatic restart is blocked", atom.Status.ReadyReplicas, 0)
@@ -1330,7 +1351,7 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 		}
 		w.instances[index] = instance{handle: handle, startedAt: status.StartedAt}
 		delete(w.nextAttempt, index)
-		if err := c.updateStatus(ctx, atom, domain.PhaseRunning, "", "native process is running", readyReplicas(atom, w), atom.Metadata.Generation); err != nil {
+		if err := c.updateStatus(ctx, atom, domain.PhaseRunning, "", "workload instance is running", readyReplicas(atom, w), atom.Metadata.Generation); err != nil {
 			_ = c.runtime.Stop(context.Background(), handle, c.stopGrace)
 			_ = c.runtime.Cleanup(context.Background(), handle)
 			delete(w.instances, index)
@@ -1339,9 +1360,9 @@ func (c *Controller) startMissing(ctx context.Context, atom *domain.Atom, w *wor
 	}
 	ready := readyReplicas(atom, w)
 	if len(w.instances) == atom.Spec.Replicas && ready == atom.Spec.Replicas {
-		message := "all requested native processes are running; no health probe is configured"
+		message := "all requested workload instances are running; no health probe is configured"
 		if atom.Spec.Health.Kind != "" {
-			message = "all requested native processes passed their health checks"
+			message = "all requested workload instances passed their health checks"
 			w.lastError = ""
 			w.failureReason = ""
 		}
@@ -1819,6 +1840,24 @@ func localNodeWithOCI() (scheduler.Node, error) {
 	}
 	node.Runtimes = append(node.Runtimes, domain.RuntimeOCI)
 	node.IsolationClasses = append(node.IsolationClasses, domain.IsolationRestricted)
+	return node, nil
+}
+
+func localNodeWithWASM() (scheduler.Node, error) {
+	node, err := localNode()
+	if err != nil {
+		return node, err
+	}
+	node.Runtimes = append(node.Runtimes, domain.RuntimeWASM)
+	return node, nil
+}
+
+func localNodeWithOCIAndWASM() (scheduler.Node, error) {
+	node, err := localNodeWithOCI()
+	if err != nil {
+		return node, err
+	}
+	node.Runtimes = append(node.Runtimes, domain.RuntimeWASM)
 	return node, nil
 }
 

@@ -476,6 +476,8 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 	if plan {
 		if spec.Runtime == domain.RuntimeOCI {
 			fmt.Fprintln(c.out, "Plan: local OCI image container, digest-pinned, network disabled")
+		} else if spec.Runtime == domain.RuntimeWASM {
+			fmt.Fprintln(c.out, "Plan: in-process WASI Preview 1 module, host filesystem and network disabled")
 		} else {
 			fmt.Fprintln(c.out, "Plan: standalone native trusted-host processes")
 		}
@@ -483,6 +485,8 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 		if spec.Resources.Limits != nil {
 			if spec.Runtime == domain.RuntimeOCI {
 				fmt.Fprintf(c.out, "[resources.limits] requests container-engine limits: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
+			} else if spec.Runtime == domain.RuntimeWASM {
+				fmt.Fprintf(c.out, "[resources.limits] enforces guest linear memory up to %d bytes; hard CPU/PID ceilings are unsupported.\n", spec.Resources.Limits.MemoryBytes)
 			} else {
 				fmt.Fprintf(c.out, "[resources.limits] requests hard cgroup v2 ceilings: CPU %dm, memory %d bytes, PIDs %d.\n", spec.Resources.Limits.CPUMilli, spec.Resources.Limits.MemoryBytes, spec.Resources.Limits.PIDs)
 			}
@@ -498,6 +502,7 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 
 func manifestCapabilities(ociEnabled bool) admission.Capabilities {
 	capabilities := admission.NativeCapabilities()
+	capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeWASM, admission.WASMRuntimeCapabilities())
 	if !ociEnabled {
 		return capabilities
 	}

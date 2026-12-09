@@ -29,6 +29,7 @@ import (
 	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/runtime/oci"
+	"github.com/k18labs/atomik/internal/runtime/wasm"
 	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -182,9 +183,14 @@ func run(args []string) error {
 			HealthChecks: map[string]bool{"process": true},
 		})
 	}
-	executionRuntime, err := adapter.New(nativeRuntime, ociRuntime)
+	wasmRuntime, err := wasm.New()
 	if err != nil {
-		return errors.Join(err, nativeRuntime.Close(), closeOCIRuntime(ociRuntime), logStore.Close())
+		return errors.Join(fmt.Errorf("initialize WASI runtime: %w", err), nativeRuntime.Close(), closeOCIRuntime(ociRuntime), logStore.Close())
+	}
+	capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeWASM, admission.WASMRuntimeCapabilities())
+	executionRuntime, err := adapter.New(nativeRuntime, ociRuntime, wasmRuntime)
+	if err != nil {
+		return errors.Join(err, nativeRuntime.Close(), closeOCIRuntime(ociRuntime), wasmRuntime.Close(), logStore.Close())
 	}
 	metrics := observability.NewMetrics()
 	reconciler := controller.New(store, executionRuntime, controller.WithMetrics(metrics), controller.WithSecretResolver(secretStore))
