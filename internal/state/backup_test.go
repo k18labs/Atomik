@@ -21,6 +21,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	}
 	changed := atom.Spec
 	changed.Replicas = 2
+	changed.Digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	atom, err = store.UpdateSpec(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, changed)
 	if err != nil {
 		t.Fatal(err)
@@ -29,6 +30,12 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	assignments, err := store.CreateAssignmentSet(ctx, "scheduler-1", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}, {Replica: 1, NodeID: "node-a"}}, time.Minute, time.Minute)
 	if err != nil {
 		t.Fatalf("CreateAssignmentSet(): %v", err)
+	}
+	if _, err := store.AcknowledgeAssignment(ctx, assignments[0].ID, "node-a", testFingerprint, assignments[0].FencingEpoch); err != nil {
+		t.Fatalf("AcknowledgeAssignment(): %v", err)
+	}
+	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignments[0].ID, assignments[0].FencingEpoch); err != nil {
+		t.Fatalf("RequestAssignmentStop(): %v", err)
 	}
 
 	path := filepath.Join(t.TempDir(), "snapshot.db")
@@ -39,7 +46,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateBackup(): %v", err)
 	}
-	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 || info.AssignmentCount != 2 || info.AssignmentEventCount != 2 {
+	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 || info.AssignmentCount != 2 || info.AssignmentEventCount != 4 {
 		t.Fatalf("backup info = %#v", info)
 	}
 	backup, err := Open(path)
@@ -51,7 +58,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if err != nil || len(revisions) != 2 {
 		t.Fatalf("backup revisions = %d, err=%v", len(revisions), err)
 	}
-	if _, err := backup.GetAssignment(ctx, assignments[0].ID); err != nil {
+	if item, err := backup.GetAssignment(ctx, assignments[0].ID); err != nil || item.StopRequestedAt == nil {
 		t.Fatalf("assignment missing from backup: %v", err)
 	}
 	if got, err := os.Stat(path); err != nil {

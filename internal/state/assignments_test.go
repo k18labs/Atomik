@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -27,9 +28,69 @@ func assignmentNode(t *testing.T, s *Store, id string, cpu, memory, pids int64) 
 
 func assignmentSpec(replicas int, cpu, memory, pids int64) domain.Atom {
 	a := testAtom("assignment")
+	a.Spec.Digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	a.Spec.Replicas = replicas
 	a.Spec.Resources = domain.ResourceRequest{CPUMilli: cpu, MemoryBytes: memory, PIDs: pids}
 	return a
+}
+
+func TestRequestAssignmentStopIsAuditedAndRetainsReservation(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	a, err := s.CreateAtom(ctx, assignmentSpec(1, 100, 1024, 1))
+	if err != nil { t.Fatal(err) }
+	items, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil { t.Fatal(err) }
+	item := items[0]
+	if _, err := s.RequestAssignmentStop(ctx, "operator-1", item.ID, item.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("request stop before ACK error=%v", err)
+	}
+	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil { t.Fatal(err) }
+	if _, err := s.RequestAssignmentStop(ctx, "operator-1", item.ID, item.FencingEpoch+1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale stop request error=%v", err)
+	}
+	requested, err := s.RequestAssignmentStop(ctx, "operator-1", item.ID, item.FencingEpoch)
+	if err != nil || requested.State != AssignmentAcknowledged || requested.StopRequestedAt == nil {
+		t.Fatalf("request stop assignment=%#v err=%v", requested, err)
+	}
+	retry, err := s.RequestAssignmentStop(ctx, "operator-1", item.ID, item.FencingEpoch)
+	if err != nil || retry.StopRequestedAt == nil || !retry.StopRequestedAt.Equal(*requested.StopRequestedAt) { t.Fatalf("idempotent request=%#v err=%v", retry, err) }
+	if _, err := s.RenewAssignmentLease(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renewal after stop request error=%v", err)
+	}
+	unresolved, err := s.ListAssignmentsForNode(ctx, "node-a", 10, 0)
+	if err != nil || len(unresolved) != 1 || unresolved[0].StopRequestedAt == nil { t.Fatalf("unresolved=%#v err=%v", unresolved, err) }
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stop request released reservation: %v", err)
+	}
+	events, err := s.ListAssignmentEvents(ctx, item.ID, 10, 0)
+	if err != nil || len(events) != 3 || events[2].Event != "stop_requested" || events[2].ActorID != "operator-1" {
+		t.Fatalf("stop request audit events=%#v err=%v", events, err)
+	}
+	if _, err := s.MarkAssignmentStopped(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil { t.Fatal(err) }
+	remaining, err := s.ListAssignmentsForNode(ctx, "node-a", 10, 0)
+	if err != nil || len(remaining) != 0 { t.Fatalf("confirmed stop retained assignment %#v err=%v", remaining, err) }
+}
+
+func TestAssignmentSetRejectsUnsupportedDistributedSpec(t *testing.T) {
+	cases := []struct{name string; mutate func(*domain.AtomSpec)}{
+		{"missing digest", func(s *domain.AtomSpec) { s.Digest = "" }},
+		{"bad digest", func(s *domain.AtomSpec) { s.Digest = "sha256:bad" }},
+		{"unsupported runtime", func(s *domain.AtomSpec) { s.Runtime = domain.RuntimeOCI }},
+		{"unsupported isolation", func(s *domain.AtomSpec) { s.Security.Isolation = domain.IsolationRestricted }},
+		{"signature policy", func(s *domain.AtomSpec) { s.Security.VerifySignature = true }},
+		{"privileged policy", func(s *domain.AtomSpec) { s.Security.Privileged = true }},
+		{"hard limits", func(s *domain.AtomSpec) { s.Resources.Limits = &domain.ResourceLimits{MemoryBytes: 4096} }},
+		{"network policy", func(s *domain.AtomSpec) { s.Network.Required = true }},
+	}
+	for _, tc := range cases { t.Run(tc.name, func(t *testing.T) {
+		ctx:=context.Background(); store,_:=openTestStore(t); assignmentNode(t,store,"node-a",1000,1<<30,100)
+		a,err:=store.CreateAtom(ctx,assignmentSpec(1,100,1024,1));if err!=nil{t.Fatal(err)}
+		spec:=a.Spec;tc.mutate(&spec);encoded,err:=json.Marshal(spec);if err!=nil{t.Fatal(err)}
+		if _,err:=store.db.ExecContext(ctx,`UPDATE atoms SET spec_json=? WHERE id=?`,encoded,a.Metadata.ID);err!=nil{t.Fatal(err)}
+		if _,err:=store.CreateAssignmentSet(ctx,"scheduler-1",a.Metadata.ID,a.Metadata.Generation,[]AssignmentPlacement{{Replica:0,NodeID:"node-a"}},time.Minute,time.Minute);!errors.Is(err,ErrInvalid){t.Fatalf("CreateAssignmentSet error=%v, want ErrInvalid",err)}
+	}) }
 }
 
 func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {

@@ -222,6 +222,35 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 			return result, fmt.Errorf("count backup assignment events: %w", err)
 		}
 	}
+	if result.SchemaVersion >= 8 {
+		rows, err := db.QueryContext(ctx, `PRAGMA table_info(assignments)`)
+		if err != nil {
+			return result, fmt.Errorf("inspect backup assignment stop request schema: %w", err)
+		}
+		found := false
+		for rows.Next() {
+			var cid, notNull, primaryKey int
+			var name, columnType string
+			var defaultValue any
+			if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+				_ = rows.Close()
+				return result, fmt.Errorf("read backup assignment schema: %w", err)
+			}
+			if name == "stop_requested_at" {
+				found = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return result, fmt.Errorf("iterate backup assignment schema: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return result, fmt.Errorf("close backup assignment schema: %w", err)
+		}
+		if !found {
+			return result, fmt.Errorf("backup schema %d is missing assignments.stop_requested_at", result.SchemaVersion)
+		}
+	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {
 		return result, fmt.Errorf("count backup atoms: %w", err)
 	}

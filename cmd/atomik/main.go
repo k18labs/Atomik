@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k18labs/atomik/internal/artifact"
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/backup"
 	"github.com/k18labs/atomik/internal/config"
@@ -64,6 +65,8 @@ func run(args []string, out, errOut io.Writer) int {
 		err = c.authCommand(args[1:])
 	case "backup":
 		err = c.backupCommand(args[1:])
+	case "artifact":
+		err = c.artifactCommand(args[1:])
 	case "version":
 		_, err = fmt.Fprintf(out, "atomik %s\n", version)
 	case "validate":
@@ -108,6 +111,7 @@ Usage:
   atomik auth rotate-admin [--data-dir <path>]
   atomik backup create --output <file> [--data-dir <path>]
   atomik backup restore --input <file> --data-dir <new-path>
+  atomik artifact import [--data-dir <path>] <file>
   atomik version
   atomik validate <manifest.toml>
   atomik plan <manifest.toml>
@@ -277,6 +281,60 @@ func (c *cli) backupCommand(args []string) error {
 	default:
 		return errors.New("usage: atomik backup create|restore [flags]")
 	}
+}
+
+func (c *cli) artifactCommand(args []string) error {
+	if len(args) == 0 || args[0] != "import" {
+		return errors.New("usage: atomik artifact import [--data-dir <path>] <file>")
+	}
+	fs := flag.NewFlagSet("artifact import", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDirFlag := fs.String("data-dir", "", "Atomik local state directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: atomik artifact import [--data-dir <path>] <file>")
+	}
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		var err error
+		dataDir, err = paths.DefaultDataDir()
+		if err != nil {
+			return err
+		}
+	}
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("resolve data directory: %w", err)
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	info, err := os.Lstat(dataDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("artifact data directory must be a real directory")
+	}
+	store, err := artifact.Open(filepath.Join(dataDir, "artifacts"))
+	if err != nil {
+		return err
+	}
+	digest, err := store.Import(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	file, err := store.OpenDigest(digest)
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close imported artifact: %w", err)
+	}
+	if _, err := fmt.Fprintf(c.out, "Artifact imported\nDigest: %s\nPath: %s\n", digest, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (c *cli) initCommand(args []string) error {

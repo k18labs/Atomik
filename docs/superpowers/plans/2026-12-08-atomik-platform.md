@@ -63,6 +63,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Implement local API authentication/authorization and management endpoints.
 - [x] Implement native runtime lifecycle and safe shutdown/recovery contracts.
 - [x] Verify configured SHA-256 artifact digests before preparation and again before launch.
+- [x] Add private content-addressed artifact imports and a CLI command that prints the pinned path and digest.
 - [x] Keep the native deployment strategy honest: default to recreate and reject unimplemented rolling updates.
 - [x] Wire standalone mode with local reconciliation, deploy/validate/plan/inspect/logs/status/stop, and clean shutdown.
 - [x] Implement user initiated stop with generation/resource-version checks and confirmed shutdown status.
@@ -87,7 +88,7 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [ ] Audit scheduler placement and distributed agent policy decisions.
 - [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a heartbeat-only Linux agent command; assignment execution is not enabled.
 - [x] Record administrator-attributed node enrollment and revocation in an append-only audit log, atomically with each change.
-- [ ] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, and fail-closed unknown state; assignment proposals are not execution.
+- [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests; assignment proposals are not execution.
 - [x] Add a Go fuzz target for strict TOML manifest parsing and successful-result invariants.
 - [ ] Build authenticated distributed agents with enrollment, generations, leases, fencing, and partition recovery tests.
 - [ ] Add supported OCI and WASI adapters; evaluate microVM and optional K18 integrations without overstating their guarantees.

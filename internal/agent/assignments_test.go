@@ -92,6 +92,10 @@ func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := assignmentStoreFor(cert)
 			store.node.Status = tc.status
+			if tc.name == "approved" {
+				requestedAt := time.Now().UTC()
+				store.assignments[0].StopRequestedAt = &requestedAt
+			}
 			if tc.fingerprint != "" {
 				store.node.CertificateFingerprint = tc.fingerprint
 			}
@@ -102,6 +106,9 @@ func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
 			}
 			if tc.want == http.StatusOK && (store.listCalls != 1 || store.nodeID != "node-a") {
 				t.Fatalf("list calls=%d node=%s", store.listCalls, store.nodeID)
+			}
+			if tc.want == http.StatusOK && !strings.Contains(rr.Body.String(), `"stop_requested_at":"`) {
+				t.Fatalf("stop request was not exposed to node: %s", rr.Body.String())
 			}
 			if tc.want != http.StatusOK && store.listCalls != 0 {
 				t.Fatal("listed assignments for unauthorized node")

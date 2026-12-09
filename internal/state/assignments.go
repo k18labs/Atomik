@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
@@ -21,6 +22,8 @@ const (
 	maxAssignmentReplicas                  = 10000
 )
 
+var distributedArtifactDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
 type AssignmentState string
 
 // AssignmentPlacement selects a target for one zero-based workload replica.
@@ -31,17 +34,18 @@ type AssignmentPlacement struct {
 
 // AssignmentRecord is a node-bound execution intent guarded by a fencing epoch.
 type AssignmentRecord struct {
-	ID             string                 `json:"id"`
-	AtomID         string                 `json:"atom_id"`
-	Replica        int                    `json:"replica"`
-	FencingEpoch   int64                  `json:"fencing_epoch"`
-	Generation     int64                  `json:"generation"`
-	NodeID         string                 `json:"node_id"`
-	Reserved       domain.ResourceRequest `json:"reserved"`
-	State          AssignmentState        `json:"state"`
-	LeaseExpiresAt time.Time              `json:"lease_expires_at"`
-	CreatedAt      time.Time              `json:"created_at"`
-	UpdatedAt      time.Time              `json:"updated_at"`
+	ID              string                 `json:"id"`
+	AtomID          string                 `json:"atom_id"`
+	Replica         int                    `json:"replica"`
+	FencingEpoch    int64                  `json:"fencing_epoch"`
+	Generation      int64                  `json:"generation"`
+	NodeID          string                 `json:"node_id"`
+	Reserved        domain.ResourceRequest `json:"reserved"`
+	State           AssignmentState        `json:"state"`
+	StopRequestedAt *time.Time             `json:"stop_requested_at,omitempty"`
+	LeaseExpiresAt  time.Time              `json:"lease_expires_at"`
+	CreatedAt       time.Time              `json:"created_at"`
+	UpdatedAt       time.Time              `json:"updated_at"`
 }
 
 // AssignmentEvent is an immutable lifecycle or lease event for an assignment.
@@ -76,6 +80,9 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 	}
 	if atom.Metadata.Generation != expectedGeneration {
 		return nil, fmt.Errorf("%w: desired generation changed", ErrConflict)
+	}
+	if err := validateDistributedExecutionSpec(atom.Spec); err != nil {
+		return nil, err
 	}
 	if atom.Spec.Suspended {
 		return nil, fmt.Errorf("%w: suspended workload cannot receive assignments", ErrConflict)
@@ -182,6 +189,60 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 
 func (s *Store) AcknowledgeAssignment(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (AssignmentRecord, error) {
 	return s.transitionAssignment(ctx, assignmentID, nodeID, fingerprint, fencingEpoch, AssignmentAcknowledged)
+}
+
+// RequestAssignmentStop records an authorized workload operator's stop intent.
+// It leaves the assignment and its reservation unresolved until the node
+// confirms that execution has stopped.
+func (s *Store) RequestAssignmentStop(ctx context.Context, actorID, assignmentID string, fencingEpoch int64) (AssignmentRecord, error) {
+	if err := validateAuditActor(actorID); err != nil {
+		return AssignmentRecord{}, err
+	}
+	if assignmentID == "" || fencingEpoch <= 0 {
+		return AssignmentRecord{}, fmt.Errorf("%w: invalid assignment identity or epoch", ErrInvalid)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AssignmentRecord{}, fmt.Errorf("begin assignment stop request: %w", err)
+	}
+	defer tx.Rollback()
+	item, err := scanAssignment(tx.QueryRowContext(ctx, assignmentSelect+` WHERE id=?`, assignmentID))
+	if err != nil {
+		return AssignmentRecord{}, err
+	}
+	if item.FencingEpoch != fencingEpoch {
+		return AssignmentRecord{}, fmt.Errorf("%w: assignment fencing epoch mismatch", ErrConflict)
+	}
+	if item.State != AssignmentAcknowledged {
+		return AssignmentRecord{}, fmt.Errorf("%w: only acknowledged assignments can be asked to stop", ErrConflict)
+	}
+	if item.StopRequestedAt != nil {
+		return item, nil
+	}
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET stop_requested_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state='acknowledged' AND stop_requested_at=''`, timestamp(now), timestamp(now), item.ID, item.FencingEpoch); err != nil {
+		return AssignmentRecord{}, fmt.Errorf("persist assignment stop request: %w", err)
+	}
+	if err := appendAssignmentEvent(ctx, tx, item.ID, actorID, "stop_requested", now, time.Time{}); err != nil {
+		return AssignmentRecord{}, err
+	}
+	item.StopRequestedAt, item.UpdatedAt = &now, now
+	if err := tx.Commit(); err != nil {
+		return AssignmentRecord{}, fmt.Errorf("commit assignment stop request: %w", err)
+	}
+	return item, nil
+}
+
+func validateDistributedExecutionSpec(spec domain.AtomSpec) error {
+	if spec.Digest == "" || !distributedArtifactDigest.MatchString(spec.Digest) {
+		return fmt.Errorf("%w: distributed assignments require an immutable sha256 artifact digest", ErrInvalid)
+	}
+	if spec.Runtime != domain.RuntimeNative || spec.Security.Isolation != domain.IsolationTrusted || spec.Security.Privileged || spec.Security.VerifySignature || spec.Resources.Limits != nil ||
+		spec.Security.MemoryProvider != "" || spec.Security.MemoryProfile != "" || spec.Security.MemoryRequired || spec.Security.NetworkProvider != "" || spec.Security.NetworkRequired || len(spec.Security.AllowedProviders) != 0 ||
+		spec.Network.Provider != "" || spec.Network.Network != "" || spec.Network.Required || spec.Network.Public || len(spec.Network.Bonds) != 0 {
+		return fmt.Errorf("%w: distributed agents currently support only native trusted workloads without hard limits, signature checks, or external policy providers", ErrInvalid)
+	}
+	return nil
 }
 
 func (s *Store) MarkAssignmentUnknown(ctx context.Context, actorID, assignmentID string, fencingEpoch int64) (AssignmentRecord, error) {
@@ -358,7 +419,7 @@ func (s *Store) RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, 
 	if err := verifyAssignmentNode(ctx, tx, nodeID, fingerprint); err != nil {
 		return AssignmentRecord{}, err
 	}
-	if (item.State != AssignmentProposed && item.State != AssignmentAcknowledged) || !time.Now().UTC().Before(item.LeaseExpiresAt) {
+	if (item.State != AssignmentProposed && item.State != AssignmentAcknowledged) || item.StopRequestedAt != nil || !time.Now().UTC().Before(item.LeaseExpiresAt) {
 		return AssignmentRecord{}, fmt.Errorf("%w: assignment is not eligible for lease renewal", ErrConflict)
 	}
 	now := time.Now().UTC()
@@ -366,7 +427,7 @@ func (s *Store) RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, 
 	if !expires.After(item.LeaseExpiresAt) {
 		return AssignmentRecord{}, fmt.Errorf("%w: lease renewal must extend the current expiry", ErrInvalid)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state IN ('proposed','acknowledged')`, timestamp(expires), timestamp(now), item.ID, item.FencingEpoch); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state IN ('proposed','acknowledged') AND stop_requested_at=''`, timestamp(expires), timestamp(now), item.ID, item.FencingEpoch); err != nil {
 		return AssignmentRecord{}, fmt.Errorf("renew assignment lease: %w", err)
 	}
 	if err := appendAssignmentEvent(ctx, tx, item.ID, "node:"+nodeID, "lease_renewed", now, expires); err != nil {
@@ -468,15 +529,15 @@ func (s *Store) ListAssignmentEvents(ctx context.Context, assignmentID string, l
 	return events, nil
 }
 
-const assignmentSelect = `SELECT id,atom_id,replica_index,fencing_epoch,generation,target_node_id,reserved_cpu_milli,reserved_memory_bytes,reserved_pids,state,lease_expires_at,created_at,updated_at FROM assignments`
+const assignmentSelect = `SELECT id,atom_id,replica_index,fencing_epoch,generation,target_node_id,reserved_cpu_milli,reserved_memory_bytes,reserved_pids,state,stop_requested_at,lease_expires_at,created_at,updated_at FROM assignments`
 
 type assignmentScanner interface{ Scan(...any) error }
 
 func scanAssignment(row assignmentScanner) (AssignmentRecord, error) {
 	var item AssignmentRecord
 	var replica int64
-	var state, expires, created, updated string
-	err := row.Scan(&item.ID, &item.AtomID, &replica, &item.FencingEpoch, &item.Generation, &item.NodeID, &item.Reserved.CPUMilli, &item.Reserved.MemoryBytes, &item.Reserved.PIDs, &state, &expires, &created, &updated)
+	var state, stopRequested, expires, created, updated string
+	err := row.Scan(&item.ID, &item.AtomID, &replica, &item.FencingEpoch, &item.Generation, &item.NodeID, &item.Reserved.CPUMilli, &item.Reserved.MemoryBytes, &item.Reserved.PIDs, &state, &stopRequested, &expires, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AssignmentRecord{}, fmt.Errorf("%w: assignment", ErrNotFound)
 	}
@@ -485,6 +546,13 @@ func scanAssignment(row assignmentScanner) (AssignmentRecord, error) {
 	}
 	item.Replica, item.State = int(replica), AssignmentState(state)
 	var parseErr error
+	if stopRequested != "" {
+		var stopRequestedAt time.Time
+		if stopRequestedAt, parseErr = time.Parse(time.RFC3339Nano, stopRequested); parseErr != nil {
+			return AssignmentRecord{}, fmt.Errorf("parse assignment stop request time: %w", parseErr)
+		}
+		item.StopRequestedAt = &stopRequestedAt
+	}
 	if item.LeaseExpiresAt, parseErr = time.Parse(time.RFC3339Nano, expires); parseErr != nil {
 		return AssignmentRecord{}, fmt.Errorf("parse assignment lease: %w", parseErr)
 	}

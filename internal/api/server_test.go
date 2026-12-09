@@ -323,6 +323,26 @@ func (f *fakeStore) CancelProposedAssignment(_ context.Context, actorID, id stri
 	return state.AssignmentRecord{}, state.ErrNotFound
 }
 
+func (f *fakeStore) RequestAssignmentStop(_ context.Context, actorID, id string, epoch int64) (state.AssignmentRecord, error) {
+	for i := range f.assignments {
+		item := &f.assignments[i]
+		if item.ID != id {
+			continue
+		}
+		if item.FencingEpoch != epoch || item.State != state.AssignmentAcknowledged {
+			return state.AssignmentRecord{}, state.ErrConflict
+		}
+		if item.StopRequestedAt != nil {
+			return *item, nil
+		}
+		now := time.Now().UTC()
+		item.StopRequestedAt, item.UpdatedAt = &now, now
+		f.assignmentEvents = append(f.assignmentEvents, state.AssignmentEvent{ID: fmt.Sprintf("stop-%s", id), AssignmentID: id, OccurredAt: now, ActorID: actorID, Event: "stop_requested"})
+		return *item, nil
+	}
+	return state.AssignmentRecord{}, state.ErrNotFound
+}
+
 func (f *fakeStore) MarkAssignmentUnknown(_ context.Context, actorID, id string, epoch int64) (state.AssignmentRecord, error) {
 	for i := range f.assignments {
 		item := &f.assignments[i]
@@ -731,6 +751,53 @@ func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testi
 	response := request(staleServer, http.MethodPost, "/v1/assignments", staleToken, staleBody)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "node_not_ready") {
 		t.Fatalf("stale node assignment status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestStopRequestRequiresNamespaceWriteAndIsAudited(t *testing.T) {
+	operatorServer, operatorToken, operatorStore := newTestServer(t, auth.RoleOperator, "default")
+	atom, err := operatorStore.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "stop-target"}, Spec: validSpec()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment := state.AssignmentRecord{ID: "assignment-stop", AtomID: atom.Metadata.ID, NodeID: "node-a", FencingEpoch: 3, Generation: atom.Metadata.Generation, State: state.AssignmentAcknowledged}
+	operatorStore.assignments = append(operatorStore.assignments, assignment)
+	body := `{"fencing_epoch":3}`
+	stopped := request(operatorServer, http.MethodPost, "/v1/assignments/assignment-stop/stop", operatorToken, body)
+	if stopped.Code != http.StatusOK || !strings.Contains(stopped.Body.String(), `"stop_requested_at":"`) || !strings.Contains(stopped.Body.String(), `"state":"acknowledged"`) {
+		t.Fatalf("stop request status=%d body=%s", stopped.Code, stopped.Body.String())
+	}
+	if len(operatorStore.assignmentEvents) != 1 || operatorStore.assignmentEvents[0].Event != "stop_requested" || !strings.HasPrefix(operatorStore.assignmentEvents[0].ActorID, "id_") {
+		t.Fatalf("stop request audit events=%#v", operatorStore.assignmentEvents)
+	}
+	retry := request(operatorServer, http.MethodPost, "/v1/assignments/assignment-stop/stop", operatorToken, body)
+	if retry.Code != http.StatusOK || strings.Count(retry.Body.String(), `"stop_requested_at":"`) != 1 {
+		t.Fatalf("idempotent stop request status=%d body=%s", retry.Code, retry.Body.String())
+	}
+	if len(operatorStore.assignmentEvents) != 1 {
+		t.Fatalf("repeated stop request added audit events: %#v", operatorStore.assignmentEvents)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		role      auth.Role
+		namespace string
+	}{{"viewer", auth.RoleViewer, "default"}, {"cross-namespace operator", auth.RoleOperator, "other"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, token, store := newTestServer(t, tc.role, tc.namespace)
+			a, err := store.CreateAtom(context.Background(), domain.Atom{Metadata: domain.ObjectMeta{Namespace: "default", Name: "denied-stop"}, Spec: validSpec()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.assignments = append(store.assignments, state.AssignmentRecord{ID: "assignment-denied", AtomID: a.Metadata.ID, FencingEpoch: 1, State: state.AssignmentAcknowledged})
+			response := request(server, http.MethodPost, "/v1/assignments/assignment-denied/stop", token, `{"fencing_epoch":1}`)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("stop request status=%d body=%s", response.Code, response.Body.String())
+			}
+			if len(store.assignmentEvents) != 0 {
+				t.Fatalf("denied stop wrote audit event: %#v", store.assignmentEvents)
+			}
+		})
 	}
 }
 

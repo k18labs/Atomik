@@ -47,6 +47,7 @@ type Store interface {
 	ListAssignmentEvents(context.Context, string, int, int) ([]state.AssignmentEvent, error)
 	GetAssignment(context.Context, string) (state.AssignmentRecord, error)
 	CancelProposedAssignment(context.Context, string, string, int64) (state.AssignmentRecord, error)
+	RequestAssignmentStop(context.Context, string, string, int64) (state.AssignmentRecord, error)
 	MarkAssignmentUnknown(context.Context, string, string, int64) (state.AssignmentRecord, error)
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
@@ -509,7 +510,7 @@ type assignmentTransitionRequest struct {
 
 func (s *Server) assignmentRoute(w http.ResponseWriter, r *http.Request, suffix string) {
 	parts := strings.Split(suffix, "/")
-	if len(parts) != 2 || parts[0] == "" || len(parts[0]) > 128 || strings.Contains(parts[0], "%") || (parts[1] != "cancel" && parts[1] != "unknown") {
+	if len(parts) != 2 || parts[0] == "" || len(parts[0]) > 128 || strings.Contains(parts[0], "%") || (parts[1] != "cancel" && parts[1] != "unknown" && parts[1] != "stop") {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 		return
 	}
@@ -568,8 +569,10 @@ func (s *Server) assignmentRoute(w http.ResponseWriter, r *http.Request, suffix 
 	var updated state.AssignmentRecord
 	if parts[1] == "cancel" {
 		updated, err = s.store.CancelProposedAssignment(r.Context(), identity.ID, item.ID, body.FencingEpoch)
-	} else {
+	} else if parts[1] == "unknown" {
 		updated, err = s.store.MarkAssignmentUnknown(r.Context(), identity.ID, item.ID, body.FencingEpoch)
+	} else {
+		updated, err = s.store.RequestAssignmentStop(r.Context(), identity.ID, item.ID, body.FencingEpoch)
 	}
 	if err != nil {
 		writeStoreError(w, err)

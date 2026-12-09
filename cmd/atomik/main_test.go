@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -33,6 +36,57 @@ isolation = "trusted"
 verify_signature = false
 privileged = false
 `
+
+func TestArtifactImportStoresImmutableDigestAddressedCopy(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "program")
+	contents := []byte("trusted local executable fixture")
+	if err := os.WriteFile(source, contents, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(t.TempDir(), "state")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"artifact", "import", "--data-dir", dataDir, source}, &out, &errOut); code != 0 {
+		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
+	}
+	sum := sha256.Sum256(contents)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	wantPath := filepath.Join(dataDir, "artifacts", strings.TrimPrefix(digest, "sha256:"))
+	if !strings.Contains(out.String(), "Digest: "+digest) || !strings.Contains(out.String(), "Path: "+wantPath) {
+		t.Fatalf("unexpected import output: %s", out.String())
+	}
+	got, err := os.ReadFile(wantPath)
+	if err != nil || !bytes.Equal(got, contents) {
+		t.Fatalf("stored artifact=%q err=%v", got, err)
+	}
+}
+
+func TestArtifactImportDoesNotChangeExistingDataDirectoryPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows permissions are controlled by ACLs")
+	}
+	dataDir := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(source, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"artifact", "import", "--data-dir", dataDir, source}, &out, &errOut); code != 0 {
+		t.Fatalf("run code=%d stderr=%s", code, errOut.String())
+	}
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("artifact import changed existing data directory to %04o", info.Mode().Perm())
+	}
+}
 
 func writeManifest(t *testing.T) string {
 	t.Helper()
@@ -240,8 +294,8 @@ func TestBackupCommandsCreateAndRestoreCompleteDataDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.SchemaVersion != 7 {
-		t.Fatalf("restored schema version=%d, want 7", info.SchemaVersion)
+	if info.SchemaVersion != 8 {
+		t.Fatalf("restored schema version=%d, want 8", info.SchemaVersion)
 	}
 }
 

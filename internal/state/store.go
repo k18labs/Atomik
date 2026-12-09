@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 7
+const schemaVersion = 8
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -292,6 +292,35 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("create assignment schema: %w", err)
+				}
+			}
+		}
+		if current < 8 {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE assignments ADD COLUMN stop_requested_at TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("add assignment stop request column: %w", err)
+			}
+			for _, q := range []string{
+				`DROP TRIGGER IF EXISTS assignment_events_no_update`,
+				`DROP TRIGGER IF EXISTS assignment_events_no_delete`,
+				`DROP INDEX IF EXISTS assignment_events_sequence`,
+				`ALTER TABLE assignment_events RENAME TO assignment_events_v7`,
+				`CREATE TABLE assignment_events (
+					sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE RESTRICT,
+					occurred_at TEXT NOT NULL,
+					actor_id TEXT NOT NULL CHECK (length(actor_id) BETWEEN 1 AND 160),
+					event TEXT NOT NULL CHECK (event IN ('proposed','acknowledged','lease_renewed','unknown','stopped','cancelled','stop_requested')),
+					lease_expires_at TEXT NOT NULL DEFAULT ''
+				)`,
+				`INSERT INTO assignment_events(sequence,id,assignment_id,occurred_at,actor_id,event,lease_expires_at) SELECT sequence,id,assignment_id,occurred_at,actor_id,event,lease_expires_at FROM assignment_events_v7`,
+				`DROP TABLE assignment_events_v7`,
+				`CREATE INDEX assignment_events_sequence ON assignment_events(sequence DESC)`,
+				`CREATE TRIGGER assignment_events_no_update BEFORE UPDATE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+				`CREATE TRIGGER assignment_events_no_delete BEFORE DELETE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("migrate assignment stop request audit schema: %w", err)
 				}
 			}
 		}

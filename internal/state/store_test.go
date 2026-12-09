@@ -147,8 +147,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
-		t.Fatalf("schema version=%d err=%v, want 7", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
+		t.Fatalf("schema version=%d err=%v, want 8", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {
@@ -207,8 +207,8 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
-		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 7", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
+		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 8", version, err)
 	}
 	for _, object := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
 		kind := "table"
@@ -224,7 +224,7 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 
 func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
 	store, path := openTestStore(t)
-	for _, statement := range []string{`DROP TABLE assignment_events`, `DROP TABLE assignments`, `DELETE FROM schema_migrations WHERE version=7`} {
+	for _, statement := range []string{`DROP TABLE assignment_events`, `DROP TABLE assignments`, `DELETE FROM schema_migrations WHERE version>=7`} {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
@@ -241,8 +241,8 @@ func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
-		t.Fatalf("schema version=%d err=%v, want 7", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
+		t.Fatalf("schema version=%d err=%v, want 8", version, err)
 	}
 	for _, object := range []struct{ name, kind string }{
 		{"assignments", "table"}, {"assignments_one_unresolved_replica", "index"}, {"assignments_node_state", "index"}, {"assignments_atom_replica_epoch", "index"},
