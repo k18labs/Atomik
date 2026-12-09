@@ -29,7 +29,7 @@ required = false
 [deployment]
 strategy = "recreate"
 max_unavailable = 1
-rollback_on_failure = false
+rollback_on_failure = true
 `
 
 func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {

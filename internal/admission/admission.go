@@ -470,9 +470,6 @@ func validateRestart(policy domain.RestartPolicy) error {
 }
 
 func validateDeployment(policy domain.DeploymentPolicy, replicas int) error {
-	if policy.RollbackOnFailure {
-		return unsupported("deployment.rollback_on_failure", "automatic rollback after a failed deployment is not implemented")
-	}
 	if policy.Strategy != "" && policy.Strategy != "rolling" && policy.Strategy != "recreate" {
 		return invalid("deployment.strategy", "must be rolling or recreate")
 	}

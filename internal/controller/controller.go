@@ -243,6 +243,10 @@ type revisionReader interface {
 	GetRevision(context.Context, string, int64) (domain.Revision, error)
 }
 
+type deploymentRollbackWriter interface {
+	UpdateSpecRollbackSystem(context.Context, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
+}
+
 func (c *Controller) specForGeneration(ctx context.Context, atom domain.Atom, generation int64) (domain.AtomSpec, error) {
 	if generation == atom.Metadata.Generation {
 		return atom.Spec, nil
@@ -267,6 +271,60 @@ func (c *Controller) specForGeneration(ctx context.Context, atom domain.Atom, ge
 		return domain.AtomSpec{}, errors.New("immutable revision digest verification failed")
 	}
 	return spec, nil
+}
+
+func terminalDeploymentFailure(reason string) bool {
+	switch reason {
+	case "PrepareFailed", "StartFailed", "WorkloadExited", "RetriesExhausted", "HealthCheckFailed":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Controller) rollbackFailedDeployment(ctx context.Context, atom *domain.Atom, reason string) (bool, error) {
+	if !atom.Spec.Deployment.RollbackOnFailure || atom.Spec.Deployment.Strategy == "rolling" || !terminalDeploymentFailure(reason) || atom.Metadata.Generation <= 1 {
+		return false, nil
+	}
+	reader, ok := c.store.(revisionReader)
+	if !ok {
+		return false, errors.New("state store cannot read immutable revisions for automatic rollback")
+	}
+	currentRevision, err := reader.GetRevision(ctx, atom.Metadata.ID, atom.Metadata.Generation)
+	if err != nil {
+		return false, fmt.Errorf("read failed deployment revision before automatic rollback: %w", err)
+	}
+	if currentRevision.AtomID != atom.Metadata.ID || currentRevision.Number != atom.Metadata.Generation {
+		return false, errors.New("failed deployment revision identity does not match the current generation")
+	}
+	var persistedSpec domain.AtomSpec
+	if err := json.Unmarshal(currentRevision.Spec, &persistedSpec); err != nil {
+		return false, fmt.Errorf("decode failed deployment revision before automatic rollback: %w", err)
+	}
+	persistedDigest, err := domain.DigestSpec(persistedSpec)
+	if err != nil || persistedDigest != currentRevision.Digest {
+		return false, errors.New("failed deployment revision digest verification failed")
+	}
+	currentDigest, err := domain.DigestSpec(atom.Spec)
+	if err != nil || currentDigest != currentRevision.Digest {
+		return false, errors.New("failed deployment revision does not match current desired spec")
+	}
+	if currentRevision.RollbackTarget != 0 {
+		return false, nil // A restored revision is never automatically rolled back again.
+	}
+	previousGeneration := atom.Metadata.Generation - 1
+	previousSpec, err := c.specForGeneration(ctx, *atom, previousGeneration)
+	if err != nil {
+		return false, fmt.Errorf("load prior immutable revision for automatic rollback: %w", err)
+	}
+	writer, ok := c.store.(deploymentRollbackWriter)
+	if !ok {
+		return false, errors.New("state store cannot persist automatic deployment rollback")
+	}
+	if _, err := writer.UpdateSpecRollbackSystem(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, previousSpec, previousGeneration); err != nil {
+		return false, fmt.Errorf("persist automatic rollback to revision %d: %w", previousGeneration, err)
+	}
+	return true, nil
 }
 
 // Run reconciles immediately and then on a bounded interval. It stops owned
@@ -448,6 +506,10 @@ func (c *Controller) reconcileAtom(ctx context.Context, atom *domain.Atom, start
 	}
 	if isCurrentStopped(atom) {
 		return c.stopAtomWorkloads(ctx, atom, "workload is stopped", domain.PhaseStopped)
+	}
+	if atom.Status.Phase == domain.PhaseFailed && atom.Status.ObservedGeneration == atom.Metadata.Generation && terminalDeploymentFailure(atom.Status.Reason) {
+		_, err := c.rollbackFailedDeployment(ctx, atom, atom.Status.Reason)
+		return err // Terminal failures stay failed until a new spec generation is submitted.
 	}
 	c.mu.Lock()
 	byGeneration := c.workloads[atom.Metadata.ID]
@@ -1175,7 +1237,15 @@ func (c *Controller) failAtom(ctx context.Context, atom *domain.Atom, w *workloa
 			return nil
 		}
 	}
-	return c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, readyReplicas(atom, w), 0)
+	observed := atom.Metadata.Generation
+	if reason == "RuntimeStateUnknown" || strings.Contains(reason, "Unconfirmed") {
+		observed = 0
+	}
+	if err := c.updateStatus(ctx, atom, domain.PhaseFailed, reason, message, readyReplicas(atom, w), observed); err != nil {
+		return err
+	}
+	_, err := c.rollbackFailedDeployment(ctx, atom, reason)
+	return err
 }
 
 func (c *Controller) updateStatus(ctx context.Context, atom *domain.Atom, phase domain.Phase, reason, message string, ready int, observed int64) error {

@@ -62,6 +62,42 @@ func (s *memoryStore) GetRevision(_ context.Context, atomID string, number int64
 	return revision, nil
 }
 
+func (s *memoryStore) UpdateSpecRollbackSystem(_ context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	atom, ok := s.atoms[id]
+	if !ok {
+		return domain.Atom{}, state.ErrNotFound
+	}
+	if atom.Metadata.Generation != expectedGeneration || atom.Metadata.ResourceVersion != expectedResourceVersion {
+		return domain.Atom{}, state.ErrConflict
+	}
+	specBytes, err := json.Marshal(spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	digest, err := domain.DigestSpec(spec)
+	if err != nil {
+		return domain.Atom{}, err
+	}
+	atom.Metadata.Generation++
+	atom.Metadata.ResourceVersion++
+	atom.Spec = spec
+	atom.Status.DesiredReplicas = spec.Replicas
+	atom.Status.ObservedGeneration = 0
+	atom.Status.Rollout = nil
+	conditions := make([]domain.Condition, 0, len(atom.Status.Conditions))
+	for _, condition := range atom.Status.Conditions {
+		if condition.Type != "ReplicaRetry" && condition.Type != "ReplicaRetryExhausted" {
+			conditions = append(conditions, condition)
+		}
+	}
+	atom.Status.Conditions = conditions
+	s.atoms[id] = atom
+	s.revisions[id][atom.Metadata.Generation] = domain.Revision{ID: fmt.Sprintf("revision-%d", atom.Metadata.Generation), AtomID: id, Number: atom.Metadata.Generation, Digest: digest, Spec: specBytes, RollbackTarget: rollbackTarget}
+	return atom, nil
+}
+
 func (s *memoryStore) ListAtoms(_ context.Context, namespace string) ([]domain.Atom, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -107,6 +143,15 @@ func (s *memoryStore) atom() domain.Atom {
 		return atom
 	}
 	return domain.Atom{}
+}
+
+func (s *memoryStore) setDesiredRevision(atom domain.Atom) {
+	specBytes, _ := json.Marshal(atom.Spec)
+	digest, _ := domain.DigestSpec(atom.Spec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.atoms[atom.Metadata.ID] = atom
+	s.revisions[atom.Metadata.ID][atom.Metadata.Generation] = domain.Revision{ID: fmt.Sprintf("revision-%d", atom.Metadata.Generation), AtomID: atom.Metadata.ID, Number: atom.Metadata.Generation, Digest: digest, Spec: specBytes}
 }
 
 type fakeRuntime struct {
@@ -411,6 +456,166 @@ func TestRollingReplacementFailureKeepsOldGenerationRunning(t *testing.T) {
 	starts, stops, _ := runtime.counts()
 	if starts != 1 || stops != 0 {
 		t.Fatalf("failed rollout retried or stopped the old generation unexpectedly: starts=%d stops=%d", starts, stops)
+	}
+}
+
+func TestAutomaticRollbackRestoresPreviousRevisionAndStartsIt(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Deployment.RollbackOnFailure = true
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	failedDeployment := store.atom()
+	failedDeployment.Spec.Artifact = "/bin/failing-backend"
+	failedDeployment.Metadata.Generation++
+	failedDeployment.Metadata.ResourceVersion++
+	failedDeployment.Status.ObservedGeneration = 0
+	store.setDesiredRevision(failedDeployment)
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack := store.atom()
+	rollbackRevision, err := store.GetRevision(context.Background(), atom.Metadata.ID, rolledBack.Metadata.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBack.Metadata.Generation != 3 || rolledBack.Spec.Artifact != atom.Spec.Artifact || rollbackRevision.RollbackTarget != 1 || rolledBack.Status.ObservedGeneration != 0 {
+		t.Fatalf("failed deployment was not transactionally rolled back to revision 1: atom=%#v revision=%#v", rolledBack, rollbackRevision)
+	}
+	runtime.prepareErr = nil
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ready := store.atom()
+	if ready.Metadata.Generation != 3 || ready.Status.Phase != domain.PhaseReady || ready.Status.ObservedGeneration != 3 {
+		t.Fatalf("restored revision did not reconcile to ready: %#v", ready)
+	}
+	if runtime.preparedSpec.Artifact != atom.Spec.Artifact {
+		t.Fatalf("controller prepared %q after rollback, want prior artifact %q", runtime.preparedSpec.Artifact, atom.Spec.Artifact)
+	}
+}
+
+func TestAutomaticRollbackDoesNotLoopOnRestoredRevisionFailure(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Deployment.RollbackOnFailure = true
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	failedDeployment := store.atom()
+	failedDeployment.Spec.Artifact = "/bin/failing-backend"
+	failedDeployment.Metadata.Generation++
+	failedDeployment.Metadata.ResourceVersion++
+	failedDeployment.Status.ObservedGeneration = 0
+	store.setDesiredRevision(failedDeployment)
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.atom().Metadata.Generation != 3 {
+		t.Fatalf("first failure did not create one rollback revision: %#v", store.atom().Metadata)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	current := store.atom()
+	if current.Metadata.Generation != 3 || current.Status.Phase != domain.PhaseFailed {
+		t.Fatalf("failure of the restored revision caused a rollback loop: %#v", current)
+	}
+	if len(store.revisions[current.Metadata.ID]) != 3 {
+		t.Fatalf("automatic rollback appended more than one restore revision: %d", len(store.revisions[current.Metadata.ID]))
+	}
+}
+
+func TestAutomaticRollbackUsesTransactionalStateStoreAndAudit(t *testing.T) {
+	ctx := context.Background()
+	store, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	atomSpec := testAtom().Spec
+	atomSpec.Deployment.RollbackOnFailure = true
+	atom, err := store.CreateAtom(ctx, domain.Atom{Metadata: domain.ObjectMeta{ID: "auto-rollback-live", Namespace: "apps", Name: atomSpec.Name}, Spec: atomSpec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	atom, err = store.GetAtom(ctx, atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedSpec := atom.Spec
+	failedSpec.Artifact = "/bin/failing-backend"
+	if _, err := store.UpdateSpec(ctx, atom.Metadata.ID, atom.Metadata.Generation, atom.Metadata.ResourceVersion, failedSpec); err != nil {
+		t.Fatal(err)
+	}
+	runtime.prepareErr = errors.New("injected preparation failure")
+	if err := c.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, err := store.GetAtom(ctx, atom.Metadata.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBack.Metadata.Generation != 3 || rolledBack.Spec.Artifact != atomSpec.Artifact || rolledBack.Status.ObservedGeneration != 0 {
+		t.Fatalf("transactional rollback did not restore the prior spec: %#v", rolledBack)
+	}
+	revision, err := store.GetRevision(ctx, atom.Metadata.ID, 3)
+	if err != nil || revision.RollbackTarget != 1 {
+		t.Fatalf("rollback revision=%#v err=%v", revision, err)
+	}
+	events, err := store.ListAuditEvents(ctx, atom.Metadata.ID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].ActorID != "system:atomik-auto-rollback" || events[0].Action != state.AuditActionRollback || events[0].RollbackTarget != 1 {
+		t.Fatalf("automatic rollback audit=%#v err=%v", events, err)
+	}
+	runtime.prepareErr = nil
+	if err := c.ReconcileOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := store.GetAtom(ctx, atom.Metadata.ID)
+	if err != nil || ready.Status.Phase != domain.PhaseReady || ready.Status.ObservedGeneration != 3 {
+		t.Fatalf("prior revision was not relaunched successfully: status=%#v err=%v", ready.Status, err)
+	}
+}
+
+func TestAutomaticRollbackRefusesCorruptPreviousRevision(t *testing.T) {
+	atom := testAtom()
+	atom.Spec.Deployment.RollbackOnFailure = true
+	store, runtime := newMemoryStore(atom), newFakeRuntime()
+	c := newTestController(store, runtime)
+	if err := c.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	failedDeployment := store.atom()
+	failedDeployment.Spec.Artifact = "/bin/failing-backend"
+	failedDeployment.Metadata.Generation++
+	failedDeployment.Metadata.ResourceVersion++
+	failedDeployment.Status.ObservedGeneration = 0
+	store.setDesiredRevision(failedDeployment)
+	store.mu.Lock()
+	previous := store.revisions[atom.Metadata.ID][1]
+	previous.Digest = "sha256:corrupt"
+	store.revisions[atom.Metadata.ID][1] = previous
+	store.mu.Unlock()
+	runtime.prepareErr = errors.New("replacement preparation failed")
+	if err := c.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("automatic rollback succeeded with a corrupt prior revision")
+	}
+	current := store.atom()
+	if current.Metadata.Generation != 2 || current.Status.Phase != domain.PhaseFailed || len(store.revisions[current.Metadata.ID]) != 2 {
+		t.Fatalf("corrupt prior revision mutated desired deployment: atom=%#v revisions=%d", current, len(store.revisions[current.Metadata.ID]))
 	}
 }
 

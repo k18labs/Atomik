@@ -583,6 +583,15 @@ func (s *Store) UpdateSpecRollbackAudited(ctx context.Context, actorID, id strin
 	return s.updateSpec(ctx, actorID, AuditActionRollback, id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
 }
 
+// UpdateSpecRollbackSystem records a rollback initiated by the controller as
+// a system-attributed rollback audit event in the same transaction.
+func (s *Store) UpdateSpecRollbackSystem(ctx context.Context, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
+	if rollbackTarget <= 0 {
+		return domain.Atom{}, fmt.Errorf("%w: rollback target must be positive", ErrInvalid)
+	}
+	return s.updateSpec(ctx, "system:atomik-auto-rollback", AuditActionRollback, id, expectedGeneration, expectedResourceVersion, spec, rollbackTarget)
+}
+
 func (s *Store) updateSpec(ctx context.Context, actorID, auditAction, id string, expectedGeneration, expectedResourceVersion int64, spec domain.AtomSpec, rollbackTarget int64) (domain.Atom, error) {
 	if expectedGeneration <= 0 || expectedResourceVersion <= 0 {
 		return domain.Atom{}, fmt.Errorf("%w: expected versions must be positive", ErrInvalid)
@@ -647,6 +656,15 @@ func (s *Store) updateSpec(ctx context.Context, actorID, auditAction, id string,
 		return domain.Atom{}, err
 	}
 	a.Status.DesiredReplicas = spec.Replicas
+	a.Status.ObservedGeneration = 0
+	a.Status.Rollout = nil
+	conditions := make([]domain.Condition, 0, len(a.Status.Conditions))
+	for _, condition := range a.Status.Conditions {
+		if condition.Type != "ReplicaRetry" && condition.Type != "ReplicaRetryExhausted" {
+			conditions = append(conditions, condition)
+		}
+	}
+	a.Status.Conditions = conditions
 	statusJSON, err := json.Marshal(a.Status)
 	if err != nil {
 		return domain.Atom{}, fmt.Errorf("encode updated atom status: %w", err)

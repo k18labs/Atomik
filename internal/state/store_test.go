@@ -232,6 +232,42 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 }
 
+func TestSystemRollbackClearsGenerationScopedRetryAndRolloutState(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	atom, err := store.CreateAtom(ctx, testAtom("system-rollback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := atom.Status
+	status.ObservedGeneration = atom.Metadata.Generation
+	status.Rollout = &domain.RolloutStatus{PreviousGeneration: 1, TargetGeneration: 2, Phase: "Failed"}
+	status.Conditions = append(status.Conditions,
+		domain.Condition{Type: "ReplicaRetry", Reason: "replica-0", Message: "retries=3"},
+		domain.Condition{Type: "ReplicaRetryExhausted", Reason: "replica-0", Message: "retry limit reached"},
+	)
+	failed, err := store.UpdateStatus(ctx, atom.Metadata.ID, atom.Metadata.ResourceVersion, status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.UpdateSpecRollbackSystem(ctx, failed.Metadata.ID, failed.Metadata.Generation, failed.Metadata.ResourceVersion, atom.Spec, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Metadata.Generation != 2 || restored.Status.ObservedGeneration != 0 || restored.Status.Rollout != nil {
+		t.Fatalf("rollback did not reset generation-scoped status: %#v", restored)
+	}
+	for _, condition := range restored.Status.Conditions {
+		if condition.Type == "ReplicaRetry" || condition.Type == "ReplicaRetryExhausted" {
+			t.Fatalf("retry state from failed generation was retained: %#v", condition)
+		}
+	}
+	events, err := store.ListAuditEvents(ctx, atom.Metadata.ID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].Action != AuditActionRollback || events[0].ActorID != "system:atomik-auto-rollback" || events[0].RollbackTarget != 1 {
+		t.Fatalf("system rollback audit event=%#v err=%v", events, err)
+	}
+}
+
 func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	store, path := openTestStore(t)
 	for _, statement := range []string{`DROP TABLE assignment_events`, `DROP TABLE assignments`, `DROP TRIGGER policy_decisions_no_update`, `DROP TRIGGER policy_decisions_no_delete`, `DROP INDEX policy_decisions_sequence`, `DROP TABLE policy_decisions`, `DROP TRIGGER node_admin_events_no_update`, `DROP TRIGGER node_admin_events_no_delete`, `DROP INDEX node_admin_events_sequence`, `DROP TABLE node_admin_events`, `DROP INDEX enrolled_nodes_status_id`, `DROP TABLE enrolled_nodes`, `DELETE FROM schema_migrations WHERE version>=4`} {
