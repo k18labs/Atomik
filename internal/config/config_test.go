@@ -319,6 +319,11 @@ func TestValidateAgentNetworkOptions(t *testing.T) {
 	if err != nil || cfg.UnderlayAddress.String() != "192.0.2.5" || cfg.ListenPort != 51820 || cfg.OverlayCIDR.String() != "10.18.0.0/24" || cfg.StateDir != dir {
 		t.Fatalf("valid options produced config=%+v err=%v", cfg, err)
 	}
+	ipv6 := valid
+	ipv6.OverlayCIDR = "fd18::/64"
+	if cfg, err := ipv6.Validate(); err != nil || cfg.OverlayCIDR.String() != "fd18::/64" {
+		t.Fatalf("ULA overlay options produced config=%+v err=%v", cfg, err)
+	}
 	if _, err := (AgentNetworkOptions{}).Validate(); err != nil {
 		t.Fatalf("disabled networking: %v", err)
 	}
@@ -336,6 +341,11 @@ func TestValidateAgentNetworkOptions(t *testing.T) {
 		{"missing prefix", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "" }},
 		{"malformed prefix", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.0/33" }},
 		{"host bits set", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.7/24" }},
+		{"public IPv4", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "192.0.2.0/24" }},
+		{"broad IPv4", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "128.0.0.0/1" }},
+		{"straddles private IPv4", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "172.0.0.0/8" }},
+		{"public IPv6", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "2001:db8::/64" }},
+		{"straddles ULA IPv6", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "fc00::/6" }},
 		{"no workload addresses", "overlay", func(o *AgentNetworkOptions) { o.OverlayCIDR = "10.18.0.0/31" }},
 		{"missing state dir", "state-dir", func(o *AgentNetworkOptions) { o.StateDir = "" }},
 		{"relative state dir", "state-dir", func(o *AgentNetworkOptions) { o.StateDir = "relative" }},

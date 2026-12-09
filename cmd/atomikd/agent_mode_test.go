@@ -1,11 +1,15 @@
 package main
 
 import (
+	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/k18labs/atomik/internal/network"
 )
 
 func TestResolveAgentDataDirCreatesNodeScopedPrivateDirectory(t *testing.T) {
@@ -143,5 +147,33 @@ func TestRunAgentDoesNotStartWithoutBondsProvider(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("Bonds state directory permissions = %04o", info.Mode().Perm())
+	}
+}
+
+func TestRunAgentPassesValidatedConfigToBondsProvider(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "bonds")
+	wantConfig := network.Config{
+		UnderlayAddress: netip.MustParseAddr("192.0.2.9"),
+		ListenPort:      51821,
+		OverlayCIDR:     netip.MustParsePrefix("10.19.0.0/24"),
+		StateDir:        stateDir,
+	}
+	wantErr := errors.New("network construction failed")
+	calls := 0
+	newProvider := func(gotConfig network.Config) (network.Provider, error) {
+		calls++
+		if gotConfig != wantConfig {
+			t.Errorf("provider config = %+v, want %+v", gotConfig, wantConfig)
+		}
+		if info, err := os.Stat(gotConfig.StateDir); err != nil || !info.IsDir() {
+			t.Errorf("state directory unavailable during provider construction: %v", err)
+		}
+		return nil, wantErr
+	}
+	err := runAgentWithNetworkProvider([]string{"--node-id", "node-a", "--enable-bonds",
+		"--bond-underlay-address", "192.0.2.9", "--bond-listen-port", "51821",
+		"--bond-overlay-cidr", "10.19.0.0/24", "--bond-state-dir", stateDir}, newProvider)
+	if !errors.Is(err, wantErr) || calls != 1 {
+		t.Fatalf("runAgentWithNetworkProvider() error = %v, construction calls = %d, want %v and one call", err, calls, wantErr)
 	}
 }

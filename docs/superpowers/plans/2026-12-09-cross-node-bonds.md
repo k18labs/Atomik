@@ -14,7 +14,7 @@
 
 - Change Atomik only; preserve Apache-2.0.
 - Support native Linux amd64 and arm64 only in the first version.
-- Require operator-configured reachable underlay addresses and non-overlapping overlay CIDRs; never infer routability from a control-plane connection.
+- Require operator-configured reachable underlay addresses and non-overlapping overlay CIDRs wholly contained in RFC1918 IPv4 or IPv6 ULA space; never infer routability from a control-plane connection.
 - Generate and retain private keys locally; exchange public keys only over authenticated enrolled-node control.
 - Use `namespace/name` service identity. Accept TCP and UDP with non-zero uint16 ports.
 - Install namespace and policy before exec; default deny; do not mutate global host firewall policy.
@@ -52,11 +52,11 @@
 - `Evidence` contains provider version, assignment identity, namespace inode, workload/overlay addresses, policy digest, view version, and verification time.
 - `Provider` exposes `Prepare`, `Install`, `Verify`, `Recover`, `Withdraw`, and `Remove` with contexts and typed evidence/errors.
 
-- [ ] Add failing tests for malformed underlay address, invalid/overlapping overlay CIDR, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
+- [ ] Add failing tests for malformed underlay address, invalid overlay CIDR and pairwise overlap, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
 - [ ] Run `go test ./internal/config ./internal/admission ./internal/network` and confirm each new test fails for the intended missing contract.
 - [ ] Add workload-manifest parsing tests for namespace/name service identity and operator configuration tests for underlay address, UDP listen port, overlay allocation, and private state directory. Keep daemon networking settings separate from workload manifests.
 - [ ] Wire validated operator network settings from `cmd/atomikd/agent_mode.go` into the provider and reject enabling Bonds when required settings are absent.
-- [ ] Add typed versioned provider and evidence models with strict identity validation and canonical policy digest computation.
+- [ ] Add typed versioned provider and evidence models with strict identity validation, native-runtime/private-network enforcement, and canonical policy digest computation.
 - [ ] Run the focused tests and `go test ./internal/config ./internal/admission ./internal/network`.
 
 ### Task 2: Persist node peer and workload endpoint state in both backends
@@ -79,6 +79,7 @@
 - `ListBondNetworkView(ctx, nodeID, atomID, generation) (NetworkView, error)` returns only peers and ready endpoints authorized for that source Atom's Bonds.
 
 - [ ] Add shared backend conformance tests for unauthorized node, stale version, stale fencing epoch, duplicate publish, endpoint withdrawal, and authorization filtering.
+- [ ] Test atomic overlay publication rejects a prefix overlapping another enrolled node's allocation.
 - [ ] Verify RED against SQLite and Etcd implementations.
 - [ ] Add versioned records and atomic compare-and-set transactions to SQLite and Etcd; preserve snapshot/restore and migration validation.
 - [ ] Run `go test ./internal/state` and Etcd integration conformance for the new methods.

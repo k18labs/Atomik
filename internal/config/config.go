@@ -40,9 +40,11 @@ func (options AgentNetworkOptions) Validate() (network.Config, error) {
 		return network.Config{}, fmt.Errorf("--bond-listen-port must be between 1 and 65535")
 	}
 	prefix, err := netip.ParsePrefix(options.OverlayCIDR)
-	if err != nil || prefix != prefix.Masked() || !prefix.Addr().IsGlobalUnicast() ||
-		prefix.Addr().Is4In6() || prefix.Addr().BitLen()-prefix.Bits() < 2 {
-		return network.Config{}, fmt.Errorf("--bond-overlay-cidr must be a canonical unicast CIDR with at least two host bits")
+	if err != nil {
+		return network.Config{}, fmt.Errorf("--bond-overlay-cidr: %w", err)
+	}
+	if err := network.ValidateOverlayPrefix(prefix); err != nil {
+		return network.Config{}, fmt.Errorf("--bond-overlay-cidr: %w", err)
 	}
 	if !filepath.IsAbs(options.StateDir) {
 		return network.Config{}, fmt.Errorf("--bond-state-dir must be an absolute path to a private directory")

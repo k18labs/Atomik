@@ -36,6 +36,9 @@ func TestInstallRequestRejectsInvalidIdentityOrDestination(t *testing.T) {
 		mutate func(*InstallRequest)
 		want   error
 	}{
+		{"OCI runtime", func(r *InstallRequest) { r.Spec.Runtime = domain.RuntimeOCI }, ErrInvalid},
+		{"WASM runtime", func(r *InstallRequest) { r.Spec.Runtime = domain.RuntimeWASM }, ErrInvalid},
+		{"public exposure", func(r *InstallRequest) { r.Spec.Network.Public = true }, ErrInvalid},
 		{"invalid assignment id", func(r *InstallRequest) { r.Identity.AssignmentID = "../assignment-a" }, ErrInvalid},
 		{"zero generation", func(r *InstallRequest) { r.Identity.Generation = 0 }, ErrInvalid},
 		{"negative replica", func(r *InstallRequest) { r.Identity.Replica = -1 }, ErrInvalid},

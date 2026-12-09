@@ -114,6 +114,12 @@ type policyRule struct {
 }
 
 func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]Endpoint, error) {
+	if r.Spec.Runtime != domain.RuntimeNative {
+		return nil, nil, fmt.Errorf("%w: Bonds require the native runtime", ErrInvalid)
+	}
+	if r.Spec.Network.Public {
+		return nil, nil, fmt.Errorf("%w: Bonds do not support public exposure", ErrInvalid)
+	}
 	if err := r.Identity.Validate(); err != nil {
 		return nil, nil, err
 	}

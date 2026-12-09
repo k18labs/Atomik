@@ -26,7 +26,15 @@ import (
 	"github.com/k18labs/atomik/internal/state"
 )
 
+type networkProviderFactory func(network.Config) (network.Provider, error)
+
 func runAgent(args []string) error {
+	return runAgentWithNetworkProvider(args, func(network.Config) (network.Provider, error) {
+		return nil, network.ErrUnavailable
+	})
+}
+
+func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProviderFactory) error {
 	flags := flag.NewFlagSet("atomikd agent", flag.ContinueOnError)
 	serverURL := flags.String("server", "", "HTTPS URL of the Atomik mTLS agent listener")
 	nodeID := flags.String("node-id", "", "administrator-enrolled node ID")
@@ -60,11 +68,14 @@ func runAgent(args []string) error {
 		return err
 	}
 	if networkOptions.Enabled {
-		if _, err := resolveAgentDataDir(networkConfig.StateDir, *nodeID); err != nil {
+		networkConfig.StateDir, err = resolveAgentDataDir(networkConfig.StateDir, *nodeID)
+		if err != nil {
 			return fmt.Errorf("--bond-state-dir: %w", err)
 		}
-		// Provider initialization belongs here once the Linux provider is available.
-		return network.ErrUnavailable
+		if _, err := newNetworkProvider(networkConfig); err != nil {
+			return fmt.Errorf("initialize Bonds: %w", err)
+		}
+		return fmt.Errorf("%w: assignment worker has no Bonds integration", network.ErrUnavailable)
 	}
 	if err := validateAgentListenerOptions("configured", *clientCert, *clientKey, *serverCA); err != nil {
 		return err
