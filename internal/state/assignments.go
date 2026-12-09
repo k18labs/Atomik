@@ -234,8 +234,14 @@ func (s *Store) RequestAssignmentStop(ctx context.Context, actorID, assignmentID
 		return item, nil
 	}
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET stop_requested_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state='acknowledged' AND stop_requested_at=''`, timestamp(now), timestamp(now), item.ID, item.FencingEpoch); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE assignments SET stop_requested_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state IN ('acknowledged','running') AND stop_requested_at=''`, timestamp(now), timestamp(now), item.ID, item.FencingEpoch)
+	if err != nil {
 		return AssignmentRecord{}, fmt.Errorf("persist assignment stop request: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return AssignmentRecord{}, fmt.Errorf("verify assignment stop request: %w", err)
+	} else if changed != 1 {
+		return AssignmentRecord{}, fmt.Errorf("%w: assignment changed before stop request", ErrConflict)
 	}
 	if err := appendAssignmentEvent(ctx, tx, item.ID, actorID, "stop_requested", now, time.Time{}); err != nil {
 		return AssignmentRecord{}, err

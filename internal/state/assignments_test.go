@@ -239,7 +239,8 @@ func TestAssignmentStartClaimSerializesStopAndLaunch(t *testing.T) {
 	if _, err := store.RenewAssignmentLease(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch, 2*time.Minute); err != nil {
 		t.Fatalf("renew running assignment lease: %v", err)
 	}
-	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch); err != nil {
+	stopRequest, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch)
+	if err != nil || stopRequest.State != AssignmentRunning || stopRequest.StopRequestedAt == nil {
 		t.Fatalf("stop after running: %v", err)
 	}
 	if _, err := store.MarkAssignmentStopped(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
