@@ -20,9 +20,9 @@ const (
 	maxPolicyCode       = 64
 )
 
-// PolicyDecision is a redacted append-only admission decision. Code must be
-// a stable reason code; manifests, request bodies, and secret values are never
-// stored here.
+// PolicyDecision is a redacted append-only admission or scheduler decision.
+// Code must be a stable reason code; manifests, request bodies, and secret
+// values are never stored here.
 type PolicyDecision struct {
 	ID         string    `json:"id"`
 	OccurredAt time.Time `json:"occurred_at"`
@@ -32,31 +32,48 @@ type PolicyDecision struct {
 	SubjectID  string    `json:"subject_id,omitempty"`
 }
 
-// AppendPolicyDecision records an authenticated admission result without
-// storing submitted configuration or arbitrary error text.
+// AppendPolicyDecision records an authenticated admission or rejected scheduler
+// result without storing submitted configuration or arbitrary error text.
 func (s *Store) AppendPolicyDecision(ctx context.Context, actorID, outcome, code, subjectID string) (PolicyDecision, error) {
-	if err := validateAuditActor(actorID); err != nil {
+	if err := validatePolicyDecision(actorID, outcome, code, subjectID); err != nil {
 		return PolicyDecision{}, err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PolicyDecision{}, fmt.Errorf("begin policy decision transaction: %w", err)
+	}
+	defer tx.Rollback()
+	decision, err := insertPolicyDecision(ctx, tx, actorID, outcome, code, subjectID)
+	if err != nil {
+		return PolicyDecision{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PolicyDecision{}, fmt.Errorf("commit policy decision: %w", err)
+	}
+	return decision, nil
+}
+
+func validatePolicyDecision(actorID, outcome, code, subjectID string) error {
+	if err := validateAuditActor(actorID); err != nil {
+		return err
+	}
 	if (outcome != PolicyAccepted && outcome != PolicyRejected) || !validPolicyCode(code) || len(subjectID) > maxAuditAtomID {
-		return PolicyDecision{}, fmt.Errorf("%w: invalid policy decision fields", ErrInvalid)
+		return fmt.Errorf("%w: invalid policy decision fields", ErrInvalid)
+	}
+	return nil
+}
+
+func insertPolicyDecision(ctx context.Context, tx *sql.Tx, actorID, outcome, code, subjectID string) (PolicyDecision, error) {
+	if err := validatePolicyDecision(actorID, outcome, code, subjectID); err != nil {
+		return PolicyDecision{}, err
 	}
 	id, err := newID()
 	if err != nil {
 		return PolicyDecision{}, fmt.Errorf("generate policy decision ID: %w", err)
 	}
 	now := time.Now().UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return PolicyDecision{}, fmt.Errorf("begin policy decision transaction: %w", err)
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `INSERT INTO policy_decisions(id,occurred_at,actor_id,outcome,code,subject_id) VALUES(?,?,?,?,?,?)`, id, timestamp(now), actorID, outcome, code, subjectID)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO policy_decisions(id,occurred_at,actor_id,outcome,code,subject_id) VALUES(?,?,?,?,?,?)`, id, timestamp(now), actorID, outcome, code, subjectID); err != nil {
 		return PolicyDecision{}, fmt.Errorf("append policy decision: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return PolicyDecision{}, fmt.Errorf("commit policy decision: %w", err)
 	}
 	return PolicyDecision{ID: id, OccurredAt: now, ActorID: actorID, Outcome: outcome, Code: code, SubjectID: subjectID}, nil
 }

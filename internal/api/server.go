@@ -508,11 +508,23 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := scheduler.BuildPlan(atom.Spec, planNodes, reservations)
 	if err != nil {
+		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, "scheduler_invalid_spec", atom.Metadata.ID) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid_spec", "workload cannot be scheduled with its current specification")
 		return
 	}
 	if len(plan.Pending) > 0 || len(plan.Placements) != atom.Spec.Replicas {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": apiError{Code: "placement_pending", Message: plan.Pending[0].Reason.Message}, "plan": plan})
+		code := "scheduler_no_placement"
+		message := "scheduler could not place every replica"
+		if len(plan.Pending) > 0 && plan.Pending[0].Reason.Code != "" {
+			code = "scheduler_" + plan.Pending[0].Reason.Code
+			message = plan.Pending[0].Reason.Message
+		}
+		if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, code, atom.Metadata.ID) {
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"error": apiError{Code: "placement_pending", Message: message}, "plan": plan})
 		return
 	}
 	placements := make([]state.AssignmentPlacement, 0, len(plan.Placements))

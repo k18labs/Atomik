@@ -164,6 +164,10 @@ func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAssignmentSet(): %v", err)
 	}
+	decisions, err := s.ListPolicyDecisions(ctx, 10, 0)
+	if err != nil || len(decisions) != 1 || decisions[0].ActorID != "scheduler-1" || decisions[0].Outcome != PolicyAccepted || decisions[0].Code != "placement_accepted" || decisions[0].SubjectID != a.Metadata.ID {
+		t.Fatalf("accepted placement decision=%#v err=%v", decisions, err)
+	}
 	if len(created) != 2 || created[0].FencingEpoch != 1 || created[1].FencingEpoch != 1 || created[0].Reserved.CPUMilli != 250 {
 		t.Fatalf("unexpected assignment set: %#v", created)
 	}
@@ -172,6 +176,10 @@ func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {
 	}
 	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", a.Metadata.ID, a.Metadata.Generation, placements[:1], time.Minute, time.Minute); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("incomplete placement error=%v", err)
+	}
+	decisions, err = s.ListPolicyDecisions(ctx, 10, 0)
+	if err != nil || len(decisions) != 1 {
+		t.Fatalf("failed assignment transaction recorded a placement success: decisions=%#v err=%v", decisions, err)
 	}
 	all, err := s.ListAssignments(ctx, a.Metadata.ID, 20, 0)
 	if err != nil || len(all) != 2 {

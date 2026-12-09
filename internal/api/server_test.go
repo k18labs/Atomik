@@ -298,6 +298,7 @@ func (f *fakeStore) CreateAssignmentSet(_ context.Context, actorID, atomID strin
 		f.assignmentEvents = append(f.assignmentEvents, state.AssignmentEvent{ID: fmt.Sprintf("event-%s-%d", atomID, placement.Replica), AssignmentID: item.ID, OccurredAt: now, ActorID: actorID, Event: "proposed", LeaseExpiresAt: item.LeaseExpiresAt})
 		items = append(items, item)
 	}
+	f.AppendPolicyDecision(context.Background(), actorID, state.PolicyAccepted, "placement_accepted", atomID)
 	return items, nil
 }
 
@@ -716,6 +717,9 @@ func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testi
 	if created.Code != http.StatusCreated || !strings.Contains(created.Body.String(), `"node_id":"edge-a"`) || !strings.Contains(created.Body.String(), `"fencing_epoch":1`) {
 		t.Fatalf("assignment creation status=%d body=%s", created.Code, created.Body.String())
 	}
+	if len(store.policy) != 1 || store.policy[0].Outcome != state.PolicyAccepted || store.policy[0].Code != "placement_accepted" || store.policy[0].SubjectID != atom.Metadata.ID {
+		t.Fatalf("accepted scheduler decision=%#v", store.policy)
+	}
 	if len(store.lastPlacements) != 1 || store.lastPlacements[0].ExpectedHeartbeat == nil || store.lastPlacements[0].ExpectedHeartbeatAt.IsZero() || store.lastPlacements[0].ExpectedHeartbeat.Architecture != heartbeat.Architecture {
 		t.Fatalf("assignment did not carry the planned node heartbeat snapshot: %#v", store.lastPlacements)
 	}
@@ -757,6 +761,9 @@ func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testi
 	response := request(staleServer, http.MethodPost, "/v1/assignments", staleToken, staleBody)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "node_not_ready") {
 		t.Fatalf("stale node assignment status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(staleStore.policy) != 1 || staleStore.policy[0].Outcome != state.PolicyRejected || staleStore.policy[0].Code != "scheduler_node_not_ready" || staleStore.policy[0].SubjectID != staleAtom.Metadata.ID {
+		t.Fatalf("rejected scheduler decision=%#v", staleStore.policy)
 	}
 }
 

@@ -85,7 +85,8 @@ Each phase is delivered in small commits to the public `k18labs/Atomik` reposito
 - [x] Add a readiness endpoint that distinguishes process liveness from state-store and credential readiness.
 - [x] Add standalone reservation and node-health gauges with fixed labels; native reservation gauges are advisory placement values, not enforcement evidence.
 - [x] Add append-only actor-attributed audit records for API admission decisions and an admin-only listing endpoint.
-- [ ] Audit scheduler placement and distributed agent policy decisions.
+- [x] Record redacted accepted and pending scheduler placement decisions; accepted decisions share the assignment transaction.
+- [ ] Persist distributed agent recovery and execution policy decisions for later review.
 - [x] Add admin-approved node identity enrollment, certificate-bound mTLS heartbeats, revocation, and a heartbeat-only Linux agent command; assignment execution is not enabled.
 - [x] Record administrator-attributed node enrollment and revocation in an append-only audit log, atomically with each change.
 - [x] Add transactional per-replica assignments with monotonic fencing epochs, fresh-heartbeat and capacity checks, append-only transition history, fail-closed unknown state, pinned native/trusted policy checks, and audited node stop requests; assignment proposals are not execution.

@@ -195,6 +195,9 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 		}
 		assignments = append(assignments, AssignmentRecord{ID: id, AtomID: atomID, Replica: placement.Replica, FencingEpoch: epoch, Generation: expectedGeneration, NodeID: placement.NodeID, Reserved: reservation, State: AssignmentProposed, LeaseExpiresAt: leaseExpiry, CreatedAt: now, UpdatedAt: now})
 	}
+	if _, err := insertPolicyDecision(ctx, tx, actorID, PolicyAccepted, "placement_accepted", atomID); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit assignment set: %w", err)
 	}
