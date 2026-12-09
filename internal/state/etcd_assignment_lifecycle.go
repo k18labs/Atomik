@@ -29,10 +29,13 @@ var (
 type etcdAssignmentTransitionKind string
 
 const (
-	etcdTransitionCancel      etcdAssignmentTransitionKind = "cancel"
-	etcdTransitionStopRequest etcdAssignmentTransitionKind = "stop_request"
-	etcdTransitionUnknown     etcdAssignmentTransitionKind = "unknown"
-	etcdTransitionStopped     etcdAssignmentTransitionKind = "stopped"
+	etcdTransitionCancel       etcdAssignmentTransitionKind = "cancel"
+	etcdTransitionStopRequest  etcdAssignmentTransitionKind = "stop_request"
+	etcdTransitionUnknown      etcdAssignmentTransitionKind = "unknown"
+	etcdTransitionStopped      etcdAssignmentTransitionKind = "stopped"
+	etcdTransitionAcknowledged etcdAssignmentTransitionKind = "acknowledged"
+	etcdTransitionStarting     etcdAssignmentTransitionKind = "starting"
+	etcdTransitionRunning      etcdAssignmentTransitionKind = "running"
 )
 
 type etcdAssignmentTransition struct {
@@ -79,7 +82,7 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			return AssignmentRecord{}, err
 		}
 	}
-	if transition.kind == etcdTransitionStopped {
+	if requiresEtcdAssignmentAgentAuth(transition.kind) {
 		if err := validateNodeID(transition.nodeID); err != nil {
 			return AssignmentRecord{}, err
 		}
@@ -90,8 +93,11 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 	minimumOps := 6
 	if transition.kind == etcdTransitionCancel {
 		minimumOps = 8
-	} else if transition.kind == etcdTransitionStopped {
-		minimumOps = 10
+	} else if requiresEtcdAssignmentAgentAuth(transition.kind) {
+		minimumOps = 8
+		if transition.kind == etcdTransitionStopped {
+			minimumOps = 10
+		}
 	}
 	if store.operationLimit() < minimumOps {
 		return AssignmentRecord{}, fmt.Errorf("%w: assignment transition needs %d transaction operations; configured limit is %d", ErrEtcdTxnTooLarge, minimumOps, store.operationLimit())
@@ -100,12 +106,15 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 	for attempt := 0; attempt < maxEtcdAssignmentCAS; attempt++ {
 		item, assignmentKV, head, headKV, node, nodeKV, fingerprintKV, reservation, reservationKV, err := readEtcdAssignmentTransitionState(ctx, store, transition)
 		if err != nil {
+			if errors.Is(err, ErrEtcdReadUnstable) && ctx.Err() == nil {
+				continue
+			}
 			return AssignmentRecord{}, err
 		}
 		if item.FencingEpoch != transition.fencingEpoch {
 			return AssignmentRecord{}, fmt.Errorf("%w: assignment fencing epoch mismatch", ErrConflict)
 		}
-		if transition.kind == etcdTransitionStopped {
+		if requiresEtcdAssignmentAgentAuth(transition.kind) {
 			if item.NodeID != transition.nodeID {
 				return AssignmentRecord{}, fmt.Errorf("%w: assignment fencing identity mismatch", ErrConflict)
 			}
@@ -121,12 +130,20 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			}
 		}
 
+		if transition.kind == etcdTransitionAcknowledged || transition.kind == etcdTransitionStarting || transition.kind == etcdTransitionRunning {
+			if !time.Now().UTC().Before(item.LeaseExpiresAt) {
+				return AssignmentRecord{}, fmt.Errorf("%w: assignment lease expired", ErrConflict)
+			}
+		}
 		// Existing SQLite operations are idempotent for their terminal or already
 		// requested state. Return before appending another event or releasing twice.
 		if transition.kind == etcdTransitionCancel && item.State == AssignmentStopped ||
 			transition.kind == etcdTransitionStopRequest && (item.State == AssignmentAcknowledged || item.State == AssignmentRunning) && item.StopRequestedAt != nil ||
 			transition.kind == etcdTransitionUnknown && item.State == AssignmentUnknown ||
-			transition.kind == etcdTransitionStopped && item.State == AssignmentStopped {
+			transition.kind == etcdTransitionStopped && item.State == AssignmentStopped ||
+			transition.kind == etcdTransitionAcknowledged && item.State == AssignmentAcknowledged ||
+			transition.kind == etcdTransitionStarting && item.State == AssignmentStarting ||
+			transition.kind == etcdTransitionRunning && item.State == AssignmentRunning {
 			return item, nil
 		}
 		if err := validateEtcdAssignmentHeadForTransition(item, head); err != nil {
@@ -151,6 +168,12 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			updated.State, eventName = AssignmentUnknown, string(AssignmentUnknown)
 		case etcdTransitionStopped:
 			updated.State, eventName, actorID, releasesReservation = AssignmentStopped, string(AssignmentStopped), "node:"+transition.nodeID, true
+		case etcdTransitionAcknowledged:
+			updated.State, eventName, actorID = AssignmentAcknowledged, string(AssignmentAcknowledged), "node:"+transition.nodeID
+		case etcdTransitionStarting:
+			updated.State, eventName, actorID = AssignmentStarting, string(AssignmentStarting), "node:"+transition.nodeID
+		case etcdTransitionRunning:
+			updated.State, eventName, actorID = AssignmentRunning, string(AssignmentRunning), "node:"+transition.nodeID
 		default:
 			return AssignmentRecord{}, fmt.Errorf("%w: unsupported assignment transition", ErrInvalid)
 		}
@@ -190,7 +213,7 @@ func transitionEtcdAssignment(ctx context.Context, store etcdAssignmentStore, tr
 			clientv3.Compare(clientv3.Version(eventKey), "=", 0),
 		}
 		mutations := []EtcdMutation{{Key: assignmentKey, Value: recordValue}, {Key: headKey, Value: headValue}, {Key: eventKey, Value: eventValue}}
-		if transition.kind == etcdTransitionStopped {
+		if requiresEtcdAssignmentAgentAuth(transition.kind) {
 			comparisons = append(comparisons,
 				clientv3.Compare(clientv3.ModRevision(nodeKV.Key), "=", nodeKV.ModRevision),
 				clientv3.Compare(clientv3.ModRevision(fingerprintKV.Key), "=", fingerprintKV.ModRevision),
@@ -276,7 +299,7 @@ func readEtcdAssignmentTransitionState(ctx context.Context, store etcdAssignment
 	}
 	keys := []string{assignmentKey, headKey}
 	var nodeKey, fingerprintKey, reservationKey string
-	if transition.kind == etcdTransitionStopped {
+	if requiresEtcdAssignmentAgentAuth(transition.kind) {
 		nodeKey, err = etcdKey("nodes", transition.nodeID)
 		if err != nil {
 			return AssignmentRecord{}, EtcdKV{}, etcdAssignmentHead{}, EtcdKV{}, NodeRecord{}, EtcdKV{}, EtcdKV{}, etcdNodeReservationHead{}, etcdAssignmentReservationKV{}, err
@@ -316,7 +339,7 @@ func readEtcdAssignmentTransitionState(ctx context.Context, store etcdAssignment
 	}
 	var node NodeRecord
 	var nodeKV, fingerprintKV EtcdKV
-	if transition.kind == etcdTransitionStopped {
+	if requiresEtcdAssignmentAgentAuth(transition.kind) {
 		var exists bool
 		nodeKV, exists = snapshot[nodeKey]
 		if !exists {
@@ -328,10 +351,7 @@ func readEtcdAssignmentTransitionState(ctx context.Context, store etcdAssignment
 		if err := validateStoredEtcdNode(node, transition.nodeID); err != nil {
 			return AssignmentRecord{}, EtcdKV{}, etcdAssignmentHead{}, EtcdKV{}, NodeRecord{}, EtcdKV{}, EtcdKV{}, etcdNodeReservationHead{}, etcdAssignmentReservationKV{}, err
 		}
-		fingerprintKV, exists = snapshot[fingerprintKey]
-		if !exists {
-			return AssignmentRecord{}, EtcdKV{}, etcdAssignmentHead{}, EtcdKV{}, NodeRecord{}, EtcdKV{}, EtcdKV{}, etcdNodeReservationHead{}, etcdAssignmentReservationKV{}, fmt.Errorf("%w: node fingerprint index is missing", errInvalidEtcdEncoding)
-		}
+		fingerprintKV, _ = snapshot[fingerprintKey]
 	}
 	var reservation etcdNodeReservationHead
 	reservationKV := etcdAssignmentReservationKV{}
@@ -377,10 +397,26 @@ func validateEtcdAssignmentTransitionSource(kind etcdAssignmentTransitionKind, i
 		if item.State != AssignmentProposed && item.State != AssignmentAcknowledged && item.State != AssignmentStarting && item.State != AssignmentRunning && item.State != AssignmentUnknown {
 			return fmt.Errorf("%w: cannot confirm stopped from state %s", ErrConflict, item.State)
 		}
+	case etcdTransitionAcknowledged:
+		if item.State != AssignmentProposed {
+			return fmt.Errorf("%w: cannot acknowledge assignment in state %s", ErrConflict, item.State)
+		}
+	case etcdTransitionStarting:
+		if item.State != AssignmentAcknowledged || item.StopRequestedAt != nil {
+			return fmt.Errorf("%w: assignment is not eligible to start", ErrConflict)
+		}
+	case etcdTransitionRunning:
+		if item.State != AssignmentStarting {
+			return fmt.Errorf("%w: assignment is not in the starting state", ErrConflict)
+		}
 	default:
 		return fmt.Errorf("%w: unsupported assignment transition", ErrInvalid)
 	}
 	return nil
+}
+
+func requiresEtcdAssignmentAgentAuth(kind etcdAssignmentTransitionKind) bool {
+	return kind == etcdTransitionStopped || kind == etcdTransitionAcknowledged || kind == etcdTransitionStarting || kind == etcdTransitionRunning
 }
 
 func reconcileEtcdAssignmentTransition(ctx context.Context, store etcdAssignmentStore, expected AssignmentRecord, expectedEpoch, expectedSequence int64, eventKey string, eventValue []byte) (AssignmentRecord, bool, error) {

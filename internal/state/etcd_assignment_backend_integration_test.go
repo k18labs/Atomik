@@ -133,6 +133,28 @@ func runEtcdAssignmentLifecycleConformance(t *testing.T, store *EtcdStore, ctx c
 	if err != nil || len(active) != 2 {
 		t.Fatalf("stop request released unresolved reservation: %#v err=%v", active, err)
 	}
+	if _, err := backend.AcknowledgeAssignment(ctx, items[1].ID, nodeID, fingerprint, items[1].FencingEpoch); err != nil {
+		t.Fatalf("acknowledge second replica: %v", err)
+	}
+	if _, err := backend.MarkAssignmentStarting(ctx, items[1].ID, nodeID, fingerprint, items[1].FencingEpoch); err != nil {
+		t.Fatalf("mark second replica starting: %v", err)
+	}
+	if _, err := backend.MarkAssignmentStarted(ctx, items[1].ID, nodeID, fingerprint, items[1].FencingEpoch); err != nil {
+		t.Fatalf("mark second replica started: %v", err)
+	}
+	if _, err := backend.RenewAssignmentLease(ctx, items[1].ID, nodeID, fingerprint, items[1].FencingEpoch, 2*time.Minute); err != nil {
+		t.Fatalf("renew second replica lease: %v", err)
+	}
+	if _, err := backend.RequestAssignmentStop(ctx, "operator", items[1].ID, items[1].FencingEpoch); err != nil {
+		t.Fatalf("request stop for running second replica: %v", err)
+	}
+	if _, err := backend.RenewAssignmentLease(ctx, items[1].ID, nodeID, fingerprint, items[1].FencingEpoch, 3*time.Minute); err == nil {
+		t.Fatal("lease renewal succeeded after a stop request")
+	}
+	active, err = backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(active) != 2 {
+		t.Fatalf("agent protocol released reservation before confirmed stop: %#v err=%v", active, err)
+	}
 }
 
 func forceRealEtcdAssignmentState(t *testing.T, store *EtcdStore, ctx context.Context, item AssignmentRecord, state AssignmentState) {
