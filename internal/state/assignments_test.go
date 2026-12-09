@@ -136,6 +136,9 @@ func TestAssignmentAckUnknownLeaseExpiryAndFencing(t *testing.T) {
 	if _, err := s.MarkAssignmentUnknown(ctx, "controller:reconciler", item.ID, item.FencingEpoch); err != nil {
 		t.Fatalf("MarkAssignmentUnknown(): %v", err)
 	}
+	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unknown assignment ACK error=%v, want conflict", err)
+	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=? WHERE id=?`, timestamp(time.Now().Add(-time.Second)), item.ID); err != nil {
 		t.Fatal(err)
 	}

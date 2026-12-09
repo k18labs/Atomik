@@ -302,7 +302,7 @@ func (s *Store) transitionAssignment(ctx context.Context, assignmentID, nodeID, 
 		return item, nil
 	}
 	if target == AssignmentAcknowledged {
-		if item.State != AssignmentProposed && item.State != AssignmentUnknown {
+		if item.State != AssignmentProposed {
 			return AssignmentRecord{}, fmt.Errorf("%w: cannot acknowledge assignment in state %s", ErrConflict, item.State)
 		}
 	} else if target == AssignmentUnknown {
