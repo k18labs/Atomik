@@ -106,7 +106,8 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	defer client.http.CloseIdleConnections()
 
 	runtime := &workerRuntime{}
-	worker, err := NewAssignmentWorker(ctx, nodeID, client, runtime, artifacts)
+	journalPath := filepath.Join(privateStopJournalTestDir(t), "stop-confirmations.json")
+	worker, err := NewAssignmentWorkerWithStopJournal(ctx, nodeID, client, runtime, artifacts, journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +127,64 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	current, err = backend.GetAssignment(ctx, assignments[0].ID)
 	if err != nil || current.State != state.AssignmentRunning || current.FencingEpoch != assignments[0].FencingEpoch {
 		t.Fatalf("stale transition changed Etcd assignment=%#v err=%v", current, err)
+	}
+
+	// Once the local lease expires, the agent must stop and clean up its process,
+	// but keep the Etcd reservation until stop confirmation reaches the control
+	// plane. The durable journal makes that confirmation retryable.
+	processKey := assignmentKey(assignments[0].ID, assignments[0].FencingEpoch)
+	process := worker.processes[processKey]
+	if process == nil {
+		t.Fatal("worker lost the locally managed assignment process")
+	}
+	process.leaseExpires = time.Now().Add(-time.Second)
+	originalTransport := client.http.Transport
+	defer func() { client.http.Transport = originalTransport }()
+	client.http.Transport = unavailableRoundTripper{}
+	if err := worker.Reconcile(ctx); err == nil {
+		t.Fatal("expected reconciliation to report the simulated control-plane partition")
+	}
+	if process := worker.processes[processKey]; process == nil || !process.stopped {
+		t.Fatalf("partition did not stop and retain local process state: %#v", worker.processes)
+	}
+	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 {
+		t.Fatalf("partition cleanup calls: stop=%d cleanup=%d; want one each", runtime.stopCalls, runtime.cleanupCall)
+	}
+	current, err = backend.GetAssignment(ctx, assignments[0].ID)
+	if err != nil || current.State != state.AssignmentRunning {
+		t.Fatalf("Etcd released assignment without stop confirmation: %#v err=%v", current, err)
+	}
+	reserved, err := backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(reserved) != 1 || reserved[0].ID != assignments[0].ID {
+		t.Fatalf("Etcd reservation during partition: %#v err=%v", reserved, err)
+	}
+	journal := worker.stopJournal.snapshot()
+	if len(journal) != 1 || journal[0].AssignmentID != assignments[0].ID || journal[0].FencingEpoch != assignments[0].FencingEpoch || !journal[0].CleanupComplete {
+		t.Fatalf("stop journal did not retain the completed cleanup for retry: %#v", journal)
+	}
+
+	client.http.Transport = originalTransport
+	restartedRuntime := &workerRuntime{}
+	restartedWorker, err := NewAssignmentWorkerWithStopJournal(ctx, nodeID, client, restartedRuntime, artifacts, journalPath)
+	if err != nil {
+		t.Fatalf("reopen worker stop journal after restart: %v", err)
+	}
+	if err := restartedWorker.Reconcile(ctx); err != nil {
+		t.Fatalf("replay stop confirmation after worker restart: %v", err)
+	}
+	current, err = backend.GetAssignment(ctx, assignments[0].ID)
+	if err != nil || current.State != state.AssignmentStopped {
+		t.Fatalf("Etcd assignment after confirmed stop=%#v err=%v", current, err)
+	}
+	reserved, err = backend.ListAssignmentsForNode(ctx, nodeID, 10, 0)
+	if err != nil || len(reserved) != 0 {
+		t.Fatalf("Etcd reservation after confirmed stop: %#v err=%v", reserved, err)
+	}
+	if journal := restartedWorker.stopJournal.snapshot(); len(journal) != 0 {
+		t.Fatalf("stop journal remained after remote confirmation: %#v", journal)
+	}
+	if len(restartedWorker.processes) != 0 || runtime.stopCalls != 1 || runtime.cleanupCall != 1 || restartedRuntime.stopCalls != 0 || restartedRuntime.cleanupCall != 0 {
+		t.Fatalf("stop replay duplicated cleanup or retained process: processes=%#v original-stop=%d original-cleanup=%d restarted-stop=%d restarted-cleanup=%d", restartedWorker.processes, runtime.stopCalls, runtime.cleanupCall, restartedRuntime.stopCalls, restartedRuntime.cleanupCall)
 	}
 }
 
