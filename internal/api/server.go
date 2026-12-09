@@ -451,9 +451,11 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	planNodes := make([]scheduler.Node, 0, len(nodes))
+	nodeSnapshots := make(map[string]state.NodeRecord, len(nodes))
 	reservations := make([]scheduler.Reservation, 0)
 	now := time.Now().UTC()
 	for _, node := range nodes {
+		nodeSnapshots[node.ID] = node
 		online := node.Status == state.NodeStatusApproved && node.Heartbeat != nil && !node.LastHeartbeat.IsZero() && now.Sub(node.LastHeartbeat) >= 0 && now.Sub(node.LastHeartbeat) <= assignmentHeartbeatMaxAge
 		planNode := scheduler.Node{ID: node.ID, OperatingSystem: node.OS, Architecture: node.Architecture, Online: online,
 			Capacity: domain.ResourceRequest{CPUMilli: node.Capacity.CPUMilli, MemoryBytes: node.Capacity.MemoryBytes, PIDs: node.Capacity.PIDs},
@@ -494,7 +496,11 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 	}
 	placements := make([]state.AssignmentPlacement, 0, len(plan.Placements))
 	for _, placement := range plan.Placements {
-		placements = append(placements, state.AssignmentPlacement{Replica: placement.Replica, NodeID: placement.NodeID})
+		snapshot := nodeSnapshots[placement.NodeID]
+		placements = append(placements, state.AssignmentPlacement{
+			Replica: placement.Replica, NodeID: placement.NodeID,
+			ExpectedHeartbeat: snapshot.Heartbeat, ExpectedHeartbeatAt: snapshot.LastHeartbeat,
+		})
 	}
 	assignments, err := s.store.CreateAssignmentSet(r.Context(), identity.ID, atom.Metadata.ID, body.ExpectedGeneration, placements, assignmentHeartbeatMaxAge, assignmentLeaseDuration)
 	if err != nil {

@@ -126,6 +126,31 @@ func TestAssignmentSetRejectsUnsupportedDistributedSpec(t *testing.T) {
 	}
 }
 
+func TestAssignmentSetRejectsChangedNodeHeartbeatSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	atom, err := s.CreateAtom(ctx, assignmentSpec(1, 100, 1024, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := s.GetNode(ctx, "node-a")
+	if err != nil || snapshot.Heartbeat == nil || snapshot.LastHeartbeat.IsZero() {
+		t.Fatalf("read node scheduling snapshot=%#v err=%v", snapshot, err)
+	}
+	changed := *snapshot.Heartbeat
+	changed.Runtimes = nil
+	if _, err := s.RecordNodeHeartbeat(ctx, "node-a", testFingerprint, changed); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateAssignmentSet(ctx, "scheduler-1", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{
+		Replica: 0, NodeID: "node-a", ExpectedHeartbeat: snapshot.Heartbeat, ExpectedHeartbeatAt: snapshot.LastHeartbeat,
+	}}, time.Minute, time.Minute)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed scheduler eligibility accepted assignment: %v", err)
+	}
+}
+
 func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)

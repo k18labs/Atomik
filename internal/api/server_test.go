@@ -29,6 +29,7 @@ type fakeStore struct {
 	nodeEvents       []state.NodeAdminEvent
 	assignments      []state.AssignmentRecord
 	assignmentEvents []state.AssignmentEvent
+	lastPlacements   []state.AssignmentPlacement
 	nextID           int
 	pingErr          error
 }
@@ -266,6 +267,7 @@ func (f *fakeStore) RecordNodeHeartbeat(_ context.Context, id, fingerprint strin
 }
 
 func (f *fakeStore) CreateAssignmentSet(_ context.Context, actorID, atomID string, generation int64, placements []state.AssignmentPlacement, maxHeartbeatAge, leaseDuration time.Duration) ([]state.AssignmentRecord, error) {
+	f.lastPlacements = append([]state.AssignmentPlacement(nil), placements...)
 	atom, ok := f.atoms[atomID]
 	if !ok {
 		return nil, state.ErrNotFound
@@ -712,6 +714,9 @@ func TestAssignmentSchedulingUsesFreshNodesAndRequiresCompletePlacement(t *testi
 	created := request(server, http.MethodPost, "/v1/assignments", token, body)
 	if created.Code != http.StatusCreated || !strings.Contains(created.Body.String(), `"node_id":"edge-a"`) || !strings.Contains(created.Body.String(), `"fencing_epoch":1`) {
 		t.Fatalf("assignment creation status=%d body=%s", created.Code, created.Body.String())
+	}
+	if len(store.lastPlacements) != 1 || store.lastPlacements[0].ExpectedHeartbeat == nil || store.lastPlacements[0].ExpectedHeartbeatAt.IsZero() || store.lastPlacements[0].ExpectedHeartbeat.Architecture != heartbeat.Architecture {
+		t.Fatalf("assignment did not carry the planned node heartbeat snapshot: %#v", store.lastPlacements)
 	}
 	listed := request(server, http.MethodGet, "/v1/assignments?atom_id="+atom.Metadata.ID, token, "")
 	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"state":"proposed"`) {

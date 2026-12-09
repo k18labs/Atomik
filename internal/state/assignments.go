@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"time"
 
@@ -28,8 +29,10 @@ type AssignmentState string
 
 // AssignmentPlacement selects a target for one zero-based workload replica.
 type AssignmentPlacement struct {
-	Replica int    `json:"replica"`
-	NodeID  string `json:"node_id"`
+	Replica             int            `json:"replica"`
+	NodeID              string         `json:"node_id"`
+	ExpectedHeartbeat   *NodeHeartbeat `json:"-"`
+	ExpectedHeartbeatAt time.Time      `json:"-"`
 }
 
 // AssignmentRecord is a node-bound execution intent guarded by a fencing epoch.
@@ -132,12 +135,21 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 		if err != nil {
 			return nil, fmt.Errorf("parse target heartbeat time: %w", err)
 		}
-		if now.Sub(heartbeatTime) > maxHeartbeatAge {
+		heartbeatAge := now.Sub(heartbeatTime)
+		if heartbeatAge < 0 || heartbeatAge > maxHeartbeatAge {
 			return nil, fmt.Errorf("%w: target node %s heartbeat is stale", ErrConflict, placement.NodeID)
 		}
 		var heartbeat NodeHeartbeat
 		if err := json.Unmarshal(infoJSON, &heartbeat); err != nil {
 			return nil, fmt.Errorf("decode target node heartbeat: %w", err)
+		}
+		for _, candidate := range placements {
+			if candidate.NodeID != placement.NodeID || candidate.ExpectedHeartbeat == nil && candidate.ExpectedHeartbeatAt.IsZero() {
+				continue
+			}
+			if candidate.ExpectedHeartbeat == nil || candidate.ExpectedHeartbeatAt.IsZero() || !candidate.ExpectedHeartbeatAt.Equal(heartbeatTime) || !reflect.DeepEqual(*candidate.ExpectedHeartbeat, heartbeat) {
+				return nil, fmt.Errorf("%w: target node %s heartbeat changed after scheduling", ErrConflict, placement.NodeID)
+			}
 		}
 		capacity[placement.NodeID] = heartbeat.Capacity
 		used[placement.NodeID], err = reservationUse(ctx, tx, placement.NodeID)
