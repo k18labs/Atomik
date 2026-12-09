@@ -84,6 +84,21 @@ ATOMIK_SOURCE_REVISION="$(git rev-parse HEAD)" go run ./cmd/atomik-runtime-bench
   -hardware "record CPU and memory here" > native-lifecycle.json
 ```
 
+`cmd/atomik-state-bench` measures one standalone SQLite `CreateAtomAudited`
+operation per sample. Each operation writes the desired atom, immutable
+revision, and audit event through the normal transaction with SQLite WAL and
+`synchronous=FULL`. Schema creation and configurable warmups are excluded.
+This measures durable state latency without the HTTP API, scheduler, queues, or
+workload start; it complements the planner and runtime fixtures rather than
+representing end-to-end deployment time. Run five times and retain each report:
+
+```sh
+ATOMIK_SOURCE_REVISION="$(git rev-parse HEAD)" go run ./cmd/atomik-state-bench \
+  -samples 100 \
+  -warmup 10 \
+  -hardware "record CPU and memory here" > sqlite-audited-create.json
+```
+
 `linux-amd64-docker-desktop-7094299-native-lifecycle.json` is one 20-sample
 preliminary run on the same Docker Desktop Linux VM described above. Durable
 start measured 4.24 ms p50 / 8.94 ms p95; stop and cleanup measured 2.25 ms
