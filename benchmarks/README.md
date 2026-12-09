@@ -85,3 +85,14 @@ Example:
 ```sh
 go run ./cmd/atomik-bench -samples 1000 -hardware "record CPU and memory here" > scheduler.json
 ```
+
+Five 100-sample native lifecycle runs from commit `5f38c60` are recorded as
+`linux-amd64-docker-desktop-5f38c60-run1.json` through `run5.json`. Across the
+five reports, median per-run durable start p50 was 4.15 ms (range 4.08–4.18 ms)
+and p95 was 4.87 ms (4.82–7.17 ms). Stop and cleanup p50 was 2.18 ms
+(2.16–2.20 ms), and p95 was 2.54 ms (2.48–2.69 ms). The one-time observed
+workload RSS p50 was 1.70 MiB (1.69–1.71 MiB); RSS p95 was 1.71 MiB
+(1.71–1.71 MiB). These figures describe `/bin/sleep` in a Docker Desktop Linux
+VM and include durable recovery-record writes in startup. They do not measure
+peak RSS, idle Atomik memory, CPU, concurrency, recovery, or production capacity.
+The broader performance targets in DESIGN.md §20 remain unmeasured.
