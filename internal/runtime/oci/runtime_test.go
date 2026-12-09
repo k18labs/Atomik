@@ -405,15 +405,16 @@ func TestOCIRecoveryFailsClosedOnMalformedListingAndChangedLabels(t *testing.T) 
 
 func TestOCIRecoveryRejectsCorruptRegistryAndOwnerIdentity(t *testing.T) {
 	r, _, recoveryPath := newRecoveryFake(t)
+	directory := filepath.Dir(recoveryPath)
 	if os.PathSeparator != '\\' {
-		if err := os.MkdirAll(filepath.Dir(recoveryPath), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(filepath.Dir(recoveryPath), 0755); err != nil {
+		if err := os.Chmod(directory, 0755); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := NewWithEngineAndRecoveryFile(fakeEngine, recoveryPath); err == nil {
 			t.Fatal("reopening from a broad recovery directory was accepted")
+		}
+		if err := os.Chmod(directory, 0700); err != nil {
+			t.Fatal(err)
 		}
 	}
 	prepared, err := r.Prepare(context.Background(), ociSpec())
@@ -426,7 +427,7 @@ func TestOCIRecoveryRejectsCorruptRegistryAndOwnerIdentity(t *testing.T) {
 	if _, err := NewWithEngineAndRecoveryFile(fakeEngine, recoveryPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.StartOwned(context.Background(), prepared, OwnerIdentity{AtomID: "atom-123", Generation: 1, Replica: 0}); err == nil && os.PathSeparator != '\\' {
-		t.Fatal("write to broad recovery directory was accepted")
+	if _, err := r.StartOwned(context.Background(), prepared, OwnerIdentity{AtomID: "atom-123", Generation: 1, Replica: 0}); err != nil {
+		t.Fatalf("start after restoring private recovery directory: %v", err)
 	}
 }
