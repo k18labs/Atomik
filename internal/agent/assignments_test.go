@@ -24,6 +24,7 @@ type assignmentRecorder struct {
 	atom                                                                                                   domain.Atom
 	assignments                                                                                            []state.AssignmentRecord
 	getNodeCalls, getAtomCalls, listCalls, ackCalls, startingCalls, startedCalls, renewCalls, stoppedCalls int
+	recoveryCalls                                                                                          int
 	nodeID, fingerprint, assignmentID                                                                      string
 	epoch                                                                                                  int64
 	renewFor                                                                                               time.Duration
@@ -93,6 +94,12 @@ func (s *assignmentRecorder) MarkAssignmentStopped(_ context.Context, id, nodeID
 	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
 	return state.AssignmentRecord{}, s.err
 }
+
+func (s *assignmentRecorder) RecordAgentRecoveryDecision(_ context.Context, nodeID, fingerprint, assignmentID string, epoch int64, decision, reasonCode string) (state.AgentRecoveryDecision, error) {
+	s.recoveryCalls++
+	s.nodeID, s.fingerprint, s.assignmentID, s.epoch = nodeID, fingerprint, assignmentID, epoch
+	return state.AgentRecoveryDecision{NodeID: nodeID, AssignmentID: assignmentID, FencingEpoch: epoch, Decision: decision, ReasonCode: reasonCode}, s.err
+}
 func assignmentRequest(t *testing.T, cert *x509.Certificate, method, path, body string, verified bool) *http.Request {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -141,6 +148,24 @@ func TestAssignmentGETRequiresApprovedMatchingCertificate(t *testing.T) {
 				t.Fatal("listed assignments for unauthorized node")
 			}
 		})
+	}
+}
+
+func TestRecoveryDecisionRequiresApprovedCertificateAndPersists(t *testing.T) {
+	cert := certificate(t)
+	store := assignmentStoreFor(cert)
+	req := assignmentRequest(t, cert, http.MethodPost, "/v1/agent/recovery-decisions?node_id=node-a", `{"assignment_id":"assignment-a","fencing_epoch":4,"decision":"blocked","reason_code":"running_process_not_found"}`, true)
+	rr := httptest.NewRecorder()
+	NewHandler(store).ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent || store.recoveryCalls != 1 || store.nodeID != "node-a" || store.fingerprint != store.node.CertificateFingerprint || store.assignmentID != "assignment-a" || store.epoch != 4 {
+		t.Fatalf("status=%d calls=%d node=%q fingerprint=%q assignment=%q epoch=%d body=%s", rr.Code, store.recoveryCalls, store.nodeID, store.fingerprint, store.assignmentID, store.epoch, rr.Body.String())
+	}
+	wrongCert := certificate(t)
+	unauthorized := assignmentRequest(t, wrongCert, http.MethodPost, "/v1/agent/recovery-decisions?node_id=node-a", `{"assignment_id":"assignment-a","fencing_epoch":4,"decision":"blocked","reason_code":"running_process_not_found"}`, true)
+	rr = httptest.NewRecorder()
+	NewHandler(store).ServeHTTP(rr, unauthorized)
+	if rr.Code != http.StatusForbidden || store.recoveryCalls != 1 {
+		t.Fatalf("unapproved certificate status=%d calls=%d", rr.Code, store.recoveryCalls)
 	}
 }
 
@@ -340,13 +365,19 @@ func TestAssignmentClientMethodsUseExpectedRoutes(t *testing.T) {
 		func() error { return client.MarkAssignmentStarted(ctx, "node-a", "assignment-a", 4) },
 		func() error { return client.RenewAssignmentLease(ctx, "node-a", "assignment-a", 4) },
 		func() error { return client.MarkAssignmentStopped(ctx, "node-a", "assignment-a", 4) },
+		func() error {
+			return client.RecordRecoveryDecision(ctx, "node-a", "assignment-a", 4, state.AgentRecoveryDecisionAdopted, state.AgentRecoveryReasonRuntimeIdentityVerified)
+		},
 	} {
 		if err := call(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(requests) != 6 {
+	if len(requests) != 7 {
 		t.Fatalf("requests=%v", requests)
+	}
+	if !strings.Contains(requests[len(requests)-1], "POST /v1/agent/recovery-decisions?node_id=node-a") {
+		t.Fatalf("recovery decision request used wrong route: %s", requests[len(requests)-1])
 	}
 	for _, req := range requests {
 		if !strings.Contains(req, "node_id=node-a") {

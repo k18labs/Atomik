@@ -21,6 +21,7 @@ type ManagementBackend interface {
 	AppendPolicyDecision(context.Context, string, string, string, string) (PolicyDecision, error)
 	ListPolicyDecisions(context.Context, int, int) ([]PolicyDecision, error)
 	ListNodeAdminEvents(context.Context, int, int) ([]NodeAdminEvent, error)
+	ListAgentRecoveryDecisions(context.Context, int, int) ([]AgentRecoveryDecision, error)
 	RegisterNodeAudited(context.Context, string, NodeRegistration) (NodeRecord, error)
 	RecordNodeHeartbeat(context.Context, string, string, NodeHeartbeat) (NodeRecord, error)
 	RevokeNodeAudited(context.Context, string, string) error
@@ -64,6 +65,7 @@ type AgentAssignmentBackend interface {
 	MarkAssignmentStarted(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	RenewAssignmentLease(context.Context, string, string, string, int64, time.Duration) (AssignmentRecord, error)
 	MarkAssignmentStopped(context.Context, string, string, string, int64) (AssignmentRecord, error)
+	RecordAgentRecoveryDecision(context.Context, string, string, string, int64, string, string) (AgentRecoveryDecision, error)
 }
 
 var (

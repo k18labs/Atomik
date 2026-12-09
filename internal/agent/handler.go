@@ -27,7 +27,7 @@ func NewHandler(store Store) http.Handler {
 		assignments = NewAssignmentHandler(assignmentStore)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/agent/assignments" || strings.HasPrefix(r.URL.Path, "/v1/agent/assignments/") {
+		if r.URL.Path == "/v1/agent/assignments" || strings.HasPrefix(r.URL.Path, "/v1/agent/assignments/") || r.URL.Path == "/v1/agent/recovery-decisions" {
 			if assignments == nil {
 				http.Error(w, "assignment protocol unavailable", http.StatusNotImplemented)
 				return

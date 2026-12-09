@@ -16,21 +16,23 @@ import (
 )
 
 type workerControl struct {
-	items        []AssignmentEnvelope
-	order        []string
-	listErr      error
-	listCalls    int
-	ackErr       error
-	startingErr  error
-	startedErr   error
-	renewErr     error
-	stopErrs     int
-	stopped      int
-	renewed      int
-	acknowledge  int
-	starting     int
-	started      int
-	stopAfterAck bool
+	items               []AssignmentEnvelope
+	order               []string
+	listErr             error
+	listCalls           int
+	ackErr              error
+	startingErr         error
+	startedErr          error
+	renewErr            error
+	stopErrs            int
+	recoveryDecisionErr error
+	recoveryDecisions   []state.AgentRecoveryDecision
+	stopped             int
+	renewed             int
+	acknowledge         int
+	starting            int
+	started             int
+	stopAfterAck        bool
 }
 
 func (c *workerControl) ListAssignments(ctx context.Context, _ string) ([]AssignmentEnvelope, error) {
@@ -94,6 +96,13 @@ func (c *workerControl) MarkAssignmentStopped(context.Context, string, string, i
 		c.items[0].Assignment.State = state.AssignmentStopped
 	}
 	return nil
+}
+
+func (c *workerControl) RecordRecoveryDecision(_ context.Context, nodeID, assignmentID string, fencingEpoch int64, decision, reasonCode string) error {
+	c.recoveryDecisions = append(c.recoveryDecisions, state.AgentRecoveryDecision{
+		NodeID: nodeID, AssignmentID: assignmentID, FencingEpoch: fencingEpoch, Decision: decision, ReasonCode: reasonCode,
+	})
+	return c.recoveryDecisionErr
 }
 
 type workerRuntime struct {
@@ -405,6 +414,9 @@ func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *te
 	if len(runtime.order) != 0 || runtime.stopCalls != 0 || control.stopped != 0 || worker.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)] == nil || worker.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)].leaseExpires.IsZero() {
 		t.Fatalf("valid recovered assignment was not adopted: order=%v stops=%d confirmations=%d processes=%#v", runtime.order, runtime.stopCalls, control.stopped, worker.processes)
 	}
+	if len(control.recoveryDecisions) != 1 || control.recoveryDecisions[0].Decision != state.AgentRecoveryDecisionAdopted || control.recoveryDecisions[0].ReasonCode != state.AgentRecoveryReasonRuntimeIdentityVerified {
+		t.Fatalf("verified adoption decision not recorded: %#v", control.recoveryDecisions)
+	}
 
 	worker3, control3, runtime3, assignment3 := workerFixture(t)
 	control3.items[0].Assignment.State = state.AssignmentAcknowledged
@@ -419,6 +431,9 @@ func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *te
 	if runtime3.stopCalls != 1 || control3.stopped != 1 || len(worker3.processes) != 0 {
 		t.Fatalf("expired recovered process was not stopped: stops=%d confirmations=%d processes=%#v", runtime3.stopCalls, control3.stopped, worker3.processes)
 	}
+	if len(control3.recoveryDecisions) != 2 || control3.recoveryDecisions[0].Decision != state.AgentRecoveryDecisionBlocked || control3.recoveryDecisions[0].ReasonCode != state.AgentRecoveryReasonAssignmentNotAdoptable || control3.recoveryDecisions[1].Decision != state.AgentRecoveryDecisionStopped {
+		t.Fatalf("expired recovery refusal not recorded: %#v", control3.recoveryDecisions)
+	}
 
 	worker4, control4, runtime4, assignment4 := workerFixture(t)
 	runtime4.recovered = []native.RecoveredProcess{{
@@ -432,6 +447,9 @@ func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *te
 	if runtime4.stopCalls != 1 || runtime4.cleanupCall != 1 || control4.stopped != 1 || len(worker4.processes) != 0 {
 		t.Fatalf("recovered process survived unavailable control plane: stops=%d cleanup=%d confirmations=%d processes=%#v", runtime4.stopCalls, runtime4.cleanupCall, control4.stopped, worker4.processes)
 	}
+	if len(control4.recoveryDecisions) != 2 || control4.recoveryDecisions[0].ReasonCode != state.AgentRecoveryReasonControlPlaneUnavailable || control4.recoveryDecisions[1].Decision != state.AgentRecoveryDecisionStopped {
+		t.Fatalf("unavailable control plane recovery outcome not recorded: %#v", control4.recoveryDecisions)
+	}
 
 	worker2, control2, runtime2, assignment2 := workerFixture(t)
 	runtime2.recovered = []native.RecoveredProcess{{
@@ -443,6 +461,9 @@ func TestAssignmentWorkerRecoversByAssignmentEpochAndBlocksUnknownIdentity(t *te
 	}
 	if len(runtime2.order) != 0 || control2.acknowledge != 0 || len(worker2.blocked) != 1 {
 		t.Fatalf("unknown recovered identity was executed: runtime=%v ACK=%d blocked=%v", runtime2.order, control2.acknowledge, worker2.blocked)
+	}
+	if len(control2.recoveryDecisions) != 1 || control2.recoveryDecisions[0].Decision != state.AgentRecoveryDecisionBlocked || control2.recoveryDecisions[0].ReasonCode != state.AgentRecoveryReasonRuntimeIdentityAmbiguous {
+		t.Fatalf("ambiguous recovery decision not recorded: %#v", control2.recoveryDecisions)
 	}
 }
 
@@ -490,6 +511,51 @@ func TestAssignmentWorkerDoesNotRelaunchRunningAssignmentWithoutRecoveredIdentit
 	}
 	if _, ok := worker.blocked[key]; !ok {
 		t.Fatalf("ambiguous running identity was not blocked: %#v", worker.blocked)
+	}
+	if len(control.recoveryDecisions) != 1 || control.recoveryDecisions[0].ReasonCode != state.AgentRecoveryReasonRunningProcessNotFound {
+		t.Fatalf("missing running process decision not recorded: %#v", control.recoveryDecisions)
+	}
+}
+
+func TestAssignmentWorkerRetriesRecoveryDecisionAuditWithoutUnblocking(t *testing.T) {
+	worker, control, _, _ := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentRunning
+	control.recoveryDecisionErr = errors.New("control plane unavailable")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected recovery audit error")
+	}
+	if len(worker.blocked) != 1 || len(worker.pendingRecovery) != 1 {
+		t.Fatalf("failed audit changed fail-closed state: blocked=%v pending=%v", worker.blocked, worker.pendingRecovery)
+	}
+	control.recoveryDecisionErr = nil
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(worker.blocked) != 1 || len(worker.pendingRecovery) != 0 || len(control.recoveryDecisions) != 2 {
+		t.Fatalf("recovery audit retry lost or unblocked decision: blocked=%v pending=%v events=%#v", worker.blocked, worker.pendingRecovery, control.recoveryDecisions)
+	}
+}
+
+func TestAssignmentWorkerDoesNotAdoptWhenRecoveryAuditIsUnavailable(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentAcknowledged
+	runtime.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch},
+		Handle: native.Handle{ID: "recovered-handle"}, Status: native.ProcessStatus{State: native.ProcessRunning},
+	}}
+	control.recoveryDecisionErr = errors.New("audit store unavailable")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected recovery audit error")
+	}
+	if runtime.stopCalls != 1 || runtime.startCalls() != 0 || control.started != 0 || control.renewed != 0 || len(worker.processes) != 1 || !worker.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)].stopped {
+		t.Fatalf("process continued without a durable adoption decision: stops=%d starts=%d started=%d renewed=%d processes=%#v", runtime.stopCalls, runtime.startCalls(), control.started, control.renewed, worker.processes)
+	}
+	control.recoveryDecisionErr = nil
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(worker.pendingRecovery) != 0 || len(worker.processes) != 0 || runtime.startCalls() != 0 || control.renewed != 0 {
+		t.Fatalf("recovery audit retry resumed an unadopted process: pending=%v processes=%v starts=%d renewals=%d", worker.pendingRecovery, worker.processes, runtime.startCalls(), control.renewed)
 	}
 }
 

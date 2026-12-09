@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 9
+const schemaVersion = 10
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -373,6 +373,29 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("migrate assignment launch state schema: %w", err)
+				}
+			}
+		}
+		if current < 10 {
+			for _, q := range []string{
+				`CREATE TABLE agent_recovery_decisions (
+					sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					node_id TEXT NOT NULL REFERENCES enrolled_nodes(id) ON DELETE RESTRICT,
+					assignment_id TEXT NOT NULL CHECK (length(assignment_id) BETWEEN 1 AND 128),
+					fencing_epoch INTEGER NOT NULL CHECK (fencing_epoch > 0),
+					decision TEXT NOT NULL CHECK (decision IN ('adopted','blocked','stopped')),
+					reason_code TEXT NOT NULL CHECK (reason_code IN ('runtime_identity_verified','runtime_identity_ambiguous','running_process_not_found','assignment_not_adoptable')),
+					occurred_at TEXT NOT NULL,
+					UNIQUE(node_id,assignment_id,fencing_epoch,decision,reason_code)
+				)`,
+				`CREATE INDEX agent_recovery_decisions_sequence ON agent_recovery_decisions(sequence DESC)`,
+				`CREATE INDEX agent_recovery_decisions_node_sequence ON agent_recovery_decisions(node_id,sequence DESC)`,
+				`CREATE TRIGGER agent_recovery_decisions_no_update BEFORE UPDATE ON agent_recovery_decisions BEGIN SELECT RAISE(ABORT, 'agent recovery decisions are append-only'); END`,
+				`CREATE TRIGGER agent_recovery_decisions_no_delete BEFORE DELETE ON agent_recovery_decisions BEGIN SELECT RAISE(ABORT, 'agent recovery decisions are append-only'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("create agent recovery decision schema: %w", err)
 				}
 			}
 		}

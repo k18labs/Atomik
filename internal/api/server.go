@@ -302,7 +302,7 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 				"signature_verification": s.capabilities.ArtifactSignatureVerifier, "hard_resource_limits": hardResourceLimits || ociCaps.Available && ociCaps.EnforcesCPU && ociCaps.EnforcesMemory && ociCaps.EnforcesPIDs,
 				"health_checks": len(nativeCaps.HealthChecks) > 0, "audit_log": true, "prometheus_metrics": true,
 				"reconciliation_metrics": true, "scheduling_metrics": true, "standalone_capacity_metrics": true, "readiness": true, "policy_audit": true,
-				"agent_enrollment": true, "durable_assignments": true, "secret_references": s.capabilities.SecretReferences,
+				"agent_enrollment": true, "durable_assignments": true, "agent_recovery_audit": true, "secret_references": s.capabilities.SecretReferences,
 			},
 		})
 	case path == "/v1/audit":
@@ -311,6 +311,8 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 		s.listPolicyDecisions(w, r)
 	case path == "/v1/node-audit":
 		s.listNodeAdminEvents(w, r)
+	case path == "/v1/agent/recovery-decisions":
+		s.listAgentRecoveryDecisions(w, r)
 	case path == "/v1/nodes":
 		if r.Method == http.MethodPost {
 			s.enrollNode(w, r)
@@ -779,6 +781,31 @@ func (s *Server) listNodeAdminEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items, err := s.store.ListNodeAdminEvents(r.Context(), page.limit, page.offset)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items), "limit": page.limit, "offset": page.offset})
+}
+
+func (s *Server) listAgentRecoveryDecisions(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if identityFrom(r).Role != auth.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "administrator access is required")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "state store is unavailable")
+		return
+	}
+	page, err := parsePagination(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	items, err := s.store.ListAgentRecoveryDecisions(r.Context(), page.limit, page.offset)
 	if err != nil {
 		writeStoreError(w, err)
 		return

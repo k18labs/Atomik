@@ -107,7 +107,7 @@ stateDiagram-v2
   Stopped --> [*]
 ```
 
-Readiness is separate from process liveness. A successful batch job terminates rather than being restarted as a service. Agents reconcile actual runtime state against assignment IDs and generations; repeated requests are idempotent. Cancellation, deadlines, cleanup and restart budgets are explicit. Unknown runtime state must not be treated as stopped. Recovery after agent restart adopts only verified matching workloads and reports orphans for controlled cleanup.
+Readiness is separate from process liveness. A successful batch job terminates rather than being restarted as a service. Agents reconcile actual runtime state against assignment IDs and generations; repeated requests are idempotent. Cancellation, deadlines, cleanup and restart budgets are explicit. Unknown runtime state must not be treated as stopped. Recovery after agent restart adopts only verified matching workloads and reports orphans for controlled cleanup. Adoption, blocked recovery and confirmed stop decisions are persisted for administrator review.
 
 ## 7. Runtime abstraction
 
@@ -217,6 +217,7 @@ atomik doctor
 |---|---|---|
 | GET | /v1/nodes | List authorized nodes |
 | GET | /v1/node-audit | List administrator node enrollment and revocation events |
+| GET | /v1/agent/recovery-decisions | List administrator-visible, certificate-attributed agent recovery decisions |
 | POST | /v1/assignments | Plan and transactionally reserve a complete workload generation |
 | GET | /v1/assignments?atom_id={id} | List the workload's assignment and fencing history |
 | GET | /v1/assignment-events?assignment_id={id} | List administrator and node assignment transition events |
@@ -234,7 +235,7 @@ Mutations require authorization, input validation, idempotency keys where approp
 
 ## 16. Observability and operations
 
-Structured logs include workload ID, revision, node, operation ID and reason code. Metrics include queue depth, reconciliation latency, scheduling latency, node health, resource reservations, rollout failures and agent footprint. Avoid unbounded metric labels and sensitive payloads. Audit records cover management changes, node enrollment, policy decisions and deployment revisions. Log retention, rotation and quotas are configurable. Health endpoints distinguish liveness from readiness. Diagnostics expose capability and configuration failures without revealing credentials.
+Structured logs include workload ID, revision, node, operation ID and reason code. Metrics include queue depth, reconciliation latency, scheduling latency, node health, resource reservations, rollout failures and agent footprint. Avoid unbounded metric labels and sensitive payloads. Audit records cover management changes, node enrollment, policy decisions, agent recovery decisions and deployment revisions. Log retention, rotation and quotas are configurable. Health endpoints distinguish liveness from readiness. Diagnostics expose capability and configuration failures without revealing credentials.
 
 ## 17. K18Labs integrations
 

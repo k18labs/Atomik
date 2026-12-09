@@ -37,6 +37,9 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignments[0].ID, assignments[0].FencingEpoch); err != nil {
 		t.Fatalf("RequestAssignmentStop(): %v", err)
 	}
+	if _, err := store.RecordAgentRecoveryDecision(ctx, "node-a", testFingerprint, assignments[0].ID, assignments[0].FencingEpoch, AgentRecoveryDecisionBlocked, AgentRecoveryReasonRuntimeIdentityAmbiguous); err != nil {
+		t.Fatalf("RecordAgentRecoveryDecision(): %v", err)
+	}
 
 	path := filepath.Join(t.TempDir(), "snapshot.db")
 	if err := store.Backup(ctx, path); err != nil {
@@ -46,7 +49,7 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateBackup(): %v", err)
 	}
-	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 || info.AssignmentCount != 2 || info.AssignmentEventCount != 4 {
+	if info.SchemaVersion != schemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 || info.NodeCount != 1 || info.AssignmentCount != 2 || info.AssignmentEventCount != 4 || info.AgentRecoveryDecisionCount != 1 {
 		t.Fatalf("backup info = %#v", info)
 	}
 	backup, err := Open(path)
@@ -60,6 +63,10 @@ func TestBackupCapturesConsistentDatabaseAndRevisionHistory(t *testing.T) {
 	}
 	if item, err := backup.GetAssignment(ctx, assignments[0].ID); err != nil || item.StopRequestedAt == nil {
 		t.Fatalf("assignment missing from backup: %v", err)
+	}
+	decisions, err := backup.ListAgentRecoveryDecisions(ctx, 10, 0)
+	if err != nil || len(decisions) != 1 || decisions[0].AssignmentID != assignments[0].ID {
+		t.Fatalf("agent recovery decisions missing from backup: %#v, %v", decisions, err)
 	}
 	if got, err := os.Stat(path); err != nil {
 		t.Fatalf("stat backup: %v", err)

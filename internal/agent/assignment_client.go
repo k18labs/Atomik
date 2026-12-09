@@ -18,6 +18,41 @@ const maxAssignmentResponse = maxAssignmentPageBytes
 
 const maxAssignmentsPerPoll = 100_000
 
+// RecordRecoveryDecision submits a bounded execution recovery decision for
+// durable audit by the control plane.
+func (c *Client) RecordRecoveryDecision(ctx context.Context, nodeID, assignmentID string, fencingEpoch int64, decision, reasonCode string) error {
+	if err := c.validateNodeID(nodeID); err != nil {
+		return err
+	}
+	if !validToken(assignmentID, 128, false) || fencingEpoch <= 0 {
+		return errors.New("invalid agent recovery decision")
+	}
+	body, err := json.Marshal(assignmentRecoveryDecisionRequest{
+		AssignmentID: assignmentID, FencingEpoch: fencingEpoch, Decision: decision, ReasonCode: reasonCode,
+	})
+	if err != nil {
+		return errors.New("unable to encode agent recovery decision")
+	}
+	u := *c.serverURL
+	u.Path = "/v1/agent/recovery-decisions"
+	u.RawPath = ""
+	u.RawQuery = url.Values{"node_id": []string{nodeID}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return errors.New("unable to create recovery decision request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return errors.New("agent recovery decision request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("agent recovery decision request returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // ListAssignments returns unresolved assignments for the authenticated node.
 func (c *Client) ListAssignments(ctx context.Context, nodeID string) ([]AssignmentEnvelope, error) {
 	if err := c.validateNodeID(nodeID); err != nil {

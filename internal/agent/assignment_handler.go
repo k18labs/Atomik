@@ -47,6 +47,10 @@ type assignmentTransitionRequest struct {
 // NewAssignmentHandler serves the mTLS assignment lifecycle endpoints.
 func NewAssignmentHandler(store AssignmentStore) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agent/recovery-decisions" {
+			serveRecoveryDecision(w, r, store)
+			return
+		}
 		if r.URL.Path == "/v1/agent/assignments" {
 			if r.Method != http.MethodGet {
 				w.Header().Set("Allow", http.MethodGet)
@@ -73,6 +77,70 @@ func NewAssignmentHandler(store AssignmentStore) http.Handler {
 		}
 		serveAssignmentTransition(w, r, store, parts[4], action)
 	})
+}
+
+type assignmentRecoveryDecisionRequest struct {
+	AssignmentID string `json:"assignment_id"`
+	FencingEpoch int64  `json:"fencing_epoch"`
+	Decision     string `json:"decision"`
+	ReasonCode   string `json:"reason_code"`
+}
+
+func serveRecoveryDecision(w http.ResponseWriter, r *http.Request, store AssignmentStore) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	peer, ok := peerIdentity(r)
+	if !ok {
+		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
+		return
+	}
+	nodeID, ok := assignmentNodeID(r.URL.RawQuery)
+	if !ok {
+		http.Error(w, "invalid recovery decision query", http.StatusBadRequest)
+		return
+	}
+	approved, err := approvedAssignmentNode(r, store, nodeID, peer.fingerprint)
+	if err != nil {
+		writeAssignmentError(w, err)
+		return
+	}
+	if !approved {
+		http.Error(w, "node is not authorized", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var request assignmentRecoveryDecisionRequest
+	if err := dec.Decode(&request); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		http.Error(w, "invalid recovery decision", http.StatusBadRequest)
+		return
+	}
+	if !validToken(request.AssignmentID, 128, false) || request.FencingEpoch <= 0 {
+		http.Error(w, "invalid recovery decision", http.StatusBadRequest)
+		return
+	}
+	_, err = store.RecordAgentRecoveryDecision(r.Context(), nodeID, peer.fingerprint, request.AssignmentID, request.FencingEpoch, request.Decision, request.ReasonCode)
+	if err != nil {
+		writeAssignmentError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func peerIdentity(r *http.Request) (*tlsPeer, bool) {

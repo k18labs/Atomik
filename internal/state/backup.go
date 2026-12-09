@@ -15,12 +15,13 @@ import (
 // BackupInfo describes the compatible schema and retained durable records in
 // a SQLite backup. Credentials are stored separately from this database.
 type BackupInfo struct {
-	SchemaVersion        int
-	AtomCount            int64
-	RevisionCount        int64
-	NodeCount            int64
-	AssignmentCount      int64
-	AssignmentEventCount int64
+	SchemaVersion              int
+	AtomCount                  int64
+	RevisionCount              int64
+	NodeCount                  int64
+	AssignmentCount            int64
+	AssignmentEventCount       int64
+	AgentRecoveryDecisionCount int64
 }
 
 // Backup creates a consistent SQLite snapshot at destination without closing
@@ -249,6 +250,27 @@ func ValidateBackup(ctx context.Context, path string) (BackupInfo, error) {
 		}
 		if !found {
 			return result, fmt.Errorf("backup schema %d is missing assignments.stop_requested_at", result.SchemaVersion)
+		}
+	}
+	if result.SchemaVersion >= 10 {
+		for _, name := range []string{"agent_recovery_decisions", "agent_recovery_decisions_sequence", "agent_recovery_decisions_node_sequence", "agent_recovery_decisions_no_update", "agent_recovery_decisions_no_delete"} {
+			objectType := "table"
+			switch name {
+			case "agent_recovery_decisions_sequence", "agent_recovery_decisions_node_sequence":
+				objectType = "index"
+			case "agent_recovery_decisions_no_update", "agent_recovery_decisions_no_delete":
+				objectType = "trigger"
+			}
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type=? AND name=?`, objectType, name).Scan(&count); err != nil {
+				return result, fmt.Errorf("inspect backup agent recovery schema: %w", err)
+			}
+			if count != 1 {
+				return result, fmt.Errorf("backup schema %d is missing required %s %q", result.SchemaVersion, objectType, name)
+			}
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM agent_recovery_decisions`).Scan(&result.AgentRecoveryDecisionCount); err != nil {
+			return result, fmt.Errorf("count backup agent recovery decisions: %w", err)
 		}
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM atoms`).Scan(&result.AtomCount); err != nil {

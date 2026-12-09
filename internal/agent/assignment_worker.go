@@ -23,6 +23,7 @@ const (
 
 type AssignmentControl interface {
 	ListAssignments(context.Context, string) ([]AssignmentEnvelope, error)
+	RecordRecoveryDecision(context.Context, string, string, int64, string, string) error
 	AcknowledgeAssignment(context.Context, string, string, int64) error
 	MarkAssignmentStarting(context.Context, string, string, int64) error
 	MarkAssignmentStarted(context.Context, string, string, int64) error
@@ -44,12 +45,23 @@ type AssignmentArtifacts interface {
 }
 
 type managedAssignment struct {
+	assignmentID              string
+	fencingEpoch              int64
+	handle                    native.Handle
+	lastRenewal               time.Time
+	leaseExpires              time.Time
+	stopped                   bool
+	recovered                 bool
+	recoveryDecision          string
+	recoveryReason            string
+	recoveryDecisionPersisted bool
+}
+
+type pendingRecoveryDecision struct {
 	assignmentID string
 	fencingEpoch int64
-	handle       native.Handle
-	lastRenewal  time.Time
-	leaseExpires time.Time
-	stopped      bool
+	decision     string
+	reasonCode   string
 }
 
 // AssignmentWorker reconciles fenced assignments with trusted native host
@@ -62,11 +74,12 @@ type AssignmentWorker struct {
 	artifacts      AssignmentArtifacts
 	secretResolver secrets.Resolver
 
-	mu        sync.Mutex
-	recovered bool
-	stopping  bool
-	processes map[string]*managedAssignment
-	blocked   map[string]struct{}
+	mu              sync.Mutex
+	recovered       bool
+	stopping        bool
+	processes       map[string]*managedAssignment
+	blocked         map[string]struct{}
+	pendingRecovery map[string]pendingRecoveryDecision
 }
 
 func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
@@ -80,7 +93,7 @@ func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentC
 	return &AssignmentWorker{
 		ctx: ctx, nodeID: nodeID, control: control, runtime: runtime, artifacts: artifacts,
 		secretResolver: secretResolver,
-		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}),
+		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}), pendingRecovery: make(map[string]pendingRecoveryDecision),
 	}, nil
 }
 
@@ -95,6 +108,8 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
+	var errs []error
+	errs = append(errs, w.flushPendingRecoveryDecisions(ctx)...)
 	if !w.recovered {
 		recovered, err := w.runtime.Recover(ctx)
 		if err != nil {
@@ -108,13 +123,15 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			key := assignmentKey(owner.AssignmentID, owner.FencingEpoch)
 			if process.Unknown != "" || process.Handle.ID == "" {
 				w.blocked[key] = struct{}{}
+				if err := w.recordRecoveryDecision(ctx, owner.AssignmentID, owner.FencingEpoch, state.AgentRecoveryDecisionBlocked, state.AgentRecoveryReasonRuntimeIdentityAmbiguous); err != nil {
+					errs = append(errs, fmt.Errorf("record ambiguous recovered process decision: %w", err))
+				}
 				continue
 			}
-			w.processes[key] = &managedAssignment{assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch, handle: process.Handle, lastRenewal: time.Now().UTC()}
+			w.processes[key] = &managedAssignment{assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch, handle: process.Handle, lastRenewal: time.Now().UTC(), recovered: true}
 		}
 		w.recovered = true
 	}
-	var errs []error
 	if err := w.stopExpiredLocal(ctx); err != nil {
 		errs = append(errs, err)
 	}
@@ -143,10 +160,19 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		}
 		item, exists := current[key]
 		assignment := item.Assignment
-		adoptable := exists && (assignment.State == state.AssignmentAcknowledged || assignment.State == state.AssignmentStarting || assignment.State == state.AssignmentRunning) && item.Spec != nil && assignment.StopRequestedAt == nil && time.Now().UTC().Before(assignment.LeaseExpiresAt)
+		adoptable := process.recoveryDecision != state.AgentRecoveryDecisionBlocked && exists && (assignment.State == state.AssignmentAcknowledged || assignment.State == state.AssignmentStarting || assignment.State == state.AssignmentRunning) && item.Spec != nil && assignment.StopRequestedAt == nil && time.Now().UTC().Before(assignment.LeaseExpiresAt)
 		if adoptable {
 			process.leaseExpires = assignment.LeaseExpiresAt
 			continue
+		}
+		if process.recovered && process.recoveryDecision == "" {
+			process.recoveryDecision = state.AgentRecoveryDecisionBlocked
+			process.recoveryReason = state.AgentRecoveryReasonAssignmentNotAdoptable
+			if err := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionBlocked, state.AgentRecoveryReasonAssignmentNotAdoptable); err != nil {
+				errs = append(errs, fmt.Errorf("record non-adoptable recovered process decision: %w", err))
+			} else {
+				process.recoveryDecisionPersisted = true
+			}
 		}
 		if err := w.stopManaged(ctx, key, process, exists); err != nil {
 			errs = append(errs, err)
@@ -157,6 +183,32 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		item, exists := current[key]
 		if !exists || w.stopping || item.Assignment.StopRequestedAt != nil || item.Spec == nil || item.Assignment.State == state.AssignmentUnknown || !time.Now().UTC().Before(item.Assignment.LeaseExpiresAt) {
 			if err := w.stopManaged(ctx, key, process, exists); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if process.recovered && process.recoveryDecision == "" {
+			if err := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionAdopted, state.AgentRecoveryReasonRuntimeIdentityVerified); err != nil {
+				errs = append(errs, fmt.Errorf("record adopted recovered process decision: %w", err))
+				w.forgetRecoveryDecision(process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionAdopted, state.AgentRecoveryReasonRuntimeIdentityVerified)
+				process.recoveryDecision = state.AgentRecoveryDecisionBlocked
+				process.recoveryReason = state.AgentRecoveryReasonControlPlaneUnavailable
+				if blockErr := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionBlocked, process.recoveryReason); blockErr != nil {
+					errs = append(errs, fmt.Errorf("record blocked recovery audit failure decision: %w", blockErr))
+				} else {
+					process.recoveryDecisionPersisted = true
+				}
+				if stopErr := w.stopManaged(ctx, key, process, true); stopErr != nil {
+					errs = append(errs, stopErr)
+				}
+				continue
+			}
+			process.recoveryDecision = state.AgentRecoveryDecisionAdopted
+			process.recoveryReason = state.AgentRecoveryReasonRuntimeIdentityVerified
+			process.recoveryDecisionPersisted = true
+		}
+		if process.recovered && process.recoveryDecision == state.AgentRecoveryDecisionBlocked {
+			if err := w.stopManaged(ctx, key, process, true); err != nil {
 				errs = append(errs, err)
 			}
 			continue
@@ -217,7 +269,12 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		if assignment.State == state.AssignmentRunning {
 			// A running record without a process found by the durable runtime
 			// recovery scan is ambiguous. Keep its reservation and never relaunch.
-			w.blocked[key] = struct{}{}
+			if _, alreadyBlocked := w.blocked[key]; !alreadyBlocked {
+				w.blocked[key] = struct{}{}
+				if err := w.recordRecoveryDecision(ctx, assignment.ID, assignment.FencingEpoch, state.AgentRecoveryDecisionBlocked, state.AgentRecoveryReasonRunningProcessNotFound); err != nil {
+					errs = append(errs, fmt.Errorf("record missing running process decision: %w", err))
+				}
+			}
 			continue
 		}
 		if assignment.State == state.AssignmentProposed && (w.stopping || item.Spec == nil || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt)) {
@@ -245,6 +302,62 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (w *AssignmentWorker) recordRecoveryDecision(ctx context.Context, assignmentID string, fencingEpoch int64, decision, reasonCode string) error {
+	key := assignmentKey(assignmentID, fencingEpoch) + "/" + decision + "/" + reasonCode
+	entry := pendingRecoveryDecision{assignmentID: assignmentID, fencingEpoch: fencingEpoch, decision: decision, reasonCode: reasonCode}
+	if err := w.control.RecordRecoveryDecision(ctx, w.nodeID, assignmentID, fencingEpoch, decision, reasonCode); err != nil {
+		w.pendingRecovery[key] = entry
+		return err
+	}
+	delete(w.pendingRecovery, key)
+	return nil
+}
+
+func (w *AssignmentWorker) forgetRecoveryDecision(assignmentID string, fencingEpoch int64, decision, reasonCode string) {
+	key := assignmentKey(assignmentID, fencingEpoch) + "/" + decision + "/" + reasonCode
+	delete(w.pendingRecovery, key)
+}
+
+func (w *AssignmentWorker) recordStoppedRecoveryDecision(ctx context.Context, process *managedAssignment) error {
+	if !process.recovered || process.recoveryDecision != state.AgentRecoveryDecisionBlocked || process.recoveryReason == "" {
+		return nil
+	}
+	if !process.recoveryDecisionPersisted {
+		if err := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionBlocked, process.recoveryReason); err != nil {
+			return fmt.Errorf("confirm blocked recovery decision before stop outcome: %w", err)
+		}
+		process.recoveryDecisionPersisted = true
+	}
+	if err := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionStopped, process.recoveryReason); err != nil {
+		return fmt.Errorf("record stopped recovered process decision: %w", err)
+	}
+	process.recoveryDecision = state.AgentRecoveryDecisionStopped
+	process.recoveryDecisionPersisted = true
+	return nil
+}
+
+func (w *AssignmentWorker) flushPendingRecoveryDecisions(ctx context.Context) []error {
+	keys := make([]string, 0, len(w.pendingRecovery))
+	for key := range w.pendingRecovery {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var errs []error
+	for _, key := range keys {
+		entry := w.pendingRecovery[key]
+		if err := w.recordRecoveryDecision(ctx, entry.assignmentID, entry.fencingEpoch, entry.decision, entry.reasonCode); err != nil {
+			errs = append(errs, fmt.Errorf("retry recovery decision %s: %w", key, err))
+		} else {
+			for _, process := range w.processes {
+				if process.assignmentID == entry.assignmentID && process.fencingEpoch == entry.fencingEpoch && process.recoveryDecision == entry.decision && process.recoveryReason == entry.reasonCode {
+					process.recoveryDecisionPersisted = true
+				}
+			}
+		}
+	}
+	return errs
 }
 
 func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.AssignmentRecord, spec domain.AtomSpec, alreadyAcknowledged bool) error {
@@ -343,6 +456,15 @@ func (w *AssignmentWorker) stopUnknownLeaseLocal(ctx context.Context) error {
 		if process.stopped || !process.leaseExpires.IsZero() {
 			continue
 		}
+		if process.recovered && process.recoveryDecision == "" {
+			process.recoveryDecision = state.AgentRecoveryDecisionBlocked
+			process.recoveryReason = state.AgentRecoveryReasonControlPlaneUnavailable
+			if err := w.recordRecoveryDecision(ctx, process.assignmentID, process.fencingEpoch, state.AgentRecoveryDecisionBlocked, state.AgentRecoveryReasonControlPlaneUnavailable); err != nil {
+				errs = append(errs, fmt.Errorf("record control-plane-unavailable recovery decision: %w", err))
+			} else {
+				process.recoveryDecisionPersisted = true
+			}
+		}
 		if err := w.stopManaged(ctx, key, process, true); err != nil {
 			errs = append(errs, err)
 		}
@@ -406,6 +528,9 @@ func (w *AssignmentWorker) stopManaged(ctx context.Context, key string, process 
 			return fmt.Errorf("confirm stopped assignment %s: %w", process.assignmentID, err)
 		}
 	}
+	if err := w.recordStoppedRecoveryDecision(ctx, process); err != nil {
+		return err
+	}
 	delete(w.processes, key)
 	return nil
 }
@@ -421,6 +546,9 @@ func (w *AssignmentWorker) cleanupExited(ctx context.Context, key string, proces
 func (w *AssignmentWorker) confirmStopped(ctx context.Context, key string, process *managedAssignment, assignment state.AssignmentRecord) error {
 	if err := w.control.MarkAssignmentStopped(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
 		return fmt.Errorf("confirm stopped assignment %s: %w", assignment.ID, err)
+	}
+	if err := w.recordStoppedRecoveryDecision(ctx, process); err != nil {
+		return err
 	}
 	delete(w.processes, key)
 	return nil

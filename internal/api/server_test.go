@@ -22,17 +22,18 @@ import (
 )
 
 type fakeStore struct {
-	atoms            map[string]domain.Atom
-	revisions        map[string][]domain.Revision
-	audit            []state.AuditEvent
-	policy           []state.PolicyDecision
-	nodes            map[string]state.EnrolledNode
-	nodeEvents       []state.NodeAdminEvent
-	assignments      []state.AssignmentRecord
-	assignmentEvents []state.AssignmentEvent
-	lastPlacements   []state.AssignmentPlacement
-	nextID           int
-	pingErr          error
+	atoms             map[string]domain.Atom
+	revisions         map[string][]domain.Revision
+	audit             []state.AuditEvent
+	policy            []state.PolicyDecision
+	recoveryDecisions []state.AgentRecoveryDecision
+	nodes             map[string]state.EnrolledNode
+	nodeEvents        []state.NodeAdminEvent
+	assignments       []state.AssignmentRecord
+	assignmentEvents  []state.AssignmentEvent
+	lastPlacements    []state.AssignmentPlacement
+	nextID            int
+	pingErr           error
 }
 
 func newFakeStore() *fakeStore {
@@ -177,6 +178,21 @@ func (f *fakeStore) ListPolicyDecisions(_ context.Context, limit, offset int) ([
 	}
 	if offset >= len(items) {
 		return []state.PolicyDecision{}, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end], nil
+}
+
+func (f *fakeStore) ListAgentRecoveryDecisions(_ context.Context, limit, offset int) ([]state.AgentRecoveryDecision, error) {
+	items := make([]state.AgentRecoveryDecision, len(f.recoveryDecisions))
+	for i := range f.recoveryDecisions {
+		items[len(items)-1-i] = f.recoveryDecisions[i]
+	}
+	if offset >= len(items) {
+		return []state.AgentRecoveryDecision{}, nil
 	}
 	end := offset + limit
 	if end > len(items) {
@@ -695,6 +711,28 @@ func TestNodeEnrollmentIsAdminOnlyAndCertificateFingerprintsStayPrivate(t *testi
 	viewerEvents := request(viewerServer, http.MethodGet, "/v1/node-audit", viewerToken, "")
 	if viewerEvents.Code != http.StatusForbidden {
 		t.Fatalf("viewer node audit status=%d", viewerEvents.Code)
+	}
+}
+
+func TestAgentRecoveryDecisionListingIsAdminOnly(t *testing.T) {
+	server, adminToken, store := newTestServer(t, auth.RoleAdmin, "")
+	store.recoveryDecisions = []state.AgentRecoveryDecision{{
+		ID: "decision-1", NodeID: "node-a", AssignmentID: "assignment-a", FencingEpoch: 4,
+		Decision: state.AgentRecoveryDecisionBlocked, ReasonCode: state.AgentRecoveryReasonRunningProcessNotFound,
+		OccurredAt: time.Now().UTC(),
+	}}
+	adminResponse := request(server, http.MethodGet, "/v1/agent/recovery-decisions", adminToken, "")
+	if adminResponse.Code != http.StatusOK || !strings.Contains(adminResponse.Body.String(), `"running_process_not_found"`) {
+		t.Fatalf("admin recovery decision listing status=%d body=%s", adminResponse.Code, adminResponse.Body.String())
+	}
+	viewerManager, err := auth.Open(filepath.Join(t.TempDir(), "viewer-credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, viewerToken, err := viewerManager.Create("viewer", auth.RoleViewer, "default"); err != nil {
+		t.Fatal(err)
+	} else if response := request(New(store, viewerManager), http.MethodGet, "/v1/agent/recovery-decisions", viewerToken, ""); response.Code != http.StatusForbidden {
+		t.Fatalf("non-admin recovery decision access status=%d, want forbidden", response.Code)
 	}
 }
 
