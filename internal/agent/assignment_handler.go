@@ -30,6 +30,8 @@ type AssignmentStore interface {
 	GetAtom(ctx context.Context, atomID string) (domain.Atom, error)
 	ListAssignmentsForNode(ctx context.Context, nodeID string, limit, offset int) ([]state.AssignmentRecord, error)
 	AcknowledgeAssignment(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
+	MarkAssignmentStarting(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
+	MarkAssignmentStarted(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
 	RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64, leaseDuration time.Duration) (state.AssignmentRecord, error)
 	MarkAssignmentStopped(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
 }
@@ -70,7 +72,7 @@ func NewAssignmentHandler(store AssignmentStore) http.Handler {
 			return
 		}
 		action := parts[5]
-		if action != "ack" && action != "lease-renewal" && action != "stopped" {
+		if action != "ack" && action != "starting" && action != "started" && action != "lease-renewal" && action != "stopped" {
 			http.NotFound(w, r)
 			return
 		}
@@ -283,6 +285,10 @@ func serveAssignmentTransition(w http.ResponseWriter, r *http.Request, store Ass
 	switch action {
 	case "ack":
 		_, err = store.AcknowledgeAssignment(r.Context(), assignmentID, nodeID, peer.fingerprint, request.FencingEpoch)
+	case "starting":
+		_, err = store.MarkAssignmentStarting(r.Context(), assignmentID, nodeID, peer.fingerprint, request.FencingEpoch)
+	case "started":
+		_, err = store.MarkAssignmentStarted(r.Context(), assignmentID, nodeID, peer.fingerprint, request.FencingEpoch)
 	case "lease-renewal":
 		_, err = store.RenewAssignmentLease(r.Context(), assignmentID, nodeID, peer.fingerprint, request.FencingEpoch, assignmentLeaseRenewal)
 	case "stopped":

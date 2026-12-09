@@ -105,6 +105,16 @@ func (c *Client) AcknowledgeAssignment(ctx context.Context, nodeID, assignmentID
 	return c.transitionAssignment(ctx, nodeID, assignmentID, "ack", fencingEpoch)
 }
 
+// MarkAssignmentStarting claims the launch transition before the node starts a process.
+func (c *Client) MarkAssignmentStarting(ctx context.Context, nodeID, assignmentID string, fencingEpoch int64) error {
+	return c.transitionAssignment(ctx, nodeID, assignmentID, "starting", fencingEpoch)
+}
+
+// MarkAssignmentStarted confirms that the process has started on the node.
+func (c *Client) MarkAssignmentStarted(ctx context.Context, nodeID, assignmentID string, fencingEpoch int64) error {
+	return c.transitionAssignment(ctx, nodeID, assignmentID, "started", fencingEpoch)
+}
+
 // RenewAssignmentLease requests the server's fixed 30-second lease extension.
 func (c *Client) RenewAssignmentLease(ctx context.Context, nodeID, assignmentID string, fencingEpoch int64) error {
 	return c.transitionAssignment(ctx, nodeID, assignmentID, "lease-renewal", fencingEpoch)

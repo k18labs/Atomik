@@ -24,6 +24,8 @@ const (
 type AssignmentControl interface {
 	ListAssignments(context.Context, string) ([]AssignmentEnvelope, error)
 	AcknowledgeAssignment(context.Context, string, string, int64) error
+	MarkAssignmentStarting(context.Context, string, string, int64) error
+	MarkAssignmentStarted(context.Context, string, string, int64) error
 	RenewAssignmentLease(context.Context, string, string, int64) error
 	MarkAssignmentStopped(context.Context, string, string, int64) error
 }
@@ -141,7 +143,7 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		}
 		item, exists := current[key]
 		assignment := item.Assignment
-		adoptable := exists && assignment.State == state.AssignmentAcknowledged && item.Spec != nil && assignment.StopRequestedAt == nil && time.Now().UTC().Before(assignment.LeaseExpiresAt)
+		adoptable := exists && (assignment.State == state.AssignmentAcknowledged || assignment.State == state.AssignmentStarting || assignment.State == state.AssignmentRunning) && item.Spec != nil && assignment.StopRequestedAt == nil && time.Now().UTC().Before(assignment.LeaseExpiresAt)
 		if adoptable {
 			process.leaseExpires = assignment.LeaseExpiresAt
 			continue
@@ -177,6 +179,13 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			}
 			continue
 		}
+		if item.Assignment.State == state.AssignmentStarting {
+			if err := w.control.MarkAssignmentStarted(ctx, w.nodeID, item.Assignment.ID, item.Assignment.FencingEpoch); err != nil {
+				errs = append(errs, fmt.Errorf("record running assignment %s: %w", item.Assignment.ID, err))
+				continue
+			}
+			item.Assignment.State = state.AssignmentRunning
+		}
 		if time.Since(process.lastRenewal) >= assignmentRenewalInterval {
 			renewStarted := time.Now().UTC()
 			renewCtx, cancelRenew := context.WithDeadline(ctx, process.leaseExpires)
@@ -205,19 +214,25 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 		if _, blocked := w.blocked[key]; blocked {
 			continue
 		}
+		if assignment.State == state.AssignmentRunning {
+			// A running record without a process found by the durable runtime
+			// recovery scan is ambiguous. Keep its reservation and never relaunch.
+			w.blocked[key] = struct{}{}
+			continue
+		}
 		if assignment.State == state.AssignmentProposed && (w.stopping || item.Spec == nil || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt)) {
 			if err := w.confirmUnlaunchedProposal(ctx, key, assignment); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		if w.stopping || item.Spec == nil || assignment.State != state.AssignmentProposed && assignment.State != state.AssignmentAcknowledged || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) {
+		if w.stopping || item.Spec == nil || assignment.State != state.AssignmentProposed && assignment.State != state.AssignmentAcknowledged && assignment.State != state.AssignmentStarting || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) {
 			continue
 		}
 		if assignment.Generation <= 0 || assignment.Replica < 0 || assignment.AtomID == "" || item.Spec.Runtime != domain.RuntimeNative || item.Spec.Digest == "" {
 			continue
 		}
-		alreadyAcknowledged := assignment.State == state.AssignmentAcknowledged
+		alreadyAcknowledged := assignment.State != state.AssignmentProposed
 		if err := w.startProposal(ctx, assignment, *item.Spec, alreadyAcknowledged); err != nil {
 			errs = append(errs, fmt.Errorf("start assignment %s: %w", assignment.ID, err))
 			_, alreadyManaged := w.processes[key]
@@ -280,6 +295,12 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
 		return errors.New("assignment lease expired or reconcile was cancelled after acknowledgement")
 	}
+	if err := w.control.MarkAssignmentStarting(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
+		return fmt.Errorf("claim assignment launch: %w", err)
+	}
+	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
+		return errors.New("assignment lease expired or reconcile was cancelled after launch claim")
+	}
 	handle, err := w.runtime.StartOwned(ctx, prepared, native.WorkloadIdentity{
 		AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica,
 		AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch,
@@ -294,7 +315,11 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		}
 		return fmt.Errorf("start durable native process: %w", err)
 	}
-	w.processes[assignmentKey(assignment.ID, assignment.FencingEpoch)] = &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, handle: handle, lastRenewal: time.Now().UTC(), leaseExpires: assignment.LeaseExpiresAt}
+	key := assignmentKey(assignment.ID, assignment.FencingEpoch)
+	w.processes[key] = &managedAssignment{assignmentID: assignment.ID, fencingEpoch: assignment.FencingEpoch, handle: handle, lastRenewal: time.Now().UTC(), leaseExpires: assignment.LeaseExpiresAt}
+	if err := w.control.MarkAssignmentStarted(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
+		return fmt.Errorf("record running assignment: %w", err)
+	}
 	return nil
 }
 

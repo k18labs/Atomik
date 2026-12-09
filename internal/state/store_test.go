@@ -191,8 +191,8 @@ func TestRollbackTargetPersistsAndSchemaV1Migrates(t *testing.T) {
 	}
 	defer store.Close()
 	var version int
-	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
-		t.Fatalf("schema version=%d err=%v, want 8", version, err)
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 9 {
+		t.Fatalf("schema version=%d err=%v, want 9", version, err)
 	}
 	rows, err := store.db.Query(`PRAGMA table_info(revisions)`)
 	if err != nil {
@@ -287,8 +287,8 @@ func TestMigrationAddsPolicyDecisionAuditFromSchemaV3(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
-		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 8", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 9 {
+		t.Fatalf("schema version after v3 upgrade=%d err=%v, want 9", version, err)
 	}
 	for _, object := range []string{"policy_decisions", "policy_decisions_no_update", "policy_decisions_no_delete"} {
 		kind := "table"
@@ -321,8 +321,8 @@ func TestMigrationCreatesAssignmentsFromSchemaV6(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var version int
-	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
-		t.Fatalf("schema version=%d err=%v, want 8", version, err)
+	if err := upgraded.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 9 {
+		t.Fatalf("schema version=%d err=%v, want 9", version, err)
 	}
 	for _, object := range []struct{ name, kind string }{
 		{"assignments", "table"}, {"assignments_one_unresolved_replica", "index"}, {"assignments_node_state", "index"}, {"assignments_atom_replica_epoch", "index"},

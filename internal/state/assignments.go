@@ -16,6 +16,8 @@ import (
 const (
 	AssignmentProposed     AssignmentState = "proposed"
 	AssignmentAcknowledged AssignmentState = "acknowledged"
+	AssignmentStarting     AssignmentState = "starting"
+	AssignmentRunning      AssignmentState = "running"
 	AssignmentUnknown      AssignmentState = "unknown"
 	AssignmentStopped      AssignmentState = "stopped"
 	maxAssignmentLease                     = 24 * time.Hour
@@ -225,8 +227,8 @@ func (s *Store) RequestAssignmentStop(ctx context.Context, actorID, assignmentID
 	if item.FencingEpoch != fencingEpoch {
 		return AssignmentRecord{}, fmt.Errorf("%w: assignment fencing epoch mismatch", ErrConflict)
 	}
-	if item.State != AssignmentAcknowledged {
-		return AssignmentRecord{}, fmt.Errorf("%w: only acknowledged assignments can be asked to stop", ErrConflict)
+	if item.State != AssignmentAcknowledged && item.State != AssignmentRunning {
+		return AssignmentRecord{}, fmt.Errorf("%w: assignments can be stopped only before start or after running is confirmed", ErrConflict)
 	}
 	if item.StopRequestedAt != nil {
 		return item, nil
@@ -279,7 +281,7 @@ func (s *Store) MarkAssignmentUnknown(ctx context.Context, actorID, assignmentID
 	if item.State == AssignmentUnknown {
 		return item, nil
 	}
-	if item.State != AssignmentProposed && item.State != AssignmentAcknowledged {
+	if item.State != AssignmentProposed && item.State != AssignmentAcknowledged && item.State != AssignmentStarting && item.State != AssignmentRunning {
 		return AssignmentRecord{}, fmt.Errorf("%w: cannot mark assignment unknown from state %s", ErrConflict, item.State)
 	}
 	now := time.Now().UTC()
@@ -341,6 +343,21 @@ func (s *Store) MarkAssignmentStopped(ctx context.Context, assignmentID, nodeID,
 	return s.transitionAssignment(ctx, assignmentID, nodeID, fingerprint, fencingEpoch, AssignmentStopped)
 }
 
+// MarkAssignmentStarting atomically claims the launch boundary. An accepted
+// operator stop on an acknowledged assignment wins this transaction and
+// prevents the process from starting; a stop request cannot be accepted after
+// the claim until the node reports the process running.
+func (s *Store) MarkAssignmentStarting(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (AssignmentRecord, error) {
+	return s.transitionAssignment(ctx, assignmentID, nodeID, fingerprint, fencingEpoch, AssignmentStarting)
+}
+
+// MarkAssignmentStarted records that the process has been launched. If this
+// call fails, the agent retains its process handle and retries without starting
+// a duplicate process.
+func (s *Store) MarkAssignmentStarted(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (AssignmentRecord, error) {
+	return s.transitionAssignment(ctx, assignmentID, nodeID, fingerprint, fencingEpoch, AssignmentRunning)
+}
+
 func (s *Store) transitionAssignment(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64, target AssignmentState) (AssignmentRecord, error) {
 	if assignmentID == "" || fencingEpoch <= 0 {
 		return AssignmentRecord{}, fmt.Errorf("%w: invalid assignment identity or epoch", ErrInvalid)
@@ -366,7 +383,7 @@ func (s *Store) transitionAssignment(ctx context.Context, assignmentID, nodeID, 
 	if err := verifyAssignmentNode(ctx, tx, nodeID, fingerprint); err != nil {
 		return AssignmentRecord{}, err
 	}
-	if target == AssignmentAcknowledged {
+	if target == AssignmentAcknowledged || target == AssignmentStarting || target == AssignmentRunning {
 		if !time.Now().UTC().Before(item.LeaseExpiresAt) {
 			return AssignmentRecord{}, fmt.Errorf("%w: assignment lease expired", ErrConflict)
 		}
@@ -378,8 +395,16 @@ func (s *Store) transitionAssignment(ctx context.Context, assignmentID, nodeID, 
 		if item.State != AssignmentProposed {
 			return AssignmentRecord{}, fmt.Errorf("%w: cannot acknowledge assignment in state %s", ErrConflict, item.State)
 		}
+	} else if target == AssignmentStarting {
+		if item.State != AssignmentAcknowledged || item.StopRequestedAt != nil {
+			return AssignmentRecord{}, fmt.Errorf("%w: assignment is not eligible to start", ErrConflict)
+		}
+	} else if target == AssignmentRunning {
+		if item.State != AssignmentStarting {
+			return AssignmentRecord{}, fmt.Errorf("%w: assignment is not in the starting state", ErrConflict)
+		}
 	} else if target == AssignmentUnknown {
-		if item.State != AssignmentProposed && item.State != AssignmentAcknowledged {
+		if item.State != AssignmentProposed && item.State != AssignmentAcknowledged && item.State != AssignmentStarting && item.State != AssignmentRunning {
 			return AssignmentRecord{}, fmt.Errorf("%w: cannot mark assignment unknown from state %s", ErrConflict, item.State)
 		}
 	} else if target == AssignmentStopped {
@@ -431,7 +456,7 @@ func (s *Store) RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, 
 	if err := verifyAssignmentNode(ctx, tx, nodeID, fingerprint); err != nil {
 		return AssignmentRecord{}, err
 	}
-	if (item.State != AssignmentProposed && item.State != AssignmentAcknowledged) || item.StopRequestedAt != nil || !time.Now().UTC().Before(item.LeaseExpiresAt) {
+	if (item.State != AssignmentProposed && item.State != AssignmentAcknowledged && item.State != AssignmentStarting && item.State != AssignmentRunning) || item.StopRequestedAt != nil || !time.Now().UTC().Before(item.LeaseExpiresAt) {
 		return AssignmentRecord{}, fmt.Errorf("%w: assignment is not eligible for lease renewal", ErrConflict)
 	}
 	now := time.Now().UTC()
@@ -439,7 +464,7 @@ func (s *Store) RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, 
 	if !expires.After(item.LeaseExpiresAt) {
 		return AssignmentRecord{}, fmt.Errorf("%w: lease renewal must extend the current expiry", ErrInvalid)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state IN ('proposed','acknowledged') AND stop_requested_at=''`, timestamp(expires), timestamp(now), item.ID, item.FencingEpoch); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET lease_expires_at=?,updated_at=? WHERE id=? AND fencing_epoch=? AND state IN ('proposed','acknowledged','starting','running') AND stop_requested_at=''`, timestamp(expires), timestamp(now), item.ID, item.FencingEpoch); err != nil {
 		return AssignmentRecord{}, fmt.Errorf("renew assignment lease: %w", err)
 	}
 	if err := appendAssignmentEvent(ctx, tx, item.ID, "node:"+nodeID, "lease_renewed", now, expires); err != nil {

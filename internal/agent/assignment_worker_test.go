@@ -16,16 +16,21 @@ import (
 )
 
 type workerControl struct {
-	items       []AssignmentEnvelope
-	order       []string
-	listErr     error
-	listCalls   int
-	ackErr      error
-	renewErr    error
-	stopErrs    int
-	stopped     int
-	renewed     int
-	acknowledge int
+	items        []AssignmentEnvelope
+	order        []string
+	listErr      error
+	listCalls    int
+	ackErr       error
+	startingErr  error
+	startedErr   error
+	renewErr     error
+	stopErrs     int
+	stopped      int
+	renewed      int
+	acknowledge  int
+	starting     int
+	started      int
+	stopAfterAck bool
 }
 
 func (c *workerControl) ListAssignments(ctx context.Context, _ string) ([]AssignmentEnvelope, error) {
@@ -43,6 +48,35 @@ func (c *workerControl) AcknowledgeAssignment(context.Context, string, string, i
 	}
 	if len(c.items) != 0 {
 		c.items[0].Assignment.State = state.AssignmentAcknowledged
+		if c.stopAfterAck {
+			now := time.Now().UTC()
+			c.items[0].Assignment.StopRequestedAt = &now
+		}
+	}
+	return nil
+}
+func (c *workerControl) MarkAssignmentStarting(context.Context, string, string, int64) error {
+	c.order = append(c.order, "starting")
+	c.starting++
+	if c.startingErr != nil {
+		return c.startingErr
+	}
+	if len(c.items) != 0 && c.items[0].Assignment.StopRequestedAt != nil {
+		return state.ErrConflict
+	}
+	if len(c.items) != 0 {
+		c.items[0].Assignment.State = state.AssignmentStarting
+	}
+	return nil
+}
+func (c *workerControl) MarkAssignmentStarted(context.Context, string, string, int64) error {
+	c.order = append(c.order, "started")
+	c.started++
+	if c.startedErr != nil {
+		return c.startedErr
+	}
+	if len(c.items) != 0 {
+		c.items[0].Assignment.State = state.AssignmentRunning
 	}
 	return nil
 }
@@ -151,7 +185,7 @@ func TestAssignmentWorkerPreparesThenAcknowledgesThenStartsOwnedProcess(t *testi
 	if err := worker.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(runtime.order, []string{"prepare", "start"}) || !reflect.DeepEqual(control.order, []string{"ack"}) {
+	if !reflect.DeepEqual(runtime.order, []string{"prepare", "start"}) || !reflect.DeepEqual(control.order, []string{"ack", "starting", "started"}) {
 		t.Fatalf("runtime order=%v control order=%v", runtime.order, control.order)
 	}
 	if runtime.prepareSpec.Digest == "" || runtime.prepareSpec.Artifact == "/ignored" || runtime.owner.AssignmentID != assignment.ID || runtime.owner.FencingEpoch != assignment.FencingEpoch {
@@ -162,6 +196,36 @@ func TestAssignmentWorkerPreparesThenAcknowledgesThenStartsOwnedProcess(t *testi
 	}
 	if len(runtime.order) != 2 || control.acknowledge != 1 {
 		t.Fatalf("duplicate launch after poll: runtime=%v ACKs=%d", runtime.order, control.acknowledge)
+	}
+}
+
+func TestAssignmentWorkerRetriesRunningConfirmationWithoutDuplicateLaunch(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	control.startedErr = errors.New("control plane unavailable")
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected running confirmation failure")
+	}
+	key := assignmentKey(assignment.ID, assignment.FencingEpoch)
+	if runtime.startCalls() != 1 || worker.processes[key] == nil || worker.processes[key].handle.ID == "" {
+		t.Fatalf("process handle was not retained after confirmation failure: starts=%d processes=%#v", runtime.startCalls(), worker.processes)
+	}
+	control.startedErr = nil
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.startCalls() != 1 || control.started != 2 || control.items[0].Assignment.State != state.AssignmentRunning {
+		t.Fatalf("running confirmation retry relaunched or failed: starts=%d confirmations=%d state=%s", runtime.startCalls(), control.started, control.items[0].Assignment.State)
+	}
+}
+
+func TestAssignmentWorkerDoesNotLaunchAfterStopWinsBeforeStartClaim(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	control.stopAfterAck = true
+	if err := worker.Reconcile(context.Background()); err == nil {
+		t.Fatal("reconcile should report the rejected launch claim")
+	}
+	if runtime.startCalls() != 0 || control.starting != 1 || control.started != 0 || control.stopped != 1 {
+		t.Fatalf("accepted stop did not fence start: starts=%d starting=%d started=%d stopped=%d", runtime.startCalls(), control.starting, control.started, control.stopped)
 	}
 }
 
@@ -395,6 +459,37 @@ func TestAssignmentWorkerResumesAcknowledgedAssignmentWithoutLaunchIntent(t *tes
 	}
 	if runtime.startCalls() != 1 || control.acknowledge != 0 || runtime.owner.AssignmentID != assignment.ID || runtime.owner.FencingEpoch != assignment.FencingEpoch {
 		t.Fatalf("acknowledged assignment did not resume under its existing epoch: starts=%d ACKs=%d owner=%#v", runtime.startCalls(), control.acknowledge, runtime.owner)
+	}
+}
+
+func TestAssignmentWorkerRecoversStartingProcessAndRecordsRunning(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentStarting
+	runtime.status = native.ProcessStatus{State: native.ProcessRunning}
+	runtime.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica, AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch},
+		Handle: native.Handle{ID: "recovered-handle"}, Status: runtime.status,
+	}}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.startCalls() != 0 || control.started != 1 || control.items[0].Assignment.State != state.AssignmentRunning {
+		t.Fatalf("recovery failed to finish running transition: starts=%d confirmations=%d state=%s", runtime.startCalls(), control.started, control.items[0].Assignment.State)
+	}
+}
+
+func TestAssignmentWorkerDoesNotRelaunchRunningAssignmentWithoutRecoveredIdentity(t *testing.T) {
+	worker, control, runtime, _ := workerFixture(t)
+	control.items[0].Assignment.State = state.AssignmentRunning
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key := assignmentKey(control.items[0].Assignment.ID, control.items[0].Assignment.FencingEpoch)
+	if runtime.startCalls() != 0 || control.acknowledge != 0 || len(worker.blocked) != 1 {
+		t.Fatalf("running assignment without recovered identity was relaunched: starts=%d ACKs=%d blocked=%v", runtime.startCalls(), control.acknowledge, worker.blocked)
+	}
+	if _, ok := worker.blocked[key]; !ok {
+		t.Fatalf("ambiguous running identity was not blocked: %#v", worker.blocked)
 	}
 }
 

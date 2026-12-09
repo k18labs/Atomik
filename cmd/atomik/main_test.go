@@ -383,8 +383,8 @@ func TestBackupCommandsCreateAndRestoreCompleteDataDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.SchemaVersion != 8 {
-		t.Fatalf("restored schema version=%d, want 8", info.SchemaVersion)
+	if info.SchemaVersion != 9 {
+		t.Fatalf("restored schema version=%d, want 9", info.SchemaVersion)
 	}
 }
 

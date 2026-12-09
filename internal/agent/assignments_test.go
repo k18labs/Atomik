@@ -20,14 +20,14 @@ import (
 )
 
 type assignmentRecorder struct {
-	node                                                                      state.NodeRecord
-	atom                                                                      domain.Atom
-	assignments                                                               []state.AssignmentRecord
-	getNodeCalls, getAtomCalls, listCalls, ackCalls, renewCalls, stoppedCalls int
-	nodeID, fingerprint, assignmentID                                         string
-	epoch                                                                     int64
-	renewFor                                                                  time.Duration
-	err, getErr, getAtomErr                                                   error
+	node                                                                                                   state.NodeRecord
+	atom                                                                                                   domain.Atom
+	assignments                                                                                            []state.AssignmentRecord
+	getNodeCalls, getAtomCalls, listCalls, ackCalls, startingCalls, startedCalls, renewCalls, stoppedCalls int
+	nodeID, fingerprint, assignmentID                                                                      string
+	epoch                                                                                                  int64
+	renewFor                                                                                               time.Duration
+	err, getErr, getAtomErr                                                                                error
 }
 
 func (s *assignmentRecorder) RecordNodeHeartbeat(context.Context, string, string, state.NodeHeartbeat) (state.EnrolledNode, error) {
@@ -70,6 +70,16 @@ func (s *assignmentRecorder) ListAssignmentsForNode(_ context.Context, id string
 }
 func (s *assignmentRecorder) AcknowledgeAssignment(_ context.Context, id, nodeID, fingerprint string, epoch int64) (state.AssignmentRecord, error) {
 	s.ackCalls++
+	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
+	return state.AssignmentRecord{}, s.err
+}
+func (s *assignmentRecorder) MarkAssignmentStarting(_ context.Context, id, nodeID, fingerprint string, epoch int64) (state.AssignmentRecord, error) {
+	s.startingCalls++
+	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
+	return state.AssignmentRecord{}, s.err
+}
+func (s *assignmentRecorder) MarkAssignmentStarted(_ context.Context, id, nodeID, fingerprint string, epoch int64) (state.AssignmentRecord, error) {
+	s.startedCalls++
 	s.assignmentID, s.nodeID, s.fingerprint, s.epoch = id, nodeID, fingerprint, epoch
 	return state.AssignmentRecord{}, s.err
 }
@@ -204,9 +214,9 @@ func TestAssignmentListIsPaginatedAndSharesSpecsPerGeneration(t *testing.T) {
 func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {
 	cert := certificate(t)
 	for _, tc := range []struct {
-		action              string
-		ack, renew, stopped int
-	}{{"ack", 1, 0, 0}, {"lease-renewal", 0, 1, 0}, {"stopped", 0, 0, 1}} {
+		action                                 string
+		ack, renew, stopped, starting, started int
+	}{{"ack", 1, 0, 0, 0, 0}, {"starting", 0, 0, 0, 1, 0}, {"started", 0, 0, 0, 0, 1}, {"lease-renewal", 0, 1, 0, 0, 0}, {"stopped", 0, 0, 1, 0, 0}} {
 		t.Run(tc.action, func(t *testing.T) {
 			store := assignmentStoreFor(cert)
 			rr := httptest.NewRecorder()
@@ -214,8 +224,8 @@ func TestAssignmentTransitionsUseTLSIdentityAndFixedRenewal(t *testing.T) {
 			if rr.Code != http.StatusNoContent {
 				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 			}
-			if store.ackCalls != tc.ack || store.renewCalls != tc.renew || store.stoppedCalls != tc.stopped {
-				t.Fatalf("ack=%d renew=%d stopped=%d", store.ackCalls, store.renewCalls, store.stoppedCalls)
+			if store.ackCalls != tc.ack || store.renewCalls != tc.renew || store.stoppedCalls != tc.stopped || store.startingCalls != tc.starting || store.startedCalls != tc.started {
+				t.Fatalf("ack=%d renew=%d stopped=%d starting=%d started=%d", store.ackCalls, store.renewCalls, store.stoppedCalls, store.startingCalls, store.startedCalls)
 			}
 			sum := sha256.Sum256(cert.Raw)
 			if store.nodeID != "node-a" || store.fingerprint != hex.EncodeToString(sum[:]) || store.assignmentID != "assignment-a" || store.epoch != 4 {
@@ -275,7 +285,7 @@ func TestAssignmentRejectsBadPathQueryAndBody(t *testing.T) {
 			if rr.Code < 400 || rr.Code >= 500 {
 				t.Fatalf("status=%d want 4xx", rr.Code)
 			}
-			if store.ackCalls+store.renewCalls+store.stoppedCalls+store.listCalls != 0 {
+			if store.ackCalls+store.renewCalls+store.stoppedCalls+store.startingCalls+store.startedCalls+store.listCalls != 0 {
 				t.Fatal("store transition/list called for invalid request")
 			}
 		})
@@ -324,12 +334,18 @@ func TestAssignmentClientMethodsUseExpectedRoutes(t *testing.T) {
 	if items, err := client.ListAssignments(ctx, "node-a"); err != nil || items == nil {
 		t.Fatalf("list items=%v err=%v", items, err)
 	}
-	for _, call := range []func() error{func() error { return client.AcknowledgeAssignment(ctx, "node-a", "assignment-a", 4) }, func() error { return client.RenewAssignmentLease(ctx, "node-a", "assignment-a", 4) }, func() error { return client.MarkAssignmentStopped(ctx, "node-a", "assignment-a", 4) }} {
+	for _, call := range []func() error{
+		func() error { return client.AcknowledgeAssignment(ctx, "node-a", "assignment-a", 4) },
+		func() error { return client.MarkAssignmentStarting(ctx, "node-a", "assignment-a", 4) },
+		func() error { return client.MarkAssignmentStarted(ctx, "node-a", "assignment-a", 4) },
+		func() error { return client.RenewAssignmentLease(ctx, "node-a", "assignment-a", 4) },
+		func() error { return client.MarkAssignmentStopped(ctx, "node-a", "assignment-a", 4) },
+	} {
 		if err := call(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(requests) != 4 {
+	if len(requests) != 6 {
 		t.Fatalf("requests=%v", requests)
 	}
 	for _, req := range requests {

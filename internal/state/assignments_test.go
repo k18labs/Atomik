@@ -179,6 +179,127 @@ func TestCreateAssignmentSetIsAtomicAndChecksDesiredGeneration(t *testing.T) {
 	}
 }
 
+func TestAssignmentStartClaimSerializesStopAndLaunch(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	assignmentNode(t, store, "node-a", 1000, 1<<30, 100)
+
+	beforeStartSpec := assignmentSpec(1, 100, 1024, 1)
+	beforeStartSpec.Spec.Name, beforeStartSpec.Metadata.Name = "before-start", "before-start"
+	beforeStart, err := store.CreateAtom(ctx, beforeStartSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.CreateAssignmentSet(ctx, "scheduler-1", beforeStart.Metadata.ID, beforeStart.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment := first[0]
+	if _, err := store.AcknowledgeAssignment(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch); err != nil {
+		t.Fatalf("stop before start claim: %v", err)
+	}
+	if _, err := store.MarkAssignmentStarting(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("start claim after accepted stop = %v, want conflict", err)
+	}
+
+	whileStartingSpec := assignmentSpec(1, 100, 1024, 1)
+	whileStartingSpec.Spec.Name, whileStartingSpec.Metadata.Name = "while-starting", "while-starting"
+	whileStarting, err := store.CreateAtom(ctx, whileStartingSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.CreateAssignmentSet(ctx, "scheduler-1", whileStarting.Metadata.ID, whileStarting.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment = second[0]
+	if _, err := store.AcknowledgeAssignment(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	starting, err := store.MarkAssignmentStarting(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch)
+	if err != nil || starting.State != AssignmentStarting {
+		t.Fatalf("claim start = %#v, err=%v", starting, err)
+	}
+	if _, err := store.MarkAssignmentStarting(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatalf("idempotent start claim: %v", err)
+	}
+	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stop during launch claim = %v, want retryable conflict", err)
+	}
+	running, err := store.MarkAssignmentStarted(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch)
+	if err != nil || running.State != AssignmentRunning {
+		t.Fatalf("mark started = %#v, err=%v", running, err)
+	}
+	if _, err := store.MarkAssignmentStarted(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatalf("idempotent running transition: %v", err)
+	}
+	if _, err := store.RenewAssignmentLease(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch, 2*time.Minute); err != nil {
+		t.Fatalf("renew running assignment lease: %v", err)
+	}
+	if _, err := store.RequestAssignmentStop(ctx, "operator-1", assignment.ID, assignment.FencingEpoch); err != nil {
+		t.Fatalf("stop after running: %v", err)
+	}
+	if _, err := store.MarkAssignmentStopped(ctx, assignment.ID, "node-a", testFingerprint, assignment.FencingEpoch); err != nil {
+		t.Fatalf("confirmed stop: %v", err)
+	}
+	events, err := store.ListAssignmentEvents(ctx, assignment.ID, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"proposed", "acknowledged", "starting", "running", "lease_renewed", "stop_requested", "stopped"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %#v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i].Event != want[i] {
+			t.Fatalf("event[%d] = %q, want %q", i, events[i].Event, want[i])
+		}
+	}
+}
+
+func TestSchemaV9MigrationPreservesAssignmentsAndHistory(t *testing.T) {
+	ctx := context.Background()
+	store, path := openTestStore(t)
+	assignmentNode(t, store, "node-a", 1000, 1<<30, 100)
+	atom, err := store.CreateAtom(ctx, assignmentSpec(1, 100, 1024, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := store.CreateAssignmentSet(ctx, "scheduler-1", atom.Metadata.ID, atom.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE schema_migrations SET version=8 WHERE version=9`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatalf("open schema v8 database: %v", err)
+	}
+	defer migrated.Close()
+	item, err := migrated.GetAssignment(ctx, created[0].ID)
+	if err != nil || item.State != AssignmentProposed || item.NodeID != "node-a" {
+		t.Fatalf("assignment after migration=%#v err=%v", item, err)
+	}
+	events, err := migrated.ListAssignmentEvents(ctx, item.ID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].Event != "proposed" {
+		t.Fatalf("assignment history after migration=%#v err=%v", events, err)
+	}
+	if _, err := migrated.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrated.MarkAssignmentStarting(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch); err != nil {
+		t.Fatalf("new assignment state after migration: %v", err)
+	}
+}
+
 func TestAssignmentCapacityReservationsAreSerialized(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestStore(t)

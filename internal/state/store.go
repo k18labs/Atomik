@@ -25,7 +25,7 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 8
+const schemaVersion = 9
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
@@ -321,6 +321,58 @@ func (s *Store) migrate(ctx context.Context) error {
 			} {
 				if _, err := tx.ExecContext(ctx, q); err != nil {
 					return fmt.Errorf("migrate assignment stop request audit schema: %w", err)
+				}
+			}
+		}
+		if current < 9 {
+			for _, q := range []string{
+				`DROP TRIGGER IF EXISTS assignment_events_no_update`,
+				`DROP TRIGGER IF EXISTS assignment_events_no_delete`,
+				`DROP INDEX IF EXISTS assignment_events_sequence`,
+				`DROP INDEX IF EXISTS assignments_one_unresolved_replica`,
+				`DROP INDEX IF EXISTS assignments_node_state`,
+				`DROP INDEX IF EXISTS assignments_atom_replica_epoch`,
+				`ALTER TABLE assignment_events RENAME TO assignment_events_v8`,
+				`ALTER TABLE assignments RENAME TO assignments_v8`,
+				`CREATE TABLE assignments (
+					id TEXT PRIMARY KEY,
+					atom_id TEXT NOT NULL REFERENCES atoms(id) ON DELETE RESTRICT,
+					replica_index INTEGER NOT NULL CHECK (replica_index >= 0),
+					fencing_epoch INTEGER NOT NULL CHECK (fencing_epoch > 0),
+					generation INTEGER NOT NULL CHECK (generation > 0),
+					target_node_id TEXT NOT NULL REFERENCES enrolled_nodes(id) ON DELETE RESTRICT,
+					reserved_cpu_milli INTEGER NOT NULL CHECK (reserved_cpu_milli >= 0),
+					reserved_memory_bytes INTEGER NOT NULL CHECK (reserved_memory_bytes >= 0),
+					reserved_pids INTEGER NOT NULL CHECK (reserved_pids >= 0),
+					state TEXT NOT NULL CHECK (state IN ('proposed','acknowledged','starting','running','unknown','stopped')),
+					stop_requested_at TEXT NOT NULL DEFAULT '',
+					lease_expires_at TEXT NOT NULL,
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL,
+					UNIQUE(atom_id, replica_index, fencing_epoch)
+				)`,
+				`INSERT INTO assignments(id,atom_id,replica_index,fencing_epoch,generation,target_node_id,reserved_cpu_milli,reserved_memory_bytes,reserved_pids,state,stop_requested_at,lease_expires_at,created_at,updated_at) SELECT id,atom_id,replica_index,fencing_epoch,generation,target_node_id,reserved_cpu_milli,reserved_memory_bytes,reserved_pids,state,stop_requested_at,lease_expires_at,created_at,updated_at FROM assignments_v8`,
+				`CREATE TABLE assignment_events (
+					sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+					id TEXT NOT NULL UNIQUE,
+					assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE RESTRICT,
+					occurred_at TEXT NOT NULL,
+					actor_id TEXT NOT NULL CHECK (length(actor_id) BETWEEN 1 AND 160),
+					event TEXT NOT NULL CHECK (event IN ('proposed','acknowledged','starting','running','lease_renewed','unknown','stopped','cancelled','stop_requested')),
+					lease_expires_at TEXT NOT NULL DEFAULT ''
+				)`,
+				`INSERT INTO assignment_events(sequence,id,assignment_id,occurred_at,actor_id,event,lease_expires_at) SELECT sequence,id,assignment_id,occurred_at,actor_id,event,lease_expires_at FROM assignment_events_v8`,
+				`DROP TABLE assignment_events_v8`,
+				`DROP TABLE assignments_v8`,
+				`CREATE UNIQUE INDEX assignments_one_unresolved_replica ON assignments(atom_id,replica_index) WHERE state != 'stopped'`,
+				`CREATE INDEX assignments_node_state ON assignments(target_node_id,state)`,
+				`CREATE INDEX assignments_atom_replica_epoch ON assignments(atom_id,replica_index,fencing_epoch DESC)`,
+				`CREATE INDEX assignment_events_sequence ON assignment_events(sequence DESC)`,
+				`CREATE TRIGGER assignment_events_no_update BEFORE UPDATE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+				`CREATE TRIGGER assignment_events_no_delete BEFORE DELETE ON assignment_events BEGIN SELECT RAISE(ABORT, 'assignment events are append-only'); END`,
+			} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return fmt.Errorf("migrate assignment launch state schema: %w", err)
 				}
 			}
 		}
