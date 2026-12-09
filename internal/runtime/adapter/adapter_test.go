@@ -296,3 +296,17 @@ func TestAdapterReportsOnlyConfiguredRuntimes(t *testing.T) {
 		t.Fatal("configured WASM adapter was not reported available")
 	}
 }
+
+func TestAdapterTreatsTypedNilOCIRuntimeAsUnavailable(t *testing.T) {
+	var ociRuntime *oci.Runtime
+	runtime, err := New(&nativeRecorder{}, ociRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.Available(domain.RuntimeOCI) {
+		t.Fatal("typed nil OCI runtime was reported as available")
+	}
+	if _, err := runtime.Recover(context.Background()); err != nil {
+		t.Fatalf("recover with no OCI runtime: %v", err)
+	}
+}

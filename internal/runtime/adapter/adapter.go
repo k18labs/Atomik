@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -152,10 +153,32 @@ func New(nativeRuntime NativeRuntime, ociRuntime OCIRuntime, wasmRuntimes ...WAS
 	if len(wasmRuntimes) == 1 {
 		wasmRuntime = wasmRuntimes[0]
 	}
+	if isNilAdapter(nativeRuntime) {
+		nativeRuntime = nil
+	}
+	if isNilAdapter(ociRuntime) {
+		ociRuntime = nil
+	}
+	if isNilAdapter(wasmRuntime) {
+		wasmRuntime = nil
+	}
 	if nativeRuntime == nil && ociRuntime == nil && wasmRuntime == nil {
 		return nil, errors.New("at least one runtime adapter is required")
 	}
 	return &Runtime{native: nativeRuntime, oci: ociRuntime, wasm: wasmRuntime}, nil
+}
+
+func isNilAdapter(adapter any) bool {
+	if adapter == nil {
+		return true
+	}
+	value := reflect.ValueOf(adapter)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
 }
 
 // Available reports whether this adapter has a concrete implementation for a

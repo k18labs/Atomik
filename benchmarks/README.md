@@ -98,6 +98,14 @@ VM and include durable recovery-record writes in startup. They do not measure
 peak RSS, idle Atomik memory, CPU, concurrency, recovery, or production capacity.
 The broader performance targets in DESIGN.md §20 remain unmeasured.
 
+An idle standalone daemon built from the working tree after commit `298f739`
+was started in a Go 1.27.4 Linux AMD64 container under Docker Desktop on the
+same development host. After startup, two process snapshots 15 seconds apart
+reported 23,004 KiB and 23,208 KiB RSS, with 0.0% CPU in both snapshots. This
+is a short idle observation, not a CPU average or peak-memory measurement; it
+does not cover concurrent workloads, sustained operation, or a representative
+production host.
+
 Five 100-sample ARM64 lifecycle reports from commit `b3a39a1` are recorded as
 `linux-arm64-docker-emulated-b3a39a1d8336c6a7e13abf69c193feddb1c0dd9c-native-lifecycle-run1.json`
 through the corresponding `run5.json`. They ran
