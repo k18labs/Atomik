@@ -30,6 +30,7 @@ import (
 	"github.com/k18labs/atomik/internal/runtime/native"
 	"github.com/k18labs/atomik/internal/runtime/oci"
 	"github.com/k18labs/atomik/internal/runtime/wasm"
+	"github.com/k18labs/atomik/internal/sealverify"
 	"github.com/k18labs/atomik/internal/secrets"
 	"github.com/k18labs/atomik/internal/state"
 )
@@ -70,6 +71,7 @@ func run(args []string) error {
 		return err
 	}
 	dataDir := flags.String("data-dir", dataDirDefault, "private directory for local state and credentials")
+	signatureTrustDir := flags.String("signature-trust-dir", "", "operator-managed directory of trusted OpenSSH Ed25519 .pub keys for Seal signatures")
 	ociEngine := flags.String("oci-engine", "", "enable OCI workloads using this Docker or Podman CLI executable")
 	listen := flags.String("listen", "127.0.0.1:7681", "local management API address (loopback only)")
 	agentListen := flags.String("agent-listen", "", "optional mTLS agent heartbeat listener address")
@@ -131,6 +133,16 @@ func run(args []string) error {
 		return err
 	}
 	defer store.Close()
+	var signatureVerifier *sealverify.Verifier
+	if strings.TrimSpace(*signatureTrustDir) != "" {
+		signatureVerifier, err = sealverify.LoadTrustDirectory(*signatureTrustDir)
+		if err != nil {
+			return fmt.Errorf("load artifact signature trust keys: %w", err)
+		}
+		if !signatureVerifier.Available() {
+			slog.Warn("artifact signature verification is configured without trusted keys")
+		}
+	}
 
 	var agentListener net.Listener
 	var agentServer *http.Server
@@ -158,9 +170,16 @@ func run(args []string) error {
 		native.WithLogStore(logStore),
 		native.WithCgroupRoot(os.Getenv("ATOMIK_CGROUP_ROOT")),
 		native.WithRecoveryFile(filepath.Join(*dataDir, "processes.json")),
+		native.WithArtifactSignatureVerifier(signatureVerifier),
 	)
 	var ociRuntime *oci.Runtime
 	capabilities := admission.NativeCapabilities()
+	if signatureVerifier != nil && signatureVerifier.Available() {
+		capabilities.ArtifactSignatureVerifier = true
+		nativeCaps := capabilities.Runtimes[domain.RuntimeNative]
+		nativeCaps.VerifySignatures = true
+		capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeNative, nativeCaps)
+	}
 	if *ociEngine != "" {
 		ociRuntime, err = oci.NewWithEngineAndRecoveryFile(*ociEngine, filepath.Join(*dataDir, "containers.json"))
 		if err != nil {
@@ -183,11 +202,16 @@ func run(args []string) error {
 			HealthChecks: map[string]bool{"process": true},
 		})
 	}
-	wasmRuntime, err := wasm.New()
+	wasmRuntime, err := wasm.New(wasm.WithArtifactSignatureVerifier(signatureVerifier))
 	if err != nil {
 		return errors.Join(fmt.Errorf("initialize WASI runtime: %w", err), nativeRuntime.Close(), closeOCIRuntime(ociRuntime), logStore.Close())
 	}
-	capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeWASM, admission.WASMRuntimeCapabilities())
+	wasmCaps := admission.WASMRuntimeCapabilities()
+	if signatureVerifier != nil && signatureVerifier.Available() {
+		wasmCaps.VerifySignatures = true
+		capabilities.ArtifactSignatureVerifier = true
+	}
+	capabilities = admission.WithRuntimeCapabilities(capabilities, domain.RuntimeWASM, wasmCaps)
 	executionRuntime, err := adapter.New(nativeRuntime, ociRuntime, wasmRuntime)
 	if err != nil {
 		return errors.Join(err, nativeRuntime.Close(), closeOCIRuntime(ociRuntime), wasmRuntime.Close(), logStore.Close())

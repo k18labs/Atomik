@@ -279,18 +279,21 @@ func (s *Server) dispatchV1(w http.ResponseWriter, r *http.Request) {
 			"runtimes": map[string]any{
 				"native": map[string]any{
 					"available": true, "isolation": "trusted-host-process", "sandbox": false,
+					"verify_signatures":   nativeCaps.VerifySignatures,
 					"health_checks":       nativeCaps.HealthChecks,
 					"enforces_cpu_limits": nativeCaps.EnforcesCPU, "enforces_memory_limits": nativeCaps.EnforcesMemory,
 					"enforces_pid_limits": nativeCaps.EnforcesPIDs,
 				},
 				"oci": map[string]any{
 					"available": ociCaps.Available, "isolation_classes": ociCaps.IsolationClasses,
+					"verify_signatures":   false,
 					"health_checks":       ociCaps.HealthChecks,
 					"enforces_cpu_limits": ociCaps.EnforcesCPU, "enforces_memory_limits": ociCaps.EnforcesMemory,
 					"enforces_pid_limits": ociCaps.EnforcesPIDs,
 				},
 				"wasm": map[string]any{
 					"available": wasmCaps.Available, "isolation_classes": wasmCaps.IsolationClasses,
+					"verify_signatures":   wasmCaps.VerifySignatures,
 					"health_checks":       wasmCaps.HealthChecks,
 					"enforces_cpu_limits": wasmCaps.EnforcesCPU, "enforces_memory_limits": wasmCaps.EnforcesMemory,
 					"enforces_pid_limits": wasmCaps.EnforcesPIDs,

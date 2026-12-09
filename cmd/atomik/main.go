@@ -459,7 +459,15 @@ func (c *cli) validateCommand(args []string, plan bool) error {
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: atomik %s <manifest.toml>", command)
 	}
-	result, err := config.LoadFileWithCapabilities(fs.Arg(0), manifestCapabilities(*ociEnabled))
+	capabilities := manifestCapabilities(*ociEnabled)
+	if c.token != "" {
+		serverCapabilities, err := c.serverManifestCapabilities(*ociEnabled)
+		if err != nil {
+			return fmt.Errorf("read daemon workload capabilities: %w", err)
+		}
+		capabilities = serverCapabilities
+	}
+	result, err := config.LoadFileWithCapabilities(fs.Arg(0), capabilities)
 	if err != nil {
 		return err
 	}
@@ -517,6 +525,37 @@ func manifestCapabilities(ociEnabled bool) admission.Capabilities {
 	})
 }
 
+func (c *cli) serverManifestCapabilities(ociEnabled bool) (admission.Capabilities, error) {
+	data, err := c.request(context.Background(), http.MethodGet, "/v1/capabilities", nil, true)
+	if err != nil {
+		return admission.Capabilities{}, err
+	}
+	var response struct {
+		Features map[string]bool `json:"features"`
+		Runtimes map[string]struct {
+			VerifySignatures bool `json:"verify_signatures"`
+		} `json:"runtimes"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return admission.Capabilities{}, fmt.Errorf("decode daemon capabilities: %w", err)
+	}
+	capabilities := manifestCapabilities(ociEnabled)
+	for name, kind := range map[string]domain.RuntimeKind{
+		"native": domain.RuntimeNative,
+		"oci":    domain.RuntimeOCI,
+		"wasm":   domain.RuntimeWASM,
+	} {
+		runtimeCaps, ok := capabilities.Runtimes[kind]
+		if !ok {
+			continue
+		}
+		runtimeCaps.VerifySignatures = response.Runtimes[name].VerifySignatures
+		capabilities.Runtimes[kind] = runtimeCaps
+	}
+	capabilities.ArtifactSignatureVerifier = response.Features["signature_verification"]
+	return capabilities, nil
+}
+
 func (c *cli) deployCommand(args []string) error {
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -530,7 +569,11 @@ func (c *cli) deployCommand(args []string) error {
 	if err := c.requireToken(); err != nil {
 		return err
 	}
-	result, err := config.LoadFileWithCapabilities(fs.Arg(0), manifestCapabilities(*ociEnabled))
+	capabilities, err := c.serverManifestCapabilities(*ociEnabled)
+	if err != nil {
+		return fmt.Errorf("read daemon workload capabilities: %w", err)
+	}
+	result, err := config.LoadFileWithCapabilities(fs.Arg(0), capabilities)
 	if err != nil {
 		return err
 	}

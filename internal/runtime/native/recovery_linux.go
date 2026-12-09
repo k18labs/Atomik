@@ -30,6 +30,21 @@ func executableIdentity(path string) (uint64, uint64, error) {
 	return uint64(stat.Dev), stat.Ino, nil
 }
 
+func executableFileIdentity(file *os.File) (uint64, uint64, error) {
+	if file == nil {
+		return 0, 0, errors.New("open executable file is required")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return 0, 0, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, errors.New("cannot read executable device and inode")
+	}
+	return uint64(stat.Dev), stat.Ino, nil
+}
+
 func readProcStartTicks(pid int) (uint64, error) {
 	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
 	if err != nil {

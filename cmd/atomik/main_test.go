@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,6 +44,21 @@ func TestManifestCapabilitiesIncludeEmbeddedWASMButNotDisabledOCI(t *testing.T) 
 	caps := manifestCapabilities(false)
 	if !caps.Runtimes[domain.RuntimeWASM].Available || caps.Runtimes[domain.RuntimeOCI].Available {
 		t.Fatalf("manifest runtime availability mismatch: wasm=%#v oci=%#v", caps.Runtimes[domain.RuntimeWASM], caps.Runtimes[domain.RuntimeOCI])
+	}
+}
+
+func TestServerManifestCapabilitiesEnableOnlyReportedSignatureVerifiers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"features":{"signature_verification":true},"runtimes":{"native":{"verify_signatures":true},"wasm":{"verify_signatures":true},"oci":{"verify_signatures":false}}}`))
+	}))
+	defer server.Close()
+	client := &cli{endpoint: server.URL, token: "test-token", http: server.Client(), out: io.Discard, errOut: io.Discard}
+	caps, err := client.serverManifestCapabilities(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caps.ArtifactSignatureVerifier || !caps.Runtimes[domain.RuntimeNative].VerifySignatures || !caps.Runtimes[domain.RuntimeWASM].VerifySignatures || caps.Runtimes[domain.RuntimeOCI].Available {
+		t.Fatalf("server signature capabilities were not applied faithfully: %#v", caps)
 	}
 }
 
@@ -228,6 +244,13 @@ func TestPlanReportsReadinessBlockForUnenforcedBonds(t *testing.T) {
 func TestDeployUsesBearerAndDoesNotPrintManifestSecrets(t *testing.T) {
 	const token = "atk_cli-test-token"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/capabilities" {
+			if got := r.Header.Get("Authorization"); got != "Bearer "+token {
+				t.Errorf("capability authorization = %q", got)
+			}
+			_, _ = fmt.Fprint(w, `{"features":{"signature_verification":false},"runtimes":{"native":{"verify_signatures":false},"wasm":{"verify_signatures":false},"oci":{"verify_signatures":false}}}`)
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/deployments" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}

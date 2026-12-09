@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/sealverify"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
@@ -86,10 +87,17 @@ type RecoveredProcess struct {
 }
 
 type Runtime struct {
-	mu       sync.RWMutex
-	identity string
-	guests   map[string]*guest
-	closed   bool
+	mu                sync.RWMutex
+	identity          string
+	guests            map[string]*guest
+	closed            bool
+	signatureVerifier *sealverify.Verifier
+}
+
+type Option func(*Runtime)
+
+func WithArtifactSignatureVerifier(verifier *sealverify.Verifier) Option {
+	return func(r *Runtime) { r.signatureVerifier = verifier }
 }
 
 type guest struct {
@@ -108,12 +116,16 @@ type guest struct {
 	closeOnce sync.Once
 }
 
-func New() (*Runtime, error) {
+func New(options ...Option) (*Runtime, error) {
 	var identity [16]byte
 	if _, err := rand.Read(identity[:]); err != nil {
 		return nil, fmt.Errorf("generate WASI runtime identity: %w", err)
 	}
-	return &Runtime{identity: hex.EncodeToString(identity[:]), guests: make(map[string]*guest)}, nil
+	runtime := &Runtime{identity: hex.EncodeToString(identity[:]), guests: make(map[string]*guest)}
+	for _, option := range options {
+		option(runtime)
+	}
+	return runtime, nil
 }
 
 func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, error) {
@@ -132,7 +144,10 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if spec.Artifact == "" || len(spec.Artifact) > 4096 || strings.ContainsRune(spec.Artifact, '\x00') {
 		return Prepared{}, errors.New("WASI artifact path is required and must be shorter than 4096 bytes")
 	}
-	if spec.Security.VerifySignature || spec.Security.Privileged || spec.Security.MemoryRequired || spec.Security.NetworkRequired || spec.Security.Isolation == domain.IsolationRestricted || spec.Security.Isolation == domain.IsolationStrong {
+	if spec.Security.VerifySignature && (r.signatureVerifier == nil || !r.signatureVerifier.Available()) {
+		return Prepared{}, fmt.Errorf("WASI runtime has no operator-configured Seal trust keys: %w", ErrUnsupportedPolicy)
+	}
+	if spec.Security.Privileged || spec.Security.MemoryRequired || spec.Security.NetworkRequired || spec.Security.Isolation == domain.IsolationRestricted || spec.Security.Isolation == domain.IsolationStrong {
 		return Prepared{}, fmt.Errorf("WASI runtime cannot enforce the requested security contract: %w", ErrUnsupportedPolicy)
 	}
 	if spec.Security.Isolation != "" && spec.Security.Isolation != domain.IsolationTrusted {
@@ -169,6 +184,11 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	sum := sha256.Sum256(module)
 	if actual := "sha256:" + hex.EncodeToString(sum[:]); actual != spec.Digest {
 		return Prepared{}, fmt.Errorf("WASI artifact digest mismatch: expected %s, got %s", spec.Digest, actual)
+	}
+	if spec.Security.VerifySignature {
+		if _, err := r.signatureVerifier.VerifyFile(ctx, spec.Artifact, spec.Security.SignaturePath, spec.Digest); err != nil {
+			return Prepared{}, fmt.Errorf("verify required WASI artifact signature: %w", err)
+		}
 	}
 	maxPages := uint32(spec.Resources.Limits.MemoryBytes / wasmPageBytes)
 	if maxPages > maxMemoryPages {
@@ -242,6 +262,14 @@ func (r *Runtime) start(ctx context.Context, prepared Prepared, owner WorkloadId
 	}
 	if prepared.used == nil || !prepared.used.CompareAndSwap(false, true) {
 		return Handle{}, errors.New("prepared WASI module can be started only once")
+	}
+	if prepared.spec.Security.VerifySignature {
+		if r.signatureVerifier == nil || !r.signatureVerifier.Available() {
+			return Handle{}, fmt.Errorf("required WASI signature verifier is unavailable: %w", ErrUnsupportedPolicy)
+		}
+		if _, err := r.signatureVerifier.VerifyFile(ctx, prepared.spec.Artifact, prepared.spec.Security.SignaturePath, prepared.spec.Digest); err != nil {
+			return Handle{}, fmt.Errorf("recheck required WASI artifact signature before start: %w", err)
+		}
 	}
 	r.mu.Lock()
 	if r.closed {

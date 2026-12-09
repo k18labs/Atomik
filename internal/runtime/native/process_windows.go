@@ -14,6 +14,12 @@ func configureCommand(*exec.Cmd) {}
 
 func configureCgroupCommand(*exec.Cmd, int) {}
 
+func configurePinnedExecutable(*exec.Cmd, *os.File, string) error {
+	return fmt.Errorf("pinned signature-verified executable launch requires Linux procfs: %w", ErrUnsupportedPolicy)
+}
+
+func signatureLaunchSupported() bool { return false }
+
 func CgroupResourceLimitsAvailable(string) bool { return false }
 
 func signalProcess(cmd *exec.Cmd) error {

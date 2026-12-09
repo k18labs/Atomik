@@ -28,6 +28,25 @@ func configureCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// configurePinnedExecutable passes an already verified open file to the
+// child and executes that descriptor through procfs, avoiding a second path
+// lookup that could select replaced bytes.
+func configurePinnedExecutable(cmd *exec.Cmd, file *os.File, originalPath string) error {
+	if cmd == nil || file == nil || originalPath == "" {
+		return errors.New("pinned executable inputs are incomplete")
+	}
+	cmd.Path = "/proc/self/fd/3"
+	if len(cmd.Args) == 0 {
+		cmd.Args = []string{originalPath}
+	} else {
+		cmd.Args[0] = originalPath
+	}
+	cmd.ExtraFiles = append(cmd.ExtraFiles, file)
+	return nil
+}
+
+func signatureLaunchSupported() bool { return true }
+
 // configureCgroupCommand puts the process into its cgroup in clone3, before
 // execve. A negative fd means that no hard resource limit was requested.
 func configureCgroupCommand(cmd *exec.Cmd, fd int) {

@@ -63,6 +63,7 @@ type resourceLimitManifest struct {
 type securityManifest struct {
 	Isolation        string                  `toml:"isolation"`
 	VerifySignature  bool                    `toml:"verify_signature"`
+	SignaturePath    string                  `toml:"signature_path"`
 	Privileged       bool                    `toml:"privileged"`
 	AllowedProviders []string                `toml:"allowed_providers"`
 	Memory           *memorySecurityManifest `toml:"memory"`
@@ -176,6 +177,7 @@ func validate(m manifest, capabilities admission.Capabilities) (Result, error) {
 		Security: domain.SecurityContract{
 			Isolation:        domain.IsolationClass(security.Isolation),
 			VerifySignature:  security.VerifySignature,
+			SignaturePath:    security.SignaturePath,
 			Privileged:       security.Privileged,
 			AllowedProviders: append([]string(nil), security.AllowedProviders...),
 		},

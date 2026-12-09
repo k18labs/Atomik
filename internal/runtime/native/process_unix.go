@@ -3,6 +3,8 @@
 package native
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -12,6 +14,12 @@ func configureCommand(cmd *exec.Cmd) {
 }
 
 func configureCgroupCommand(cmd *exec.Cmd, _ int) {}
+
+func configurePinnedExecutable(*exec.Cmd, *os.File, string) error {
+	return errors.New("pinned signature-verified executable launch requires Linux procfs")
+}
+
+func signatureLaunchSupported() bool { return false }
 
 func signalProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {

@@ -2,10 +2,14 @@
 
 package native
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
-func processRecoverySupported() bool                    { return false }
-func executableIdentity(string) (uint64, uint64, error) { return 0, 0, ErrRecoveryUnsupported }
+func processRecoverySupported() bool                          { return false }
+func executableIdentity(string) (uint64, uint64, error)       { return 0, 0, ErrRecoveryUnsupported }
+func executableFileIdentity(*os.File) (uint64, uint64, error) { return 0, 0, ErrRecoveryUnsupported }
 func processStartTicks(int) (uint64, error) {
 	return 0, errors.New("process identity verification is unsupported on this platform")
 }

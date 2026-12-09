@@ -1327,6 +1327,7 @@ func TestCreateRejectsRequiredCapabilitiesWithTypedSafeErrors(t *testing.T) {
 		{"required memory provider", func(s *domain.AtomSpec) { s.Security.MemoryProvider = "memguard"; s.Security.MemoryRequired = true }, "unsupported_capability"},
 		{"required signature verification", func(s *domain.AtomSpec) {
 			s.Security.VerifySignature = true
+			s.Security.SignaturePath = "/operator-controlled/signatures/program.seal"
 			s.Digest = "sha256:" + strings.Repeat("a", 64)
 		}, "unsupported_capability"},
 		{"runtime unavailable", func(s *domain.AtomSpec) { s.Runtime = domain.RuntimeOCI }, "unsupported_runtime"},

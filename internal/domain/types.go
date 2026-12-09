@@ -99,6 +99,7 @@ type PlacementConstraints struct {
 type SecurityContract struct {
 	Isolation        IsolationClass `json:"isolation"`
 	VerifySignature  bool           `json:"verify_signature"`
+	SignaturePath    string         `json:"signature_path,omitempty"`
 	Privileged       bool           `json:"privileged"`
 	MemoryProvider   string         `json:"memory_provider,omitempty"`
 	MemoryProfile    string         `json:"memory_profile,omitempty"`

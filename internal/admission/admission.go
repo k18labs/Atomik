@@ -192,6 +192,12 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	if spec.Security.VerifySignature && spec.Digest == "" {
 		return Result{}, invalid("digest", "is required when signature verification is requested")
 	}
+	if spec.Security.VerifySignature && (strings.TrimSpace(spec.Security.SignaturePath) == "" || len(spec.Security.SignaturePath) > 4096 || strings.ContainsRune(spec.Security.SignaturePath, '\x00')) {
+		return Result{}, invalid("security.signature_path", "must name a detached Seal file signature of at most 4096 bytes")
+	}
+	if !spec.Security.VerifySignature && spec.Security.SignaturePath != "" {
+		return Result{}, invalid("security.signature_path", "requires verify_signature = true")
+	}
 	if spec.Resources.CPUMilli < 1 || spec.Resources.CPUMilli > maxCPURequest {
 		return Result{}, invalid("resources.cpu_millicores", "must be between 1 and %d", maxCPURequest)
 	}

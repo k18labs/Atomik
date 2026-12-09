@@ -123,8 +123,19 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			key := assignmentKey(owner.AssignmentID, owner.FencingEpoch)
 			if process.Unknown != "" || process.Handle.ID == "" {
 				w.blocked[key] = struct{}{}
-				if err := w.recordRecoveryDecision(ctx, owner.AssignmentID, owner.FencingEpoch, state.AgentRecoveryDecisionBlocked, state.AgentRecoveryReasonRuntimeIdentityAmbiguous); err != nil {
+				reason := state.AgentRecoveryReasonRuntimeIdentityAmbiguous
+				if err := w.recordRecoveryDecision(ctx, owner.AssignmentID, owner.FencingEpoch, state.AgentRecoveryDecisionBlocked, reason); err != nil {
 					errs = append(errs, fmt.Errorf("record ambiguous recovered process decision: %w", err))
+				}
+				// Keep a handle we can address in the reconciliation map. An
+				// ambiguous runtime identity must never be adopted, but a usable
+				// handle still lets us stop the process and confirm it exited.
+				if process.Handle.ID != "" {
+					w.processes[key] = &managedAssignment{
+						assignmentID: owner.AssignmentID, fencingEpoch: owner.FencingEpoch,
+						handle: process.Handle, lastRenewal: time.Now().UTC(), recovered: true,
+						recoveryDecision: state.AgentRecoveryDecisionBlocked, recoveryReason: reason,
+					}
 				}
 				continue
 			}

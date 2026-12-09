@@ -23,6 +23,7 @@ import (
 	"github.com/k18labs/atomik/internal/cgroup"
 	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/logstore"
+	"github.com/k18labs/atomik/internal/sealverify"
 )
 
 // Retain a bounded tail for each stream. At the controller's 512-process
@@ -42,6 +43,12 @@ var (
 
 type Option func(*Runtime)
 
+// WithArtifactSignatureVerifier configures verification against the local
+// operator-managed Seal trust bundle.
+func WithArtifactSignatureVerifier(verifier *sealverify.Verifier) Option {
+	return func(r *Runtime) { r.signatureVerifier = verifier }
+}
+
 // WithLogLimit changes the maximum retained bytes for each process stream.
 // Values below one byte are ignored.
 func WithLogLimit(bytes int) Option {
@@ -55,6 +62,7 @@ func WithLogLimit(bytes int) Option {
 type Capabilities struct {
 	Runtime              domain.RuntimeKind `json:"runtime"`
 	TrustModel           string             `json:"trust_model"`
+	VerifySignatures     bool               `json:"verify_signatures"`
 	Sandbox              bool               `json:"sandbox"`
 	EnforcesCPU          bool               `json:"enforces_cpu"`
 	EnforcesMemory       bool               `json:"enforces_memory"`
@@ -113,6 +121,7 @@ type Runtime struct {
 	recovery          map[string]recoveryEntry
 	logStore          *logstore.Store
 	logStoreProtected bool
+	signatureVerifier *sealverify.Verifier
 	closed            bool
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -235,6 +244,7 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 	return Capabilities{
 		Runtime:              domain.RuntimeNative,
 		TrustModel:           "trusted-host-process",
+		VerifySignatures:     signatureLaunchSupported() && r.signatureVerifier != nil && r.signatureVerifier.Available(),
 		Sandbox:              false,
 		EnforcesCPU:          r.cgroupAvailable,
 		EnforcesMemory:       r.cgroupAvailable,
@@ -265,8 +275,8 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if spec.Security.Privileged {
 		return Prepared{}, fmt.Errorf("native runtime cannot change or constrain host privileges: %w", ErrUnsupportedPolicy)
 	}
-	if spec.Security.VerifySignature {
-		return Prepared{}, fmt.Errorf("native runtime has no artifact signature verifier: %w", ErrUnsupportedPolicy)
+	if spec.Security.VerifySignature && (!signatureLaunchSupported() || r.signatureVerifier == nil || !r.signatureVerifier.Available()) {
+		return Prepared{}, fmt.Errorf("native runtime has no supported pinned launch path or operator-configured Seal trust keys: %w", ErrUnsupportedPolicy)
 	}
 	if spec.Security.MemoryRequired {
 		return Prepared{}, fmt.Errorf("native runtime has no required memory-hardening provider: %w", ErrUnsupportedPolicy)
@@ -311,6 +321,11 @@ func (r *Runtime) Prepare(ctx context.Context, spec domain.AtomSpec) (Prepared, 
 	if err := verifyDigest(executable, spec.Digest); err != nil {
 		return Prepared{}, err
 	}
+	if spec.Security.VerifySignature {
+		if _, err := r.signatureVerifier.VerifyFile(ctx, executable, spec.Security.SignaturePath, spec.Digest); err != nil {
+			return Prepared{}, fmt.Errorf("verify required artifact signature: %w", err)
+		}
+	}
 	return Prepared{runtimeID: r.identity, spec: spec, executable: executable}, nil
 }
 
@@ -318,14 +333,21 @@ func verifyDigest(path, expected string) error {
 	if expected == "" {
 		return nil
 	}
-	if !strings.HasPrefix(expected, "sha256:") || len(expected) != len("sha256:")+sha256.Size*2 {
-		return errors.New("artifact digest must use sha256:<64 lowercase hex characters>")
-	}
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open artifact for digest verification: %w", err)
 	}
 	defer file.Close()
+	return verifyDigestOpenFile(file, expected)
+}
+
+func verifyDigestOpenFile(file *os.File, expected string) error {
+	if !strings.HasPrefix(expected, "sha256:") || len(expected) != len("sha256:")+sha256.Size*2 {
+		return errors.New("artifact digest must use sha256:<64 lowercase hex characters>")
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind artifact for digest verification: %w", err)
+	}
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return fmt.Errorf("read artifact for digest verification: %w", err)
@@ -333,6 +355,9 @@ func verifyDigest(path, expected string) error {
 	actual := "sha256:" + hex.EncodeToString(hash.Sum(nil))
 	if actual != expected {
 		return fmt.Errorf("artifact digest mismatch: expected %s, got %s", expected, actual)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind verified artifact: %w", err)
 	}
 	return nil
 }
@@ -405,7 +430,31 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	if owner.AtomID != "" && !processRecoverySupported() {
 		return Handle{}, ErrRecoveryUnsupported
 	}
-	if err := verifyDigest(prepared.executable, prepared.spec.Digest); err != nil {
+	var launchArtifact *os.File
+	if prepared.spec.Security.VerifySignature {
+		if r.signatureVerifier == nil || !r.signatureVerifier.Available() {
+			return Handle{}, fmt.Errorf("required artifact signature verifier is unavailable: %w", ErrUnsupportedPolicy)
+		}
+		pathInfo, err := os.Lstat(prepared.executable)
+		if err != nil || !pathInfo.Mode().IsRegular() || pathInfo.Mode()&os.ModeSymlink != 0 {
+			return Handle{}, errors.New("signed artifact is unavailable or is not a regular file")
+		}
+		launchArtifact, err = os.Open(prepared.executable)
+		if err != nil {
+			return Handle{}, fmt.Errorf("open signed artifact for launch: %w", err)
+		}
+		defer launchArtifact.Close()
+		openedInfo, err := launchArtifact.Stat()
+		if err != nil || !os.SameFile(pathInfo, openedInfo) {
+			return Handle{}, errors.New("signed artifact changed while opening for launch")
+		}
+		if err := verifyDigestOpenFile(launchArtifact, prepared.spec.Digest); err != nil {
+			return Handle{}, err
+		}
+		if _, err := r.signatureVerifier.VerifyOpenFile(ctx, launchArtifact, prepared.spec.Security.SignaturePath, prepared.spec.Digest); err != nil {
+			return Handle{}, fmt.Errorf("recheck required artifact signature before launch: %w", err)
+		}
+	} else if err := verifyDigest(prepared.executable, prepared.spec.Digest); err != nil {
 		return Handle{}, err
 	}
 	id, err := newID()
@@ -419,7 +468,11 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	token := hex.EncodeToString(marker[:])
 	entry := recoveryEntry{Owner: owner, HandleID: id, Token: token, Executable: prepared.executable, StartedAt: time.Now().UTC()}
 	if owner.AtomID != "" {
-		entry.Device, entry.Inode, err = executableIdentity(prepared.executable)
+		if launchArtifact != nil {
+			entry.Device, entry.Inode, err = executableFileIdentity(launchArtifact)
+		} else {
+			entry.Device, entry.Inode, err = executableIdentity(prepared.executable)
+		}
 		if err != nil {
 			return Handle{}, fmt.Errorf("capture executable identity: %w", err)
 		}
@@ -449,6 +502,12 @@ func (r *Runtime) StartOwned(ctx context.Context, prepared Prepared, owner Workl
 	}
 	args := append([]string(nil), prepared.spec.Args...)
 	cmd := exec.CommandContext(r.ctx, prepared.executable, args...)
+	if launchArtifact != nil {
+		if err := configurePinnedExecutable(cmd, launchArtifact, prepared.executable); err != nil {
+			_ = cleanupGroup()
+			return Handle{}, fmt.Errorf("pin signed executable for launch: %w", err)
+		}
+	}
 	cmd.Dir = prepared.spec.WorkingDir
 	cmd.Env = explicitEnvironment(prepared.spec.Environment)
 	cmd.Env = append(cmd.Env, "ATOMIK_RECOVERY_MARKER="+token)

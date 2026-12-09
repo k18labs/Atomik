@@ -227,6 +227,26 @@ func TestAssignmentWorkerRetriesRunningConfirmationWithoutDuplicateLaunch(t *tes
 	}
 }
 
+func TestAssignmentWorkerStopsRecoveredProcessWithAmbiguousRuntimeIdentity(t *testing.T) {
+	worker, control, runtime, assignment := workerFixture(t)
+	runtime.recovered = []native.RecoveredProcess{{
+		Owner:  native.WorkloadIdentity{AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch},
+		Handle: native.Handle{ID: "ambiguous-handle"}, Unknown: "runtime identity could not be verified",
+	}}
+	if err := worker.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 {
+		t.Fatalf("ambiguous recovered process was not stopped and cleaned up: stops=%d cleanup=%d", runtime.stopCalls, runtime.cleanupCall)
+	}
+	if len(worker.processes) != 0 {
+		t.Fatalf("stopped ambiguous process remained managed: %#v", worker.processes)
+	}
+	if len(control.recoveryDecisions) < 2 || control.recoveryDecisions[0].Decision != state.AgentRecoveryDecisionBlocked || control.recoveryDecisions[len(control.recoveryDecisions)-1].Decision != state.AgentRecoveryDecisionStopped {
+		t.Fatalf("recovery audit did not record blocked then stopped: %#v", control.recoveryDecisions)
+	}
+}
+
 func TestAssignmentWorkerDoesNotLaunchAfterStopWinsBeforeStartClaim(t *testing.T) {
 	worker, control, runtime, _ := workerFixture(t)
 	control.stopAfterAck = true

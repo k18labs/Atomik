@@ -1,0 +1,123 @@
+services:
+  etcd1:
+    image: quay.io/coreos/etcd:v3.7.3
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd1
+      - --data-dir=/etcd-data
+      - --listen-client-urls=https://0.0.0.0:2379
+      - --advertise-client-urls=https://etcd1:2379
+      - --listen-peer-urls=https://0.0.0.0:2380
+      - --initial-advertise-peer-urls=https://etcd1:2380
+      - --initial-cluster=etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380
+      - --initial-cluster-token=atomik-etcd-integration
+      - --initial-cluster-state=new
+      - --cert-file=/etc/etcd/tls/server.crt
+      - --key-file=/etc/etcd/tls/server.key
+      - --trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --client-cert-auth=true
+      - --peer-cert-file=/etc/etcd/tls/server.crt
+      - --peer-key-file=/etc/etcd/tls/server.key
+      - --peer-trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --peer-client-cert-auth=true
+    ports:
+      - 127.0.0.1:23791:2379
+    volumes:
+      - ./.data/certs:/etc/etcd/tls:ro
+      - ./.data/member1:/etcd-data
+    healthcheck:
+      test:
+        - CMD
+        - etcdctl
+        - --endpoints=https://localhost:2379
+        - --cacert=/etc/etcd/tls/ca.crt
+        - --cert=/etc/etcd/tls/client.crt
+        - --key=/etc/etcd/tls/client.key
+        - endpoint
+        - health
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
+  etcd2:
+    image: quay.io/coreos/etcd:v3.7.3
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd2
+      - --data-dir=/etcd-data
+      - --listen-client-urls=https://0.0.0.0:2379
+      - --advertise-client-urls=https://etcd2:2379
+      - --listen-peer-urls=https://0.0.0.0:2380
+      - --initial-advertise-peer-urls=https://etcd2:2380
+      - --initial-cluster=etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380
+      - --initial-cluster-token=atomik-etcd-integration
+      - --initial-cluster-state=new
+      - --cert-file=/etc/etcd/tls/server.crt
+      - --key-file=/etc/etcd/tls/server.key
+      - --trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --client-cert-auth=true
+      - --peer-cert-file=/etc/etcd/tls/server.crt
+      - --peer-key-file=/etc/etcd/tls/server.key
+      - --peer-trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --peer-client-cert-auth=true
+    ports:
+      - 127.0.0.1:23792:2379
+    volumes:
+      - ./.data/certs:/etc/etcd/tls:ro
+      - ./.data/member2:/etcd-data
+    healthcheck:
+      test:
+        - CMD
+        - etcdctl
+        - --endpoints=https://localhost:2379
+        - --cacert=/etc/etcd/tls/ca.crt
+        - --cert=/etc/etcd/tls/client.crt
+        - --key=/etc/etcd/tls/client.key
+        - endpoint
+        - health
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
+  etcd3:
+    image: quay.io/coreos/etcd:v3.7.3
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd3
+      - --data-dir=/etcd-data
+      - --listen-client-urls=https://0.0.0.0:2379
+      - --advertise-client-urls=https://etcd3:2379
+      - --listen-peer-urls=https://0.0.0.0:2380
+      - --initial-advertise-peer-urls=https://etcd3:2380
+      - --initial-cluster=etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380
+      - --initial-cluster-token=atomik-etcd-integration
+      - --initial-cluster-state=new
+      - --cert-file=/etc/etcd/tls/server.crt
+      - --key-file=/etc/etcd/tls/server.key
+      - --trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --client-cert-auth=true
+      - --peer-cert-file=/etc/etcd/tls/server.crt
+      - --peer-key-file=/etc/etcd/tls/server.key
+      - --peer-trusted-ca-file=/etc/etcd/tls/ca.crt
+      - --peer-client-cert-auth=true
+    ports:
+      - 127.0.0.1:23793:2379
+    volumes:
+      - ./.data/certs:/etc/etcd/tls:ro
+      - ./.data/member3:/etcd-data
+    healthcheck:
+      test:
+        - CMD
+        - etcdctl
+        - --endpoints=https://localhost:2379
+        - --cacert=/etc/etcd/tls/ca.crt
+        - --cert=/etc/etcd/tls/client.crt
+        - --key=/etc/etcd/tls/client.key
+        - endpoint
+        - health
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s

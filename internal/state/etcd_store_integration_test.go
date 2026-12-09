@@ -1,0 +1,419 @@
+//go:build etcdintegration
+
+package state
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+const (
+	etcdIntegrationEndpointsEnv = "ATOMIK_ETCD_INTEGRATION_ENDPOINTS"
+	etcdIntegrationCAEnv        = "ATOMIK_ETCD_INTEGRATION_CA"
+	etcdIntegrationCertEnv      = "ATOMIK_ETCD_INTEGRATION_CERT"
+	etcdIntegrationKeyEnv       = "ATOMIK_ETCD_INTEGRATION_KEY"
+)
+
+func TestEtcdStoreRealQuorum(t *testing.T) {
+	options := etcdIntegrationOptions(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("TLS validation and mutual authentication", func(t *testing.T) {
+		invalid := options
+		invalid.TLS = nil
+		if _, err := OpenEtcd(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("OpenEtcd without TLS = %v, want ErrInvalid", err)
+		}
+
+		invalid = options
+		invalid.Endpoints = []string{"http://localhost:2379"}
+		if _, err := OpenEtcd(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("OpenEtcd with a non-TLS endpoint = %v, want ErrInvalid", err)
+		}
+
+		invalid = options
+		invalid.TLS = options.TLS.Clone()
+		invalid.TLS.InsecureSkipVerify = true
+		if _, err := OpenEtcd(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("OpenEtcd with certificate verification disabled = %v, want ErrInvalid", err)
+		}
+
+		invalid = options
+		invalid.TLS = options.TLS.Clone()
+		invalid.TLS.Certificates = nil
+		invalid.TLS.GetClientCertificate = nil
+		if _, err := OpenEtcd(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("OpenEtcd without a client certificate = %v, want ErrInvalid", err)
+		}
+
+		invalid = options
+		invalid.TLS = options.TLS.Clone()
+		invalid.TLS.MinVersion = tls.VersionTLS11
+		if _, err := OpenEtcd(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("OpenEtcd with TLS below 1.2 = %v, want ErrInvalid", err)
+		}
+
+		invalid = options
+		invalid.TLS = options.TLS.Clone()
+		invalid.TLS.RootCAs = x509.NewCertPool()
+		badRootCtx, badRootCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer badRootCancel()
+		if badRootStore, err := OpenEtcd(badRootCtx, invalid); err == nil {
+			_ = badRootStore.Close()
+			t.Fatal("OpenEtcd accepted an etcd server certificate from an untrusted CA")
+		}
+
+		invalid = options
+		invalid.TLS = options.TLS.Clone()
+		invalid.TLS.Certificates = []tls.Certificate{etcdUntrustedClientCertificate(t)}
+		badClientCtx, badClientCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer badClientCancel()
+		if badClientStore, err := OpenEtcd(badClientCtx, invalid); err == nil {
+			_ = badClientStore.Close()
+			t.Fatal("OpenEtcd accepted a client certificate not issued by the fixture CA")
+		}
+	})
+
+	store, err := OpenEtcd(ctx, options)
+	if err != nil {
+		t.Fatalf("OpenEtcd against the fixture quorum: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("linearizable Ping: %v", err)
+	}
+	members, err := store.client.MemberList(ctx)
+	if err != nil {
+		t.Fatalf("read etcd member list: %v", err)
+	}
+	if len(members.Members) < 3 {
+		t.Fatalf("fixture reports %d etcd members; a real quorum test needs at least 3", len(members.Members))
+	}
+
+	t.Run("linearizable get and snapshot pagination", func(t *testing.T) {
+		collection := etcdIntegrationCollection(t)
+		prefix, err := etcdCollectionPrefix(collection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := make([]string, 0, 7)
+		for i := 0; i < 6; i++ {
+			key, err := etcdKey(collection, fmt.Sprintf("item-%02d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, key)
+			etcdIntegrationPut(t, ctx, store, key, []byte(fmt.Sprintf("value-%02d", i)))
+		}
+		t.Cleanup(func() { etcdIntegrationCleanup(t, ctx, store, keys) })
+
+		firstPage, revision, more, err := store.List(ctx, prefix, "", 0, 2)
+		if err != nil || len(firstPage) != 2 || !more || revision <= 0 {
+			t.Fatalf("first page=%#v revision=%d more=%v err=%v", firstPage, revision, more, err)
+		}
+		startAfter := firstPage[len(firstPage)-1].Key
+
+		lateKey, err := etcdKey(collection, "late-item")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, lateKey)
+		etcdIntegrationPut(t, ctx, store, lateKey, []byte("outside-snapshot"))
+
+		all := append([]EtcdKV(nil), firstPage...)
+		for page := 0; page < 4 && more; page++ {
+			items, pageRevision, pageMore, listErr := store.List(ctx, prefix, startAfter, revision, 2)
+			if listErr != nil {
+				t.Fatalf("next page: %v", listErr)
+			}
+			if pageRevision != revision {
+				t.Fatalf("snapshot revision changed from %d to %d", revision, pageRevision)
+			}
+			if len(items) == 0 {
+				t.Fatal("pagination reported more items but returned an empty page")
+			}
+			all = append(all, items...)
+			startAfter = items[len(items)-1].Key
+			more = pageMore
+		}
+		if more {
+			t.Fatal("pagination did not finish within the bounded test pages")
+		}
+		if len(all) != 6 {
+			t.Fatalf("snapshot returned %d entries, want 6 (late write must not appear)", len(all))
+		}
+		gotKeys := make([]string, len(all))
+		for i := range all {
+			gotKeys[i] = all[i].Key
+			if i > 0 && all[i-1].Key >= all[i].Key {
+				t.Fatalf("page keys are not strictly ordered: %q then %q", all[i-1].Key, all[i].Key)
+			}
+		}
+		sort.Strings(keys[:6])
+		if strings.Join(gotKeys, "\n") != strings.Join(keys[:6], "\n") {
+			t.Fatalf("snapshot keys=%q, want %q", gotKeys, keys[:6])
+		}
+		value, _, exists, err := store.Get(ctx, firstPage[0].Key)
+		if err != nil || !exists || string(value) != string(firstPage[0].Value) {
+			t.Fatalf("linearizable Get value=%q exists=%v err=%v", value, exists, err)
+		}
+		missingKey, err := etcdKey(collection, "missing")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, exists, err := store.Get(ctx, missingKey); err != nil || exists {
+			t.Fatalf("linearizable Get missing exists=%v err=%v", exists, err)
+		}
+	})
+
+	t.Run("guarded CAS and atomic compare failures", func(t *testing.T) {
+		collection := etcdIntegrationCollection(t)
+		keyA, err := etcdKey(collection, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyB, err := etcdKey(collection, "b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := []string{keyA, keyB}
+		defer etcdIntegrationCleanup(t, ctx, store, keys)
+
+		succeeded, err := store.Transact(ctx, EtcdTransaction{
+			If: []clientv3.Cmp{
+				clientv3.Compare(clientv3.Version(keyA), "=", 0),
+				clientv3.Compare(clientv3.Version(keyB), "=", 0),
+			},
+			Then: []EtcdMutation{{Key: keyA, Value: []byte("first")}, {Key: keyB, Value: []byte("second")}},
+		})
+		if err != nil || !succeeded {
+			t.Fatalf("guarded multi-key create succeeded=%v err=%v", succeeded, err)
+		}
+		valueA, revisionA, exists, err := store.Get(ctx, keyA)
+		if err != nil || !exists || string(valueA) != "first" {
+			t.Fatalf("read key A value=%q exists=%v err=%v", valueA, exists, err)
+		}
+		valueB, _, exists, err := store.Get(ctx, keyB)
+		if err != nil || !exists || string(valueB) != "second" {
+			t.Fatalf("read key B value=%q exists=%v err=%v", valueB, exists, err)
+		}
+
+		succeeded, err = store.Transact(ctx, EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(keyA), "=", revisionA)},
+			Then: []EtcdMutation{{Key: keyA, Value: []byte("updated")}},
+		})
+		if err != nil || !succeeded {
+			t.Fatalf("guarded update succeeded=%v err=%v", succeeded, err)
+		}
+		succeeded, err = store.Transact(ctx, EtcdTransaction{
+			If: []clientv3.Cmp{
+				clientv3.Compare(clientv3.ModRevision(keyA), "=", revisionA),
+				clientv3.Compare(clientv3.ModRevision(keyB), "=", 0),
+			},
+			Then: []EtcdMutation{{Key: keyA, Value: []byte("must-not-apply")}, {Key: keyB, Value: []byte("must-not-apply")}},
+		})
+		if succeeded || !errors.Is(err, ErrEtcdCompareFailed) {
+			t.Fatalf("stale compare succeeded=%v err=%v, want ErrEtcdCompareFailed", succeeded, err)
+		}
+		valueA, _, _, err = store.Get(ctx, keyA)
+		if err != nil || string(valueA) != "updated" {
+			t.Fatalf("failed compare partially changed key A to %q, err=%v", valueA, err)
+		}
+		valueB, _, _, err = store.Get(ctx, keyB)
+		if err != nil || string(valueB) != "second" {
+			t.Fatalf("failed compare partially changed key B to %q, err=%v", valueB, err)
+		}
+	})
+
+	t.Run("transaction operation and byte bounds", func(t *testing.T) {
+		collection := etcdIntegrationCollection(t)
+		keyA, err := etcdKey(collection, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyB, err := etcdKey(collection, "b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyC, err := etcdKey(collection, "c")
+		if err != nil {
+			t.Fatal(err)
+		}
+		boundedOps := &EtcdStore{client: store.client, maxTxnOps: 2, maxTxnBytes: options.MaxTxnBytes}
+		_, err = boundedOps.Transact(ctx, EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(keyA), "=", 0)},
+			Then: []EtcdMutation{{Key: keyA, Value: []byte("a")}, {Key: keyB, Value: []byte("b")}},
+		})
+		if !errors.Is(err, ErrEtcdTxnTooLarge) {
+			t.Fatalf("over-operation transaction error=%v, want ErrEtcdTxnTooLarge", err)
+		}
+
+		boundedBytes := &EtcdStore{client: store.client, maxTxnOps: 4, maxTxnBytes: 256}
+		_, err = boundedBytes.Transact(ctx, EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(keyC), "=", 0)},
+			Then: []EtcdMutation{{Key: keyC, Value: make([]byte, 512)}},
+		})
+		if !errors.Is(err, ErrEtcdTxnTooLarge) {
+			t.Fatalf("over-byte transaction error=%v, want ErrEtcdTxnTooLarge", err)
+		}
+		for _, key := range []string{keyA, keyB, keyC} {
+			if _, _, exists, getErr := store.Get(ctx, key); getErr != nil || exists {
+				t.Fatalf("rejected transaction wrote %q: exists=%v err=%v", key, exists, getErr)
+			}
+		}
+	})
+
+	t.Run("uncertain retry is reconciled with a linearizable read", func(t *testing.T) {
+		collection := etcdIntegrationCollection(t)
+		key, err := etcdKey(collection, "ambiguous")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer etcdIntegrationCleanup(t, ctx, store, []string{key})
+
+		transaction := EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)},
+			Then: []EtcdMutation{{Key: key, Value: []byte("committed-on-first-attempt")}},
+		}
+		// Discard the first response to model a caller that cannot trust whether
+		// it reached the caller. The fixture does not inject a transport drop;
+		// it verifies the retry and reconciliation behavior after a commit.
+		if _, err := store.Transact(ctx, transaction); err != nil {
+			t.Fatalf("first transaction: %v", err)
+		}
+		if succeeded, err := store.Transact(ctx, transaction); succeeded || !errors.Is(err, ErrEtcdCompareFailed) {
+			t.Fatalf("same-guard retry succeeded=%v err=%v, want compare failure", succeeded, err)
+		}
+		value, _, exists, err := store.Get(ctx, key)
+		if err != nil || !exists || string(value) != "committed-on-first-attempt" {
+			t.Fatalf("reconciled value=%q exists=%v err=%v", value, exists, err)
+		}
+	})
+}
+
+func etcdIntegrationOptions(t *testing.T) EtcdOptions {
+	t.Helper()
+	endpointsRaw := strings.TrimSpace(os.Getenv(etcdIntegrationEndpointsEnv))
+	caPath := strings.TrimSpace(os.Getenv(etcdIntegrationCAEnv))
+	certPath := strings.TrimSpace(os.Getenv(etcdIntegrationCertEnv))
+	keyPath := strings.TrimSpace(os.Getenv(etcdIntegrationKeyEnv))
+	if endpointsRaw == "" && caPath == "" && certPath == "" && keyPath == "" {
+		t.Skipf("set %s, %s, %s, and %s to run against a real etcd quorum", etcdIntegrationEndpointsEnv, etcdIntegrationCAEnv, etcdIntegrationCertEnv, etcdIntegrationKeyEnv)
+	}
+	if endpointsRaw == "" || caPath == "" || certPath == "" || keyPath == "" {
+		t.Fatalf("all etcd integration settings must be set: %s, %s, %s, %s", etcdIntegrationEndpointsEnv, etcdIntegrationCAEnv, etcdIntegrationCertEnv, etcdIntegrationKeyEnv)
+	}
+	endpoints := strings.Split(endpointsRaw, ",")
+	if len(endpoints) < 3 {
+		t.Fatalf("%s must contain at least three endpoints for a real quorum test", etcdIntegrationEndpointsEnv)
+	}
+	for i := range endpoints {
+		endpoints[i] = strings.TrimSpace(endpoints[i])
+	}
+	clientCertificate, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("load etcd integration client certificate: %v", err)
+	}
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read etcd integration CA: %v", err)
+	}
+	rootCAs := x509.NewCertPool()
+	if !rootCAs.AppendCertsFromPEM(caPEM) {
+		t.Fatalf("%s contains no usable CA certificate", etcdIntegrationCAEnv)
+	}
+	return EtcdOptions{
+		Endpoints: endpoints,
+		TLS: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			RootCAs:      rootCAs,
+			Certificates: []tls.Certificate{clientCertificate},
+		},
+		DialTimeout: 5 * time.Second,
+		MaxTxnOps:   16,
+		MaxTxnBytes: 64 << 10,
+	}
+}
+
+func etcdIntegrationCollection(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("itest-%d-%x", time.Now().UTC().UnixNano(), uint64(os.Getpid()))
+}
+
+func etcdIntegrationPut(t *testing.T, ctx context.Context, store *EtcdStore, key string, value []byte) {
+	t.Helper()
+	succeeded, err := store.Transact(ctx, EtcdTransaction{
+		If:   []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)},
+		Then: []EtcdMutation{{Key: key, Value: value}},
+	})
+	if err != nil || !succeeded {
+		t.Fatalf("create integration key %q: succeeded=%v err=%v", key, succeeded, err)
+	}
+}
+
+func etcdIntegrationCleanup(t *testing.T, ctx context.Context, store *EtcdStore, keys []string) {
+	t.Helper()
+	for _, key := range keys {
+		_, revision, exists, err := store.Get(ctx, key)
+		if err != nil || !exists {
+			continue
+		}
+		_, _ = store.Transact(ctx, EtcdTransaction{
+			If:   []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", revision)},
+			Then: []EtcdMutation{{Key: key, Delete: true}},
+		})
+	}
+}
+
+func etcdUntrustedClientCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	certificate := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "untrusted-atomik-test-client"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(5 * time.Minute),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey})
+	clientCertificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clientCertificate
+}

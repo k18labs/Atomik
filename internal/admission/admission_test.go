@@ -169,6 +169,31 @@ func TestValidateRejectsUnsupportedRuntimeAndIsolation(t *testing.T) {
 	}
 }
 
+func TestRequiredSignatureNeedsSeparateSidecarAndConfiguredVerifier(t *testing.T) {
+	spec := nativeSpec()
+	spec.Digest = "sha256:" + strings.Repeat("a", 64)
+	spec.Security.VerifySignature = true
+	caps := NativeCapabilities()
+	if _, err := Validate(spec, caps); !IsCode(err, CodeInvalidSpec) {
+		t.Fatalf("missing signature path error=%v, want invalid spec", err)
+	}
+	spec.Security.SignaturePath = "/etc/atomik/signatures/backend.seal"
+	if _, err := Validate(spec, caps); !IsCode(err, CodeUnsupportedCapability) {
+		t.Fatalf("unconfigured verifier error=%v, want unsupported capability", err)
+	}
+	caps.ArtifactSignatureVerifier = true
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.VerifySignatures = true
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+	if _, err := Validate(spec, caps); err != nil {
+		t.Fatalf("configured Seal verifier rejected required signature: %v", err)
+	}
+	spec.Security.VerifySignature = false
+	if _, err := Validate(spec, caps); !IsCode(err, CodeInvalidSpec) {
+		t.Fatalf("unused signature path error=%v, want invalid spec", err)
+	}
+}
+
 func TestValidateRejectsRequiredUnavailableProvidersAndSignatureVerification(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -180,6 +205,7 @@ func TestValidateRejectsRequiredUnavailableProvidersAndSignatureVerification(t *
 		{"network security provider", func(s *domain.AtomSpec) { s.Security.NetworkProvider = "vnet"; s.Security.NetworkRequired = true }, "network.provider"},
 		{"signature verifier", func(s *domain.AtomSpec) {
 			s.Security.VerifySignature = true
+			s.Security.SignaturePath = "./server.seal"
 			s.Digest = "sha256:" + strings.Repeat("a", 64)
 		}, "security.verify_signature"},
 	}

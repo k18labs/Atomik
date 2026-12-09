@@ -139,7 +139,7 @@ Reservations are committed transactionally with assignment creation to avoid dou
 
 Trust boundaries: operator/API, control plane/state store, control plane/node, node/runtime, workload/workload and artifact source. The initial threat model covers unauthorized management, accidental misconfiguration, untrusted workload artifacts, credential exposure, resource abuse and compromised workloads. A compromised host kernel or privileged node administrator is outside the guarantees of shared-kernel isolation.
 
-Management uses authenticated identities, role-based authorization and namespace-scoped permissions. Node enrollment is administrator-approved, credentials are revocable and transport uses established TLS implementations. Secrets are references to protected storage, never embedded in logs or ordinary manifests. Workload artifacts are identified by immutable digest; required signature verification must complete before execution. No mandatory telemetry leaves the deployment.
+Management uses authenticated identities, role-based authorization and namespace-scoped permissions. Node enrollment is administrator-approved, credentials are revocable and transport uses established TLS implementations. Secrets are references to protected storage, never embedded in logs or ordinary manifests. Workload artifacts are identified by immutable digest; Linux native and WASI file artifacts can require Seal v1 detached Ed25519 signatures selected against operator-managed OpenSSH public keys. Verification must complete against the admitted digest, and native execution uses the same opened file descriptor that was rechecked before launch. OCI signature verification remains unsupported and required policy fails closed. No signature or key bytes are persisted or logged. No mandatory telemetry leaves the deployment.
 
 Security contracts describe required isolation class, privilege restrictions, artifact verification, network policy and optional memory hardening. Admission checks syntax and feasibility; the agent checks actual enforcement before reporting readiness. Capability claims are authenticated but are not proof against a compromised node; hardware attestation is future work. Mandatory unavailable protections reject placement. Drift produces a condition and a documented containment or stop decision. Never silently downgrade isolation.
 
@@ -176,6 +176,7 @@ memory_bytes = 536870912
 [security]
 isolation = "restricted"
 verify_signature = true
+signature_path = "/etc/atomik/signatures/backend.seal"
 privileged = false
 [security.memory]
 provider = "memguard"

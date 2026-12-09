@@ -8,3 +8,4 @@
 *.log
 .DS_Store
 Thumbs.db
+/testdata/etcd/.data/

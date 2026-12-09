@@ -48,6 +48,23 @@ func TestParseMapsDesignManifestAndReportsOptionalDegradation(t *testing.T) {
 	}
 }
 
+func TestParseMapsSealSignatureSidecar(t *testing.T) {
+	manifest := strings.Replace(validManifest, "verify_signature = false", "verify_signature = true\nsignature_path = \"/etc/atomik/signatures/backend.seal\"", 1)
+	manifest = strings.Replace(manifest, "artifact = \"./server\"", "artifact = \"./server\"\ndigest = \"sha256:"+strings.Repeat("a", 64)+"\"", 1)
+	caps := admission.NativeCapabilities()
+	caps.ArtifactSignatureVerifier = true
+	runtimeCaps := caps.Runtimes[domain.RuntimeNative]
+	runtimeCaps.VerifySignatures = true
+	caps.Runtimes[domain.RuntimeNative] = runtimeCaps
+	result, err := parseWithCapabilities(strings.NewReader(manifest), caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Spec.Security.VerifySignature || result.Spec.Security.SignaturePath != "/etc/atomik/signatures/backend.seal" {
+		t.Fatalf("signature configuration did not map from TOML: %#v", result.Spec.Security)
+	}
+}
+
 func TestParseOCIManifestOnlyWhenCapabilitiesEnableOCI(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	manifest := strings.Replace(validManifest, "runtime = \"native\"", "runtime = \"oci\"", 1)
