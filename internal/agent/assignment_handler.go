@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,16 +24,7 @@ const (
 	maxAssignmentPageBytes = 4 << 20
 )
 
-type AssignmentStore interface {
-	GetNode(ctx context.Context, nodeID string) (state.NodeRecord, error)
-	GetAtom(ctx context.Context, atomID string) (domain.Atom, error)
-	ListAssignmentsForNode(ctx context.Context, nodeID string, limit, offset int) ([]state.AssignmentRecord, error)
-	AcknowledgeAssignment(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
-	MarkAssignmentStarting(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
-	MarkAssignmentStarted(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
-	RenewAssignmentLease(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64, leaseDuration time.Duration) (state.AssignmentRecord, error)
-	MarkAssignmentStopped(ctx context.Context, assignmentID, nodeID, fingerprint string, fencingEpoch int64) (state.AssignmentRecord, error)
-}
+type AssignmentStore = state.AgentAssignmentBackend
 
 // AssignmentEnvelope binds the current immutable desired spec to an assignment
 // only while the workload generation still matches the reserved generation.

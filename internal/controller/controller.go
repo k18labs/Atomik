@@ -39,11 +39,7 @@ const (
 var ErrReplicaNotFound = errors.New("replica process not found")
 
 // Store is the desired-state subset used by standalone reconciliation.
-type Store interface {
-	ListAtoms(ctx context.Context, namespace string) ([]domain.Atom, error)
-	GetAtom(ctx context.Context, id string) (domain.Atom, error)
-	UpdateStatus(ctx context.Context, id string, expectedResourceVersion int64, status domain.AtomStatus) (domain.Atom, error)
-}
+type Store = state.ControllerBackend
 
 // Runtime is the runtime-neutral workload lifecycle surface supplied by the
 // configured execution adapters.

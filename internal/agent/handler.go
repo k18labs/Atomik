@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,9 +17,7 @@ import (
 const maxHeartbeatBody = 64 << 10
 
 // Store is the narrow persistence capability needed by the agent listener.
-type Store interface {
-	RecordNodeHeartbeat(ctx context.Context, nodeID, fingerprint string, heartbeat state.NodeHeartbeat) (state.EnrolledNode, error)
-}
+type Store = state.AgentHeartbeatBackend
 
 // NewHandler serves the agent heartbeat protocol. The containing HTTP server
 // must use TLS with client certificate verification enabled.

@@ -25,34 +25,7 @@ const MaxRequestBytes = 1 << 20
 const DefaultPageSize = 100
 const MaxPageSize = state.MaxPageLimit
 
-type Store interface {
-	Ping(context.Context) error
-	CreateAtomAudited(context.Context, string, domain.Atom) (domain.Atom, error)
-	GetAtom(context.Context, string) (domain.Atom, error)
-	GetAtomByName(context.Context, string, string) (domain.Atom, error)
-	UpdateSpecAudited(context.Context, string, string, string, int64, int64, domain.AtomSpec) (domain.Atom, error)
-	UpdateSpecRollbackAudited(context.Context, string, string, int64, int64, domain.AtomSpec, int64) (domain.Atom, error)
-	ListAuditEvents(context.Context, string, int, int) ([]state.AuditEvent, error)
-	AppendPolicyDecision(context.Context, string, string, string, string) (state.PolicyDecision, error)
-	ListPolicyDecisions(context.Context, int, int) ([]state.PolicyDecision, error)
-	ListNodeAdminEvents(context.Context, int, int) ([]state.NodeAdminEvent, error)
-	RegisterNodeAudited(context.Context, string, state.NodeRegistration) (state.NodeRecord, error)
-	RecordNodeHeartbeat(context.Context, string, string, state.NodeHeartbeat) (state.NodeRecord, error)
-	RevokeNodeAudited(context.Context, string, string) error
-	GetNode(context.Context, string) (state.NodeRecord, error)
-	ListNodes(context.Context) ([]state.NodeRecord, error)
-	CreateAssignmentSet(context.Context, string, string, int64, []state.AssignmentPlacement, time.Duration, time.Duration) ([]state.AssignmentRecord, error)
-	ListAssignments(context.Context, string, int, int) ([]state.AssignmentRecord, error)
-	ListAssignmentsForNode(context.Context, string, int, int) ([]state.AssignmentRecord, error)
-	ListAssignmentEvents(context.Context, string, int, int) ([]state.AssignmentEvent, error)
-	GetAssignment(context.Context, string) (state.AssignmentRecord, error)
-	CancelProposedAssignment(context.Context, string, string, int64) (state.AssignmentRecord, error)
-	RequestAssignmentStop(context.Context, string, string, int64) (state.AssignmentRecord, error)
-	MarkAssignmentUnknown(context.Context, string, string, int64) (state.AssignmentRecord, error)
-	GetRevision(context.Context, string, int64) (domain.Revision, error)
-	ListAtomsPage(context.Context, string, int, int) ([]domain.Atom, int64, error)
-	ListRevisionsPage(context.Context, string, int, int) ([]domain.Revision, int64, error)
-}
+type Store = state.ManagementBackend
 
 type Server struct {
 	store        Store
