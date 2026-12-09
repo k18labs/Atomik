@@ -37,6 +37,14 @@ try {
     & go test -tags=etcdintegration ./internal/state -run '^TestEtcdStoreRealQuorum$' -count=1 -v
     $testExitCode = $LASTEXITCODE
     if ($testExitCode -ne 0) { throw "etcd integration suite failed with exit code $testExitCode" }
+
+    & go test -tags=etcdintegration ./internal/state -run '^TestEtcdSnapshotRestoreRecovery$' -count=1 -v
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) { throw "etcd snapshot recovery test failed with exit code $testExitCode" }
+
+    & go test -tags=etcdintegration ./internal/state -run '^TestEtcdCriticalOperationsFailClosedWithoutQuorum$' -count=1 -v
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) { throw "etcd quorum-loss operations test failed with exit code $testExitCode" }
 }
 finally {
     if ($null -eq $previousEnvironment.Endpoints) { Remove-Item Env:ATOMIK_ETCD_INTEGRATION_ENDPOINTS -ErrorAction SilentlyContinue } else { $env:ATOMIK_ETCD_INTEGRATION_ENDPOINTS = $previousEnvironment.Endpoints }

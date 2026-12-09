@@ -95,9 +95,10 @@ HA readiness. The `atomik-etcd-migrate` offline export/import command workflow
 is implemented, as are the Etcd snapshot and restore tools. The CLI requires
 the operator to confirm Atomik and all agents are stopped; it transfers only
 database state, not credentials, secrets, artifacts, logs, or volume data.
-Quorum-loss tests for assignment creation, stop confirmation, node revocation,
-and audit commits remain open. An end-to-end restore/recovery run against a
-real three-member cluster also remains open. The restore helper records
+The release-gate suite now demonstrates that assignment creation, stop
+confirmation, node revocation, and audited writes fail closed during quorum
+loss, and that snapshot restore/recovery succeeds against a real three-member
+cluster. The restore helper records
 operator assertions; it does not prove credentials were rotated or old
 workloads were stopped. Snapshot identity is also bound in the migration
 marker: after a restore into a different Etcd cluster, readiness and normal
@@ -128,11 +129,11 @@ fence acknowledgement atomically rebinds the marker to the restored cluster ID.
    complete replica-set and reservation operations fit configured server
    limits.
 3. Implement a validated offline SQLite-to-etcd import and etcd snapshot/restore
-   workflow; prohibit cross-backend backup interchange. (The CLI and runbook are
-   implemented; the real three-member end-to-end recovery test remains open.)
+   workflow; prohibit cross-backend backup interchange. (Implemented and
+   exercised by the real three-member snapshot restore/recovery test.)
 4. Demonstrate quorum loss during assignment creation, stop confirmation,
    revocation, and audit commit without duplicate execution or released
-   reservations.
+   reservations. (Covered by the real three-member quorum-loss release test.)
 5. Keep HA and distributed-agent capabilities disabled until partition, restore,
    and recovery tests pass against a real three-member etcd cluster.
 
