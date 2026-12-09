@@ -387,7 +387,7 @@ func TestAssignmentAckUnknownLeaseExpiryAndFencing(t *testing.T) {
 	if _, err := s.AcknowledgeAssignment(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch+1); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale epoch ack error=%v", err)
 	}
-	if _, err := s.RenewAssignmentLease(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch, time.Minute); err != nil {
+	if _, err := s.RenewAssignmentLease(ctx, item.ID, "node-a", testFingerprint, item.FencingEpoch, 2*time.Minute); err != nil {
 		t.Fatalf("RenewAssignmentLease(): %v", err)
 	}
 	if _, err := s.MarkAssignmentUnknown(ctx, "controller:reconciler", item.ID, item.FencingEpoch); err != nil {

@@ -55,8 +55,31 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 	if _, err := store.PublishNodeOverlay(ctx, node.ID, node.CertificateFingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.30"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}); err != nil {
 		t.Fatalf("publish snapshot node overlay: %v", err)
 	}
-	if _, err := store.PublishAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, 0, EndpointRecord{Ready: true, Endpoint: network.Endpoint{Identity: identity, Service: atom.Spec.ServiceIdentity(), NodeID: node.ID, OverlayAddress: netip.MustParseAddr("10.240.0.1")}}); err != nil {
+	publishedEndpoint, err := store.PublishAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, 0, EndpointRecord{Ready: true, Endpoint: network.Endpoint{Identity: identity, Service: atom.Spec.ServiceIdentity(), NodeID: node.ID, OverlayAddress: netip.MustParseAddr("10.240.0.1")}})
+	if err != nil {
 		t.Fatalf("publish snapshot endpoint: %v", err)
+	}
+	claimView, err := store.ListBondNetworkViewForAssignment(ctx, node.ID, identity)
+	if err != nil {
+		t.Fatalf("list exact assignment view for claim: %v", err)
+	}
+	claimRequest := network.InstallRequest{Spec: atom.Spec, Identity: identity, NodeID: node.ID, LocalEndpoint: publishedEndpoint.Endpoint, ViewVersion: claimView.Version, ViewValidUntil: claimView.ValidUntil}
+	digest, err := network.PolicyDigest(claimRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 44, WorkloadAddress: publishedEndpoint.Endpoint.OverlayAddress, OverlayAddress: publishedEndpoint.Endpoint.OverlayAddress, PolicyDigest: digest, ViewVersion: claimView.Version, VerifiedAt: time.Now().UTC()}
+	claimed, err := store.ClaimAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity, publishedEndpoint.Version, claimView.Version, claimView.ValidUntil, EndpointRecord{Endpoint: publishedEndpoint.Endpoint}, claimEvidence)
+	if err != nil || claimed.State != EndpointClaimed || claimed.Ready {
+		t.Fatalf("claim snapshot endpoint=%+v err=%v", claimed, err)
+	}
+	claimSnapshot, err := store.ExportMigrationSnapshot(ctx)
+	if err != nil || VerifyMigrationSnapshot(claimSnapshot) != nil {
+		t.Fatalf("export claimed endpoint snapshot err=%v verify=%v", err, VerifyMigrationSnapshot(claimSnapshot))
+	}
+	var claimedRecord EndpointRecord
+	if len(claimSnapshot.BondEndpoints) != 1 || json.Unmarshal(claimSnapshot.BondEndpoints[0].EndpointJSON, &claimedRecord) != nil || claimedRecord.State != EndpointClaimed || claimedRecord.Ready || claimedRecord.Evidence == nil {
+		t.Fatalf("migration snapshot lost claimed state: %+v", claimedRecord)
 	}
 	if err := store.WithdrawAssignmentEndpoint(ctx, node.ID, node.CertificateFingerprint, identity); err != nil {
 		t.Fatalf("withdraw snapshot endpoint: %v", err)
@@ -142,7 +165,7 @@ func TestExportMigrationSnapshotPreservesDurableRowsAndDigest(t *testing.T) {
 			}
 			if entry.Key == etcdBondEndpointKey(assignment.ID) {
 				var endpoint EndpointRecord
-				if err := decodeEtcdValue(entry.Value, kind, &endpoint); err != nil || endpoint.Ready || endpoint.Version != 2 {
+				if err := decodeEtcdValue(entry.Value, kind, &endpoint); err != nil || endpoint.Ready || endpoint.State != EndpointWithdrawn || endpoint.Version != 3 {
 					t.Fatalf("Etcd migration endpoint tombstone=%#v err=%v", endpoint, err)
 				}
 			}

@@ -799,7 +799,12 @@ func validateMigrationBondNetwork(snapshot *MigrationSnapshot, nodes map[string]
 		}
 		var record EndpointRecord
 		var spec domain.AtomSpec
-		if json.Unmarshal(row.EndpointJSON, &record) != nil || json.Unmarshal(pinned.SpecJSON, &spec) != nil || record.Ready != (row.Ready == 1) || record.Version != row.Version || !record.PublishedAt.Equal(mustParseTimestamp(row.PublishedAt)) || record.Endpoint.Identity.AtomID != row.AtomID || record.Endpoint.Identity.Generation != row.Generation || record.Endpoint.Identity.Replica != int(row.ReplicaIndex) || record.Endpoint.Identity.FencingEpoch != row.FencingEpoch || record.Endpoint.Identity.AssignmentID != row.AssignmentID || record.Endpoint.NodeID != row.NodeID || record.Endpoint.Service != spec.ServiceIdentity() || record.Endpoint.Validate() != nil {
+		if json.Unmarshal(row.EndpointJSON, &record) != nil || json.Unmarshal(pinned.SpecJSON, &spec) != nil {
+			return migrationSnapshotCorrupt("Bond endpoint %q JSON cannot be decoded", row.AssignmentID)
+		}
+		endpointState := normalizedEndpointState(record)
+		validState := endpointState == EndpointReady && record.Ready || endpointState == EndpointClaimed && !record.Ready && record.Evidence != nil && !record.ValidUntil.IsZero() || endpointState == EndpointWithdrawn && !record.Ready
+		if !validState || record.Ready != (row.Ready == 1) || record.Version != row.Version || !record.PublishedAt.Equal(mustParseTimestamp(row.PublishedAt)) || record.Endpoint.Identity.AtomID != row.AtomID || record.Endpoint.Identity.Generation != row.Generation || record.Endpoint.Identity.Replica != int(row.ReplicaIndex) || record.Endpoint.Identity.FencingEpoch != row.FencingEpoch || record.Endpoint.Identity.AssignmentID != row.AssignmentID || record.Endpoint.NodeID != row.NodeID || record.Endpoint.Service != spec.ServiceIdentity() || record.Endpoint.Validate() != nil {
 			return migrationSnapshotCorrupt("Bond endpoint %q JSON disagrees with its assignment", row.AssignmentID)
 		}
 		seenEndpoints[row.AssignmentID] = struct{}{}

@@ -161,3 +161,51 @@ func TestInstallRequestValidatesPeerAndCrossNodeRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestIngressRulesAreExactValidatedAndIncludedInPolicyDigest(t *testing.T) {
+	base := bondRequest()
+	now := time.Now().UTC()
+	sourceIdentity := AssignmentIdentity{AtomID: "atom-client", Generation: 1, Replica: 2, AssignmentID: "assignment-client", FencingEpoch: 5}
+	source := Endpoint{Identity: sourceIdentity, Service: domain.ServiceIdentity{Namespace: "apps", Name: "client"}, NodeID: "node-db", OverlayAddress: netip.MustParseAddr("10.19.0.9")}
+	base.IngressRules = []IngressRule{{Source: source, Protocol: domain.BondTCP, Ports: []uint16{8080, 8443}, ValidUntil: now.Add(time.Minute)}}
+	base.ViewValidUntil = now.Add(2 * time.Minute)
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid exact ingress: %v", err)
+	}
+	want, err := PolicyDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutations := []struct {
+		name   string
+		mutate func(*InstallRequest)
+	}{
+		{"source identity", func(r *InstallRequest) { r.IngressRules[0].Source.Identity.FencingEpoch++ }},
+		{"protocol", func(r *InstallRequest) { r.IngressRules[0].Protocol = domain.BondUDP }},
+		{"ports", func(r *InstallRequest) { r.IngressRules[0].Ports = []uint16{8080} }},
+		{"deadline", func(r *InstallRequest) { r.IngressRules[0].ValidUntil = r.IngressRules[0].ValidUntil.Add(time.Second) }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := base
+			changed.IngressRules = append([]IngressRule(nil), base.IngressRules...)
+			changed.IngressRules[0].Ports = append([]uint16(nil), base.IngressRules[0].Ports...)
+			tc.mutate(&changed)
+			got, err := PolicyDigest(changed)
+			if err != nil || got == want {
+				t.Fatalf("changed ingress digest=%s err=%v", got, err)
+			}
+		})
+	}
+	changed := base
+	changed.Peers = nil
+	if err := changed.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("cross-node ingress without peer error=%v", err)
+	}
+	changed = base
+	changed.IngressRules = append([]IngressRule(nil), base.IngressRules...)
+	changed.IngressRules[0].ValidUntil = base.ViewValidUntil.Add(time.Second)
+	if err := changed.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ingress beyond view deadline error=%v", err)
+	}
+}

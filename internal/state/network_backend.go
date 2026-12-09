@@ -33,11 +33,28 @@ type NodeOverlay struct {
 // EndpointRecord is a health-gated, fenced workload endpoint publication.
 type EndpointRecord struct {
 	Endpoint    network.Endpoint  `json:"endpoint"`
+	State       EndpointState     `json:"state"`
 	Ready       bool              `json:"ready"`
 	Version     int64             `json:"version"`
 	PublishedAt time.Time         `json:"published_at"`
 	ValidUntil  time.Time         `json:"valid_until,omitempty"`
 	Evidence    *network.Evidence `json:"evidence,omitempty"`
+}
+
+type EndpointState string
+
+const (
+	EndpointClaimed   EndpointState = "claimed"
+	EndpointReady     EndpointState = "ready"
+	EndpointWithdrawn EndpointState = "withdrawn"
+)
+
+// BondIngressRule is one source endpoint authorized by its pinned Bond policy.
+type BondIngressRule struct {
+	Source     network.Endpoint    `json:"source"`
+	Protocol   domain.BondProtocol `json:"protocol"`
+	Ports      []uint16            `json:"ports"`
+	ValidUntil time.Time           `json:"valid_until"`
 }
 
 // BondNetworkView contains only peer records needed to route authorized,
@@ -46,11 +63,12 @@ type BondNetworkView struct {
 	// Version identifies the durable state snapshot. The contents must be
 	// discarded at or after ValidUntil, even if a later refresh has the same
 	// Version, because assignment leases can expire without a storage write.
-	Version     int64            `json:"version"`
-	EvaluatedAt time.Time        `json:"evaluated_at"`
-	ValidUntil  time.Time        `json:"valid_until"`
-	Peers       []NodeOverlay    `json:"peers"`
-	Endpoints   []EndpointRecord `json:"endpoints"`
+	Version      int64             `json:"version"`
+	EvaluatedAt  time.Time         `json:"evaluated_at"`
+	ValidUntil   time.Time         `json:"valid_until"`
+	Peers        []NodeOverlay     `json:"peers"`
+	Endpoints    []EndpointRecord  `json:"endpoints"`
+	IngressRules []BondIngressRule `json:"ingress_rules"`
 }
 
 // BondNetworkBackend stores the authenticated peer and endpoint state used by
@@ -59,9 +77,11 @@ type BondNetworkBackend interface {
 	PublishNodeOverlay(context.Context, string, string, int64, NodeOverlay) (NodeOverlay, error)
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
 	PublishVerifiedAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
+	ClaimAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
 	WithdrawAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity) error
 	WithdrawAssignmentEndpointVersion(context.Context, string, string, network.AssignmentIdentity, int64) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
+	ListBondNetworkViewForAssignment(context.Context, string, network.AssignmentIdentity) (BondNetworkView, error)
 }
 
 var _ BondNetworkBackend = (*Store)(nil)
@@ -284,6 +304,12 @@ func (b *EtcdAtomBackend) PublishAssignmentEndpoint(ctx context.Context, nodeID,
 }
 
 func (b *EtcdAtomBackend) PublishVerifiedAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	endpoint.Ready, endpoint.State = true, EndpointReady
+	return b.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
+}
+
+func (b *EtcdAtomBackend) ClaimAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	endpoint.Ready, endpoint.State = false, EndpointClaimed
 	return b.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
 }
 
@@ -300,8 +326,21 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 	if err := identity.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) {
-		return EndpointRecord{}, fmt.Errorf("%w: endpoint must be ready and match the authenticated assignment and node", ErrInvalid)
+	endpoint.State = normalizedEndpointState(endpoint)
+	claim := endpoint.State == EndpointClaimed
+	if endpoint.Endpoint.Identity != identity {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment epoch is stale", ErrConflict)
+	}
+	if endpoint.State != EndpointReady && !claim || endpoint.Ready != (endpoint.State == EndpointReady) || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) || claim && evidence == nil {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint claim/readiness state or identity is invalid", ErrInvalid)
+	}
+	if evidence != nil {
+		if evidence.Identity != identity {
+			return EndpointRecord{}, fmt.Errorf("%w: endpoint evidence epoch is stale", ErrConflict)
+		}
+		if err := evidence.ValidateFor(identity); err != nil || evidence.ProviderVersion != network.SupportedBondProviderVersion || evidence.OverlayAddress != endpoint.Endpoint.OverlayAddress || evidence.VerifiedAt.After(time.Now().UTC().Add(network.ProviderClockSkewTolerance)) {
+			return EndpointRecord{}, fmt.Errorf("%w: invalid endpoint provider evidence", ErrInvalid)
+		}
 	}
 	endpoint.Evidence = evidence
 	if err := endpoint.Endpoint.Validate(); err != nil {
@@ -341,7 +380,8 @@ func (b *EtcdAtomBackend) publishAssignmentEndpoint(ctx context.Context, nodeID,
 		if err := json.Unmarshal(pinned.Spec, &pinnedSpec); err != nil {
 			return EndpointRecord{}, err
 		}
-		if assignment.ID != identity.AssignmentID || assignment.AtomID != identity.AtomID || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.Generation != identity.Generation || assignment.NodeID != nodeID || assignment.State != AssignmentRunning || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) || pinnedSpec.ServiceIdentity() != endpoint.Endpoint.Service {
+		eligibleState := assignment.State == AssignmentRunning && endpoint.Ready || claim && (assignment.State == AssignmentStarting || assignment.State == AssignmentRunning)
+		if assignment.ID != identity.AssignmentID || assignment.AtomID != identity.AtomID || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.Generation != identity.Generation || assignment.NodeID != nodeID || !eligibleState || assignment.StopRequestedAt != nil || !time.Now().UTC().Before(assignment.LeaseExpiresAt) || evidence != nil && validUntil.After(assignment.LeaseExpiresAt) || pinnedSpec.ServiceIdentity() != endpoint.Endpoint.Service {
 			return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment identity is stale or not running", ErrConflict)
 		}
 		overlayKV, hasOverlay := values[overlayKey]
@@ -471,6 +511,16 @@ func endpointPublicationProofLive(endpoint EndpointRecord, now time.Time) bool {
 	return endpoint.Evidence == nil || !endpoint.ValidUntil.IsZero() && now.Before(endpoint.ValidUntil)
 }
 
+func normalizedEndpointState(endpoint EndpointRecord) EndpointState {
+	if endpoint.State != "" {
+		return endpoint.State
+	}
+	if endpoint.Ready {
+		return EndpointReady
+	}
+	return EndpointWithdrawn
+}
+
 func (b *EtcdAtomBackend) WithdrawAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity) error {
 	return b.withdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, nil)
 }
@@ -533,13 +583,13 @@ func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID
 		if assignment.AtomID != identity.AtomID || assignment.Generation != identity.Generation || assignment.Replica != identity.Replica || assignment.FencingEpoch != identity.FencingEpoch || assignment.NodeID != nodeID {
 			return fmt.Errorf("%w: endpoint assignment identity is stale", ErrConflict)
 		}
-		if expectedVersion != nil && !current.Ready && *expectedVersion == current.Version-1 {
+		if expectedVersion != nil && normalizedEndpointState(current) == EndpointWithdrawn && *expectedVersion == current.Version-1 {
 			return nil // exact retry after the original withdrawal committed
 		}
 		if expectedVersion != nil && current.Version != *expectedVersion {
 			return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, current.Version, *expectedVersion)
 		}
-		if !current.Ready {
+		if normalizedEndpointState(current) == EndpointWithdrawn {
 			return nil
 		}
 		metaKV, metaExists := values[metaKey]
@@ -554,6 +604,7 @@ func (b *EtcdAtomBackend) withdrawAssignmentEndpoint(ctx context.Context, nodeID
 			return err
 		}
 		current.Ready = false
+		current.State = EndpointWithdrawn
 		current.Version++
 		current.PublishedAt = time.Now().UTC()
 		endpointData, err := encodeEtcdValue("bond_assignment_endpoint", current)
@@ -738,6 +789,158 @@ func (b *EtcdAtomBackend) ListBondNetworkView(ctx context.Context, nodeID, atomI
 	return view, nil
 }
 
+func (b *EtcdAtomBackend) ListBondNetworkViewForAssignment(ctx context.Context, nodeID string, identity network.AssignmentIdentity) (BondNetworkView, error) {
+	if err := identity.Validate(); err != nil {
+		return BondNetworkView{}, err
+	}
+	view, err := b.ListBondNetworkView(ctx, nodeID, identity.AtomID, identity.Generation)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	endpoints, revision, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, b.store, "bond-assignment-endpoints", "bond_assignment_endpoint", 0)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	assignments, _, err := listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, b.store, "assignments", "assignment", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, b.store, "nodes", "node", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	overlays, _, err := listEtcdBondRecordsAtRevision[NodeOverlay](ctx, b.store, "bond-node-overlays", "bond_node_overlay", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	revisions, _, err := listEtcdBondRecordsAtRevision[domain.Revision](ctx, b.store, "revisions", "revision", revision)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	assignmentByID := map[string]AssignmentRecord{}
+	nodeByID := map[string]NodeRecord{}
+	overlayByID := map[string]NodeOverlay{}
+	revisionByID := map[string]domain.Revision{}
+	for _, value := range assignments {
+		assignmentByID[value.ID] = value
+	}
+	for _, value := range nodes {
+		nodeByID[value.ID] = value
+	}
+	for _, value := range overlays {
+		overlayByID[value.NodeID] = value
+	}
+	for _, value := range revisions {
+		revisionByID[bondRevisionKey(value.AtomID, value.Number)] = value
+	}
+	target, ok := assignmentByID[identity.AssignmentID]
+	now := time.Now().UTC()
+	if !ok || target.AtomID != identity.AtomID || target.Generation != identity.Generation || target.Replica != identity.Replica || target.FencingEpoch != identity.FencingEpoch || target.NodeID != nodeID || (target.State != AssignmentStarting && target.State != AssignmentRunning) || target.StopRequestedAt != nil || !now.Before(target.LeaseExpiresAt) {
+		return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	view.ValidUntil = earlierBoundary(view.ValidUntil, target.LeaseExpiresAt)
+	targetRevision, ok := revisionByID[bondRevisionKey(identity.AtomID, identity.Generation)]
+	if !ok {
+		return BondNetworkView{}, ErrNotFound
+	}
+	var targetSpec domain.AtomSpec
+	if err := json.Unmarshal(targetRevision.Spec, &targetSpec); err != nil {
+		return BondNetworkView{}, err
+	}
+	view.IngressRules = []BondIngressRule{}
+	peerByID := map[string]NodeOverlay{}
+	for _, peer := range view.Peers {
+		peerByID[peer.NodeID] = peer
+	}
+	ingressByKey := map[string]BondIngressRule{}
+	for _, endpoint := range endpoints {
+		endpointState := normalizedEndpointState(endpoint)
+		if endpointState != EndpointReady && endpointState != EndpointClaimed || endpoint.Evidence == nil || !endpointPublicationProofLive(endpoint, now) {
+			continue
+		}
+		assignment, exists := assignmentByID[endpoint.Endpoint.Identity.AssignmentID]
+		if !exists || (assignment.State != AssignmentStarting && assignment.State != AssignmentRunning) || assignment.StopRequestedAt != nil || !now.Before(assignment.LeaseExpiresAt) || assignment.NodeID != endpoint.Endpoint.NodeID || assignment.AtomID != endpoint.Endpoint.Identity.AtomID || assignment.Generation != endpoint.Endpoint.Identity.Generation || assignment.Replica != endpoint.Endpoint.Identity.Replica || assignment.FencingEpoch != endpoint.Endpoint.Identity.FencingEpoch {
+			continue
+		}
+		node, exists := nodeByID[endpoint.Endpoint.NodeID]
+		overlay, overlayExists := overlayByID[endpoint.Endpoint.NodeID]
+		if !exists || node.Status != NodeStatusApproved || !overlayExists || !addressInOverlay(overlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
+			continue
+		}
+		sourceRevision, exists := revisionByID[bondRevisionKey(assignment.AtomID, assignment.Generation)]
+		if !exists {
+			continue
+		}
+		var sourceSpec domain.AtomSpec
+		if err := json.Unmarshal(sourceRevision.Spec, &sourceSpec); err != nil {
+			return BondNetworkView{}, err
+		}
+		if sourceSpec.ServiceIdentity() != endpoint.Endpoint.Service {
+			continue
+		}
+		for _, bond := range sourceSpec.Network.Bonds {
+			destination, protocol, validationErr := bond.ValidateFor(sourceSpec.ServiceIdentity())
+			if validationErr != nil {
+				return BondNetworkView{}, fmt.Errorf("%w: invalid stored ingress Bond: %s", ErrInvalid, validationErr)
+			}
+			if destination != targetSpec.ServiceIdentity() {
+				continue
+			}
+			validUntil := earlierBoundary(earlierBoundary(endpoint.ValidUntil, assignment.LeaseExpiresAt), view.ValidUntil)
+			if validUntil.IsZero() || !now.Before(validUntil) {
+				continue
+			}
+			key := endpoint.Endpoint.Identity.AssignmentID + "/" + string(protocol)
+			rule := ingressByKey[key]
+			if rule.Source.Identity.AssignmentID == "" {
+				rule = BondIngressRule{Source: endpoint.Endpoint, Protocol: protocol, ValidUntil: validUntil, Ports: []uint16{}}
+			} else {
+				rule.ValidUntil = earlierBoundary(rule.ValidUntil, validUntil)
+			}
+			rule.Ports = append(rule.Ports, bond.Ports...)
+			ingressByKey[key] = rule
+			view.ValidUntil = earlierBoundary(view.ValidUntil, validUntil)
+			if endpoint.Endpoint.NodeID != nodeID {
+				peerByID[overlay.NodeID] = overlay
+			}
+		}
+	}
+	for _, rule := range ingressByKey {
+		sort.Slice(rule.Ports, func(i, j int) bool { return rule.Ports[i] < rule.Ports[j] })
+		rule.Ports = compactBondPorts(rule.Ports)
+		view.IngressRules = append(view.IngressRules, rule)
+	}
+	view.Peers = view.Peers[:0]
+	for _, peer := range peerByID {
+		view.Peers = append(view.Peers, peer)
+	}
+	sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].NodeID < view.Peers[j].NodeID })
+	sort.Slice(view.IngressRules, func(i, j int) bool {
+		a, b := view.IngressRules[i], view.IngressRules[j]
+		if a.Source.Identity.AssignmentID != b.Source.Identity.AssignmentID {
+			return a.Source.Identity.AssignmentID < b.Source.Identity.AssignmentID
+		}
+		return a.Protocol < b.Protocol
+	})
+	return view, nil
+}
+
+func bondRevisionKey(atomID string, generation int64) string {
+	return fmt.Sprintf("%s/%d", atomID, generation)
+}
+func compactBondPorts(values []uint16) []uint16 {
+	if len(values) < 2 {
+		return values
+	}
+	out := values[:1]
+	for _, value := range values[1:] {
+		if value != out[len(out)-1] {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
 func validateNodeOverlay(overlay NodeOverlay) error {
 	if !overlay.UnderlayAddress.IsValid() || !overlay.UnderlayAddress.IsGlobalUnicast() || overlay.UnderlayAddress.Is4In6() || overlay.UnderlayAddress.Zone() != "" || overlay.ListenPort == 0 {
 		return fmt.Errorf("%w: invalid underlay address or WireGuard listen port", ErrInvalid)
@@ -776,7 +979,7 @@ func addressInOverlay(prefix netip.Prefix, address netip.Addr) bool {
 }
 
 func endpointContentEqual(a, b EndpointRecord) bool {
-	return a.Endpoint == b.Endpoint && a.Ready == b.Ready
+	return a.Endpoint == b.Endpoint && normalizedEndpointState(a) == normalizedEndpointState(b)
 }
 
 func assignmentEligibleForBondNetwork(item AssignmentRecord, now time.Time) bool {
@@ -970,6 +1173,12 @@ func (s *Store) PublishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 }
 
 func (s *Store) PublishVerifiedAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	endpoint.Ready, endpoint.State = true, EndpointReady
+	return s.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
+}
+
+func (s *Store) ClaimAssignmentEndpoint(ctx context.Context, nodeID, certificateFingerprint string, identity network.AssignmentIdentity, expectedVersion, viewVersion int64, validUntil time.Time, endpoint EndpointRecord, evidence network.Evidence) (EndpointRecord, error) {
+	endpoint.Ready, endpoint.State = false, EndpointClaimed
 	return s.publishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity, expectedVersion, viewVersion, validUntil, endpoint, &evidence)
 }
 
@@ -986,8 +1195,21 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	if err := identity.Validate(); err != nil {
 		return EndpointRecord{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if !endpoint.Ready || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) {
-		return EndpointRecord{}, fmt.Errorf("%w: endpoint must be ready and match the authenticated assignment and node", ErrInvalid)
+	endpoint.State = normalizedEndpointState(endpoint)
+	claim := endpoint.State == EndpointClaimed
+	if endpoint.Endpoint.Identity != identity {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment epoch is stale", ErrConflict)
+	}
+	if endpoint.State != EndpointReady && !claim || endpoint.Ready != (endpoint.State == EndpointReady) || endpoint.Version != 0 || !endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Identity != identity || endpoint.Endpoint.NodeID != nodeID || evidence != nil && (viewVersion < 0 || validUntil.IsZero() || evidence.ViewVersion != viewVersion || evidence.Identity != identity) || claim && evidence == nil {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint claim/readiness state or identity is invalid", ErrInvalid)
+	}
+	if evidence != nil {
+		if evidence.Identity != identity {
+			return EndpointRecord{}, fmt.Errorf("%w: endpoint evidence epoch is stale", ErrConflict)
+		}
+		if err := evidence.ValidateFor(identity); err != nil || evidence.ProviderVersion != network.SupportedBondProviderVersion || evidence.OverlayAddress != endpoint.Endpoint.OverlayAddress || evidence.VerifiedAt.After(time.Now().UTC().Add(network.ProviderClockSkewTolerance)) {
+			return EndpointRecord{}, fmt.Errorf("%w: invalid endpoint provider evidence", ErrInvalid)
+		}
 	}
 	endpoint.Evidence = evidence
 	if err := endpoint.Endpoint.Validate(); err != nil {
@@ -1015,8 +1237,9 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 	var leaseExpiresAt string
 	err = tx.QueryRowContext(ctx, `SELECT atom_id,replica_index,fencing_epoch,generation,target_node_id,state,stop_requested_at,lease_expires_at FROM assignments WHERE id=?`, identity.AssignmentID).Scan(&atomID, &replica, &fencingEpoch, &generation, &assignmentNode, &assignmentState, &stopRequestedAt, &leaseExpiresAt)
 	leaseExpiry, leaseParseErr := parseAssignmentLease(leaseExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (atomID != identity.AtomID || replica != identity.Replica || fencingEpoch != identity.FencingEpoch || generation != identity.Generation || assignmentNode != nodeID || assignmentState != string(AssignmentRunning) || stopRequestedAt != "" || leaseParseErr != nil || !time.Now().UTC().Before(leaseExpiry)) {
-		return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment identity is stale or not running", ErrConflict)
+	stateEligible := assignmentState == string(AssignmentRunning) && endpoint.Ready || claim && (assignmentState == string(AssignmentStarting) || assignmentState == string(AssignmentRunning))
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (atomID != identity.AtomID || replica != identity.Replica || fencingEpoch != identity.FencingEpoch || generation != identity.Generation || assignmentNode != nodeID || !stateEligible || stopRequestedAt != "" || leaseParseErr != nil || !time.Now().UTC().Before(leaseExpiry) || evidence != nil && validUntil.After(leaseExpiry)) {
+		return EndpointRecord{}, fmt.Errorf("%w: endpoint assignment identity is stale or not eligible", ErrConflict)
 	}
 	if err != nil {
 		return EndpointRecord{}, fmt.Errorf("read endpoint assignment: %w", err)
@@ -1074,11 +1297,15 @@ func (s *Store) publishAssignmentEndpoint(ctx context.Context, nodeID, certifica
 		result.ValidUntil = validUntil
 	}
 	result.Version, result.PublishedAt = oldVersion+1, now
+	readyValue := 0
+	if result.Ready {
+		readyValue = 1
+	}
 	data, err := json.Marshal(result)
 	if err != nil {
 		return EndpointRecord{}, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO bond_assignment_endpoints(assignment_id,atom_id,generation,replica_index,fencing_epoch,node_id,version,ready,endpoint_json,published_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(assignment_id) DO UPDATE SET generation=excluded.generation,replica_index=excluded.replica_index,fencing_epoch=excluded.fencing_epoch,node_id=excluded.node_id,version=excluded.version,ready=excluded.ready,endpoint_json=excluded.endpoint_json,published_at=excluded.published_at`, identity.AssignmentID, atomID, generation, replica, fencingEpoch, nodeID, result.Version, 1, data, timestamp(now))
+	_, err = tx.ExecContext(ctx, `INSERT INTO bond_assignment_endpoints(assignment_id,atom_id,generation,replica_index,fencing_epoch,node_id,version,ready,endpoint_json,published_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(assignment_id) DO UPDATE SET generation=excluded.generation,replica_index=excluded.replica_index,fencing_epoch=excluded.fencing_epoch,node_id=excluded.node_id,version=excluded.version,ready=excluded.ready,endpoint_json=excluded.endpoint_json,published_at=excluded.published_at`, identity.AssignmentID, atomID, generation, replica, fencingEpoch, nodeID, result.Version, readyValue, data, timestamp(now))
 	if err != nil {
 		return EndpointRecord{}, fmt.Errorf("write assignment endpoint: %w", err)
 	}
@@ -1172,16 +1399,17 @@ func (s *Store) withdrawAssignmentEndpoint(ctx context.Context, nodeID, certific
 	if err := json.Unmarshal(raw, &tombstone); err != nil {
 		return err
 	}
-	if expectedVersion != nil && !tombstone.Ready && *expectedVersion == currentVersion-1 {
+	if expectedVersion != nil && normalizedEndpointState(tombstone) == EndpointWithdrawn && *expectedVersion == currentVersion-1 {
 		return nil // exact retry after the original withdrawal committed
 	}
 	if expectedVersion != nil && currentVersion != *expectedVersion {
 		return fmt.Errorf("%w: endpoint version is %d, expected %d", ErrConflict, currentVersion, *expectedVersion)
 	}
-	if !tombstone.Ready {
+	if normalizedEndpointState(tombstone) == EndpointWithdrawn {
 		return nil
 	}
 	tombstone.Ready = false
+	tombstone.State = EndpointWithdrawn
 	tombstone.Version, tombstone.PublishedAt = currentVersion+1, time.Now().UTC()
 	data, err := json.Marshal(tombstone)
 	if err != nil {
@@ -1340,4 +1568,157 @@ func (s *Store) ListBondNetworkView(ctx context.Context, nodeID, atomID string, 
 		return left.Identity.AssignmentID < right.Identity.AssignmentID
 	})
 	return view, tx.Commit()
+}
+
+func (s *Store) ListBondNetworkViewForAssignment(ctx context.Context, nodeID string, identity network.AssignmentIdentity) (BondNetworkView, error) {
+	if err := identity.Validate(); err != nil {
+		return BondNetworkView{}, err
+	}
+	now := time.Now().UTC()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	defer tx.Rollback()
+	var atomID, targetNode, state, stop, leaseRaw string
+	var generation, epoch int64
+	var replica int
+	err = tx.QueryRowContext(ctx, `SELECT atom_id,target_node_id,generation,replica_index,fencing_epoch,state,stop_requested_at,lease_expires_at FROM assignments WHERE id=?`, identity.AssignmentID).Scan(&atomID, &targetNode, &generation, &replica, &epoch, &state, &stop, &leaseRaw)
+	lease, leaseErr := parseAssignmentLease(leaseRaw)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (atomID != identity.AtomID || targetNode != nodeID || generation != identity.Generation || replica != identity.Replica || epoch != identity.FencingEpoch || (state != string(AssignmentStarting) && state != string(AssignmentRunning)) || stop != "" || leaseErr != nil || !now.Before(lease)) {
+		return BondNetworkView{}, ErrNodeUnauthorized
+	}
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return BondNetworkView{}, err
+	}
+	view, err := s.ListBondNetworkView(ctx, nodeID, identity.AtomID, identity.Generation)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	view.ValidUntil = earlierBoundary(view.ValidUntil, lease)
+	tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	defer tx.Rollback()
+	targetSpec, err := atomSpecAtRevision(ctx, tx, identity.AtomID, identity.Generation)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	targetService := targetSpec.ServiceIdentity()
+	rows, err := tx.QueryContext(ctx, `SELECT e.endpoint_json,a.id,a.atom_id,a.generation,a.replica_index,a.fencing_epoch,a.target_node_id,a.state,a.stop_requested_at,a.lease_expires_at,n.status FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id JOIN enrolled_nodes n ON n.id=e.node_id`)
+	if err != nil {
+		return BondNetworkView{}, err
+	}
+	peerByID := map[string]NodeOverlay{}
+	for _, peer := range view.Peers {
+		peerByID[peer.NodeID] = peer
+	}
+	ingressByKey := map[string]BondIngressRule{}
+	for rows.Next() {
+		var raw []byte
+		var assignmentID, atomID, targetNode, state, stop, leaseRaw, nodeStatus string
+		var generation, epoch int64
+		var replica int
+		if err := rows.Scan(&raw, &assignmentID, &atomID, &generation, &replica, &epoch, &targetNode, &state, &stop, &leaseRaw, &nodeStatus); err != nil {
+			rows.Close()
+			return BondNetworkView{}, err
+		}
+		var endpoint EndpointRecord
+		if err := json.Unmarshal(raw, &endpoint); err != nil {
+			rows.Close()
+			return BondNetworkView{}, err
+		}
+		endpointState := normalizedEndpointState(endpoint)
+		if (endpointState != EndpointClaimed && endpointState != EndpointReady) || endpoint.Evidence == nil || !endpointPublicationProofLive(endpoint, now) || nodeStatus != NodeStatusApproved || stop != "" || (state != string(AssignmentStarting) && state != string(AssignmentRunning)) {
+			continue
+		}
+		if endpoint.Endpoint.Identity.AssignmentID != assignmentID || endpoint.Endpoint.Identity.AtomID != atomID || endpoint.Endpoint.Identity.Generation != generation || endpoint.Endpoint.Identity.Replica != replica || endpoint.Endpoint.Identity.FencingEpoch != epoch || endpoint.Endpoint.NodeID != targetNode {
+			rows.Close()
+			return BondNetworkView{}, fmt.Errorf("%w: ingress source endpoint identity mismatch", ErrInvalid)
+		}
+		sourceLease, err := parseAssignmentLease(leaseRaw)
+		if err != nil {
+			rows.Close()
+			return BondNetworkView{}, err
+		}
+		if !now.Before(sourceLease) {
+			continue
+		}
+		sourceSpec, err := atomSpecAtRevision(ctx, tx, atomID, generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			rows.Close()
+			return BondNetworkView{}, err
+		}
+		if sourceSpec.ServiceIdentity() != endpoint.Endpoint.Service {
+			continue
+		}
+		overlay, exists, err := getNodeOverlayTx(ctx, tx, targetNode)
+		if err != nil {
+			rows.Close()
+			return BondNetworkView{}, err
+		}
+		if !exists || !addressInOverlay(overlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
+			continue
+		}
+		for _, bond := range sourceSpec.Network.Bonds {
+			destination, protocol, validationErr := bond.ValidateFor(sourceSpec.ServiceIdentity())
+			if validationErr != nil {
+				rows.Close()
+				return BondNetworkView{}, fmt.Errorf("%w: invalid stored ingress Bond: %s", ErrInvalid, validationErr)
+			}
+			if destination != targetService {
+				continue
+			}
+			validUntil := earlierBoundary(earlierBoundary(endpoint.ValidUntil, sourceLease), view.ValidUntil)
+			if validUntil.IsZero() || !now.Before(validUntil) {
+				continue
+			}
+			key := assignmentID + "/" + string(protocol)
+			rule := ingressByKey[key]
+			if rule.Source.Identity.AssignmentID == "" {
+				rule = BondIngressRule{Source: endpoint.Endpoint, Protocol: protocol, ValidUntil: validUntil, Ports: []uint16{}}
+			} else {
+				rule.ValidUntil = earlierBoundary(rule.ValidUntil, validUntil)
+			}
+			rule.Ports = append(rule.Ports, bond.Ports...)
+			ingressByKey[key] = rule
+			view.ValidUntil = earlierBoundary(view.ValidUntil, validUntil)
+			if targetNode != nodeID {
+				peerByID[targetNode] = overlay
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return BondNetworkView{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return BondNetworkView{}, err
+	}
+	view.IngressRules = []BondIngressRule{}
+	for _, rule := range ingressByKey {
+		sort.Slice(rule.Ports, func(i, j int) bool { return rule.Ports[i] < rule.Ports[j] })
+		rule.Ports = compactBondPorts(rule.Ports)
+		view.IngressRules = append(view.IngressRules, rule)
+	}
+	view.Peers = view.Peers[:0]
+	for _, peer := range peerByID {
+		view.Peers = append(view.Peers, peer)
+	}
+	sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].NodeID < view.Peers[j].NodeID })
+	sort.Slice(view.IngressRules, func(i, j int) bool {
+		a, b := view.IngressRules[i], view.IngressRules[j]
+		if a.Source.Identity.AssignmentID != b.Source.Identity.AssignmentID {
+			return a.Source.Identity.AssignmentID < b.Source.Identity.AssignmentID
+		}
+		return a.Protocol < b.Protocol
+	})
+	return view, nil
 }

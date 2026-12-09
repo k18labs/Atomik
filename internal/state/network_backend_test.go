@@ -127,9 +127,11 @@ type bondNetworkBackend interface {
 	MarkAssignmentStarted(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	PublishAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, EndpointRecord) (EndpointRecord, error)
 	PublishVerifiedAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
+	ClaimAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity, int64, int64, time.Time, EndpointRecord, network.Evidence) (EndpointRecord, error)
 	WithdrawAssignmentEndpoint(context.Context, string, string, network.AssignmentIdentity) error
 	WithdrawAssignmentEndpointVersion(context.Context, string, string, network.AssignmentIdentity, int64) error
 	ListBondNetworkView(context.Context, string, string, int64) (BondNetworkView, error)
+	ListBondNetworkViewForAssignment(context.Context, string, network.AssignmentIdentity) (BondNetworkView, error)
 	RequestAssignmentStop(context.Context, string, string, int64) (AssignmentRecord, error)
 	MarkAssignmentStopped(context.Context, string, string, string, int64) (AssignmentRecord, error)
 	RevokeNodeAudited(context.Context, string, string) error
@@ -231,7 +233,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 		}
 		lease := time.Minute
 		if i == 1 {
-			lease = 300 * time.Millisecond
+			lease = time.Minute
 		}
 		createdAssignments, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", created.Metadata.ID, created.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[i]}}, time.Minute, lease)
 		if err != nil {
@@ -272,6 +274,54 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil || published.Version != 1 {
 		t.Fatalf("publish web endpoint=%#v err=%v", published, err)
 	}
+	// A claimed source address is reserved and visible only as an exact
+	// destination ingress rule; it is not advertised as a ready destination.
+	sourceIdentity := toIdentity(assignments[0])
+	sourceEndpoint := makeEndpoint(assignments[0], ids[0], prefix+"/client", testPrivatePrefix(prefix+"-endpoints", 0).Addr().Next().String())
+	sourceView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[0], sourceIdentity)
+	if err != nil {
+		t.Fatalf("get exact source view before claim: %v", err)
+	}
+	claimProof := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: sourceIdentity, NamespaceInode: 99, WorkloadAddress: sourceEndpoint.Endpoint.OverlayAddress, OverlayAddress: sourceEndpoint.Endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: sourceView.Version, VerifiedAt: time.Now().UTC()}
+	claim, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[0], sourceIdentity, 0, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof)
+	if err != nil || claim.State != EndpointClaimed || claim.Ready {
+		t.Fatalf("claim=%+v err=%v", claim, err)
+	}
+	if _, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[1], sourceIdentity, claim.Version, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof); !errors.Is(err, ErrNodeUnauthorized) {
+		t.Fatalf("wrong claim certificate error=%v", err)
+	}
+	wrongOwner := sourceIdentity
+	wrongOwner.AssignmentID = "assignment-not-owned-by-node"
+	if _, err := backend.ListBondNetworkViewForAssignment(ctx, ids[0], wrongOwner); !errors.Is(err, ErrNodeUnauthorized) && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("assignment owned by another node error=%v", err)
+	}
+	staleClaim := sourceIdentity
+	staleClaim.FencingEpoch++
+	if _, err := backend.ClaimAssignmentEndpoint(ctx, ids[0], fingerprints[0], staleClaim, claim.Version, sourceView.Version, sourceView.ValidUntil, sourceEndpoint, claimProof); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale claim epoch error=%v", err)
+	}
+	targetView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(assignments[1]))
+	if err != nil || len(targetView.Endpoints) != 0 || len(targetView.IngressRules) != 1 {
+		t.Fatalf("destination scoped ingress view=%+v err=%v", targetView, err)
+	}
+	ingress := targetView.IngressRules[0]
+	if ingress.Source != sourceEndpoint.Endpoint || ingress.Protocol != domain.BondTCP || len(ingress.Ports) != 1 || ingress.Ports[0] != 8080 || !targetView.ValidUntil.Before(sourceView.ValidUntil) && !targetView.ValidUntil.Equal(sourceView.ValidUntil) {
+		t.Fatalf("incorrect ingress authorization/deadline: %+v view=%+v", ingress, targetView)
+	}
+	sourceOutbound, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
+	if err != nil || len(sourceOutbound.Endpoints) != 1 || sourceOutbound.Endpoints[0].Endpoint.Identity != toIdentity(assignments[1]) {
+		t.Fatalf("claim leaked into ready outbound endpoint view: %+v err=%v", sourceOutbound.Endpoints, err)
+	}
+	if err := backend.WithdrawAssignmentEndpointVersion(ctx, ids[0], fingerprints[0], sourceIdentity, claim.Version); err != nil {
+		t.Fatalf("withdraw source claim: %v", err)
+	}
+	if _, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(assignments[1])); err != nil {
+		t.Fatalf("read destination view before lease revoke: %v", err)
+	}
+	withdrawnView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(assignments[1]))
+	if err != nil || len(withdrawnView.IngressRules) != 0 {
+		t.Fatalf("withdrawn claim remained in destination ingress view: %+v err=%v", withdrawnView.IngressRules, err)
+	}
 	if err := backend.WithdrawAssignmentEndpointVersion(ctx, ids[1], fingerprints[1], toIdentity(assignments[1]), 0); !errors.Is(err, ErrConflict) {
 		t.Fatalf("delayed unhealthy report with stale endpoint version error=%v, want ErrConflict", err)
 	}
@@ -292,8 +342,29 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 		t.Fatalf("same-epoch address replacement error=%v; want immutable-address conflict", err)
 	}
 	hiddenEndpoint := makeEndpoint(assignments[2], ids[2], prefix+"/secret", testPrivatePrefix(prefix+"-endpoints", 2).Addr().Next().String())
-	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[2], fingerprints[2], toIdentity(assignments[2]), 0, hiddenEndpoint); err != nil {
-		t.Fatalf("publish unrelated endpoint: %v", err)
+	hiddenView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[2], toIdentity(assignments[2]))
+	if err != nil {
+		t.Fatalf("read unrelated source assignment view: %v", err)
+	}
+	hiddenAtom, err := backend.GetAtom(ctx, assignments[2].AtomID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiddenInstall := network.InstallRequest{Spec: hiddenAtom.Spec, Identity: toIdentity(assignments[2]), NodeID: ids[2], LocalEndpoint: hiddenEndpoint.Endpoint, ViewVersion: hiddenView.Version, ViewValidUntil: hiddenView.ValidUntil}
+	hiddenDigest, err := network.PolicyDigest(hiddenInstall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiddenEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: toIdentity(assignments[2]), NamespaceInode: 100, WorkloadAddress: netip.MustParseAddr("10.20.0.100"), OverlayAddress: hiddenEndpoint.Endpoint.OverlayAddress, PolicyDigest: hiddenDigest, ViewVersion: hiddenView.Version, VerifiedAt: time.Now().UTC()}
+	if _, err := backend.ClaimAssignmentEndpoint(ctx, ids[2], fingerprints[2], toIdentity(assignments[2]), 0, hiddenView.Version, hiddenView.ValidUntil, hiddenEndpoint, hiddenEvidence); err != nil {
+		t.Fatalf("claim unrelated endpoint: %v", err)
+	}
+	webIngressView, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(assignments[1]))
+	if err != nil || len(webIngressView.IngressRules) != 0 {
+		t.Fatalf("unbonded claimed source leaked into destination ingress: %+v err=%v", webIngressView.IngressRules, err)
+	}
+	if outbound, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation); err != nil || len(outbound.Endpoints) != 1 || outbound.Endpoints[0].Endpoint.Identity != toIdentity(assignments[1]) {
+		t.Fatalf("unbonded claim leaked into outbound endpoints: %+v err=%v", outbound.Endpoints, err)
 	}
 	view, err := backend.ListBondNetworkView(ctx, ids[0], assignments[0].AtomID, assignments[0].Generation)
 	if err != nil {
@@ -497,6 +568,9 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(leaseAssignment)); err != nil {
+		t.Fatalf("assignment-scoped view before lease expiry: %v", err)
+	}
 	leaseEndpoint := makeEndpoint(leaseAssignment, ids[1], prefix+"/lease-target", testPrivatePrefix(prefix+"-endpoints", 1).Addr().Next().Next().Next().Next().Next().String())
 	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 0, leaseEndpoint); err != nil {
 		t.Fatalf("publish lease-boundary endpoint: %v", err)
@@ -553,6 +627,9 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if !time.Now().UTC().After(leaseView.ValidUntil) {
 		t.Fatalf("view validity boundary %s has not elapsed", leaseView.ValidUntil)
 	}
+	if _, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(leaseAssignment)); !errors.Is(err, ErrNodeUnauthorized) {
+		t.Fatalf("assignment-scoped view after lease expiry error=%v", err)
+	}
 	refreshedLeaseView, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
 	if err != nil || len(refreshedLeaseView.Endpoints) != 0 || refreshedLeaseView.EvaluatedAt.Before(leaseView.ValidUntil) {
 		t.Fatalf("refreshed view after explicit validity boundary=%#v err=%v; prior version %d is expired", refreshedLeaseView, err, leaseView.Version)
@@ -567,5 +644,11 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	afterRevoke, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
 	if err != nil || afterRevoke.Version <= beforeRevoke.Version {
 		t.Fatalf("view version after node revocation=%d err=%v; want advance from %d", afterRevoke.Version, err, beforeRevoke.Version)
+	}
+	if err := backend.RevokeNodeAudited(ctx, "bond-admin", ids[1]); err != nil {
+		t.Fatalf("revoke destination node: %v", err)
+	}
+	if _, err := backend.ListBondNetworkViewForAssignment(ctx, ids[1], toIdentity(leaseAssignment)); !errors.Is(err, ErrNodeUnauthorized) {
+		t.Fatalf("revoked destination assignment view error=%v", err)
 	}
 }

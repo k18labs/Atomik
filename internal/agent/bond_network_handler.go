@@ -45,6 +45,8 @@ func NewBondNetworkHandler(store BondNetworkStore) http.Handler {
 			serveBondNetworkView(w, r, store)
 		case "/v1/agent/bond-endpoints":
 			serveBondEndpointPublication(w, r, store)
+		case "/v1/agent/bond-endpoint-claims":
+			serveBondEndpointClaim(w, r, store)
 		default:
 			http.NotFound(w, r)
 		}
@@ -62,7 +64,7 @@ func serveBondNetworkView(w http.ResponseWriter, r *http.Request, store BondNetw
 		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
 		return
 	}
-	nodeID, atomID, generation, minimumVersion, ok := bondNetworkViewQuery(r.URL.RawQuery)
+	nodeID, identity, minimumVersion, ok := bondNetworkViewQuery(r.URL.RawQuery)
 	if !ok {
 		http.Error(w, "invalid Bond network view query", http.StatusBadRequest)
 		return
@@ -76,7 +78,7 @@ func serveBondNetworkView(w http.ResponseWriter, r *http.Request, store BondNetw
 		http.Error(w, "node is not authorized", http.StatusForbidden)
 		return
 	}
-	view, err := store.ListBondNetworkView(r.Context(), nodeID, atomID, generation)
+	view, err := store.ListBondNetworkViewForAssignment(r.Context(), nodeID, identity)
 	if err != nil {
 		writeBondNetworkError(w, err)
 		return
@@ -92,35 +94,52 @@ func serveBondNetworkView(w http.ResponseWriter, r *http.Request, store BondNetw
 	writeBondJSON(w, view)
 }
 
-func bondNetworkViewQuery(rawQuery string) (string, string, int64, int64, bool) {
+func bondNetworkViewQuery(rawQuery string) (string, network.AssignmentIdentity, int64, bool) {
 	query, err := url.ParseQuery(rawQuery)
-	if err != nil || len(query) < 3 || len(query) > 4 || len(query["node_id"]) != 1 || len(query["atom_id"]) != 1 || len(query["generation"]) != 1 {
-		return "", "", 0, 0, false
+	if err != nil || len(query) < 6 || len(query) > 7 {
+		return "", network.AssignmentIdentity{}, 0, false
 	}
-	nodeID, atomID := query.Get("node_id"), query.Get("atom_id")
-	if !validToken(nodeID, 128, false) || !validToken(atomID, 128, false) {
-		return "", "", 0, 0, false
+	for _, key := range []string{"node_id", "atom_id", "generation", "assignment_id", "replica", "fencing_epoch"} {
+		if len(query[key]) != 1 {
+			return "", network.AssignmentIdentity{}, 0, false
+		}
+	}
+	nodeID, atomID, assignmentID := query.Get("node_id"), query.Get("atom_id"), query.Get("assignment_id")
+	if !validToken(nodeID, 128, false) || !validToken(atomID, 128, false) || !validToken(assignmentID, 128, false) {
+		return "", network.AssignmentIdentity{}, 0, false
 	}
 	generation, err := strconv.ParseInt(query.Get("generation"), 10, 64)
 	if err != nil || generation < 1 {
-		return "", "", 0, 0, false
+		return "", network.AssignmentIdentity{}, 0, false
 	}
-	var minimumVersion int64
+	replica, err := strconv.Atoi(query.Get("replica"))
+	if err != nil || replica < 0 {
+		return "", network.AssignmentIdentity{}, 0, false
+	}
+	epoch, err := strconv.ParseInt(query.Get("fencing_epoch"), 10, 64)
+	if err != nil || epoch < 1 {
+		return "", network.AssignmentIdentity{}, 0, false
+	}
+	identity := network.AssignmentIdentity{AtomID: atomID, Generation: generation, Replica: replica, AssignmentID: assignmentID, FencingEpoch: epoch}
+	if identity.Validate() != nil {
+		return "", network.AssignmentIdentity{}, 0, false
+	}
+	minimumVersion := int64(0)
 	if values, exists := query["min_version"]; exists {
 		if len(values) != 1 {
-			return "", "", 0, 0, false
+			return "", network.AssignmentIdentity{}, 0, false
 		}
 		minimumVersion, err = strconv.ParseInt(values[0], 10, 64)
 		if err != nil || minimumVersion < 0 {
-			return "", "", 0, 0, false
+			return "", network.AssignmentIdentity{}, 0, false
 		}
 	}
 	for key := range query {
-		if key != "node_id" && key != "atom_id" && key != "generation" && key != "min_version" {
-			return "", "", 0, 0, false
+		if key != "node_id" && key != "atom_id" && key != "generation" && key != "assignment_id" && key != "replica" && key != "fencing_epoch" && key != "min_version" {
+			return "", network.AssignmentIdentity{}, 0, false
 		}
 	}
-	return nodeID, atomID, generation, minimumVersion, true
+	return nodeID, identity, minimumVersion, true
 }
 
 func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
@@ -199,7 +218,7 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		http.Error(w, "invalid stored workload revision", http.StatusConflict)
 		return
 	}
-	view, err := store.ListBondNetworkView(r.Context(), nodeID, identity.AtomID, identity.Generation)
+	view, err := store.ListBondNetworkViewForAssignment(r.Context(), nodeID, identity)
 	if err != nil {
 		writeBondNetworkError(w, err)
 		return
@@ -209,14 +228,7 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		return
 	}
 	if request.Evidence.ViewVersion == view.Version {
-		destinations := make([]network.Endpoint, 0, len(view.Endpoints))
-		for _, endpoint := range view.Endpoints {
-			if !endpoint.Ready {
-				continue
-			}
-			destinations = append(destinations, endpoint.Endpoint)
-		}
-		install := network.InstallRequest{Spec: spec, Identity: identity, NodeID: nodeID, LocalEndpoint: request.Endpoint, DestinationEndpoints: destinations, ViewVersion: view.Version}
+		install := bondInstallRequest(spec, identity, nodeID, request.Endpoint, view)
 		digest, digestErr := network.PolicyDigest(install)
 		if digestErr != nil || digest != request.Evidence.PolicyDigest {
 			http.Error(w, "Bond provider evidence does not match the authorized policy", http.StatusConflict)
@@ -229,6 +241,110 @@ func serveBondEndpointPublication(w http.ResponseWriter, r *http.Request, store 
 		return
 	}
 	writeBondJSON(w, endpointRecord)
+}
+
+type BondEndpointClaimRequest struct {
+	ExpectedVersion int64            `json:"expected_version"`
+	Endpoint        network.Endpoint `json:"endpoint"`
+	Evidence        network.Evidence `json:"evidence"`
+}
+
+func serveBondEndpointClaim(w http.ResponseWriter, r *http.Request, store BondNetworkStore) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	peer, ok := peerIdentity(r)
+	if !ok {
+		http.Error(w, "verified client certificate required", http.StatusUnauthorized)
+		return
+	}
+	nodeID, ok := assignmentNodeID(r.URL.RawQuery)
+	if !ok {
+		http.Error(w, "invalid Bond endpoint claim query", http.StatusBadRequest)
+		return
+	}
+	approved, err := approvedAssignmentNode(r, store, nodeID, peer.fingerprint)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	if !approved {
+		http.Error(w, "node is not authorized", http.StatusForbidden)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBondPublicationBody)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var request BondEndpointClaimRequest
+	if err := dec.Decode(&request); err != nil {
+		writeBondDecodeError(w, err)
+		return
+	}
+	var extra any
+	if !errors.Is(dec.Decode(&extra), io.EOF) {
+		http.Error(w, "invalid Bond endpoint claim", http.StatusBadRequest)
+		return
+	}
+	identity := request.Endpoint.Identity
+	if request.ExpectedVersion < 0 || request.Endpoint.NodeID != nodeID || request.Endpoint.Validate() != nil || identity.Validate() != nil {
+		http.Error(w, "invalid Bond endpoint claim", http.StatusBadRequest)
+		return
+	}
+	if err := request.Evidence.ValidateFor(identity); err != nil || request.Evidence.ProviderVersion != network.SupportedBondProviderVersion || request.Evidence.VerifiedAt.After(time.Now().UTC().Add(network.ProviderClockSkewTolerance)) || request.Evidence.OverlayAddress != request.Endpoint.OverlayAddress {
+		http.Error(w, "invalid Bond provider evidence", http.StatusBadRequest)
+		return
+	}
+	view, err := store.ListBondNetworkViewForAssignment(r.Context(), nodeID, identity)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	if err := validateBondNetworkView(view, time.Now().UTC()); err != nil || request.Evidence.ViewVersion != view.Version {
+		http.Error(w, "stale or invalid Bond network view", http.StatusConflict)
+		return
+	}
+	revision, err := store.GetRevision(r.Context(), identity.AtomID, identity.Generation)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	var spec domain.AtomSpec
+	if err := json.Unmarshal(revision.Spec, &spec); err != nil {
+		http.Error(w, "invalid stored workload revision", http.StatusConflict)
+		return
+	}
+	install := bondInstallRequest(spec, identity, nodeID, request.Endpoint, view)
+	digest, err := network.PolicyDigest(install)
+	if err != nil || digest != request.Evidence.PolicyDigest {
+		http.Error(w, "Bond provider evidence does not match the authorized policy", http.StatusConflict)
+		return
+	}
+	claimed, err := store.ClaimAssignmentEndpoint(r.Context(), nodeID, peer.fingerprint, identity, request.ExpectedVersion, view.Version, view.ValidUntil, state.EndpointRecord{Endpoint: request.Endpoint}, request.Evidence)
+	if err != nil {
+		writeBondNetworkError(w, err)
+		return
+	}
+	writeBondJSON(w, claimed)
+}
+
+func bondInstallRequest(spec domain.AtomSpec, identity network.AssignmentIdentity, nodeID string, local network.Endpoint, view state.BondNetworkView) network.InstallRequest {
+	install := network.InstallRequest{Spec: spec, Identity: identity, NodeID: nodeID, LocalEndpoint: local, ViewVersion: view.Version, ViewValidUntil: view.ValidUntil}
+	for _, record := range view.Endpoints {
+		if record.Ready && record.State == state.EndpointReady {
+			install.DestinationEndpoints = append(install.DestinationEndpoints, record.Endpoint)
+		}
+	}
+	for _, peer := range view.Peers {
+		if peer.NodeID != nodeID {
+			install.Peers = append(install.Peers, network.NodePeer{NodeID: peer.NodeID, UnderlayAddress: peer.UnderlayAddress, ListenPort: peer.ListenPort, OverlayCIDR: peer.OverlayCIDR, PublicKey: peer.PublicKey})
+		}
+	}
+	for _, rule := range view.IngressRules {
+		install.IngressRules = append(install.IngressRules, network.IngressRule{Source: rule.Source, Protocol: rule.Protocol, Ports: rule.Ports, ValidUntil: rule.ValidUntil})
+	}
+	return install
 }
 
 func writeBondDecodeError(w http.ResponseWriter, err error) {
@@ -255,11 +371,16 @@ func validateBondNetworkView(view state.BondNetworkView, now time.Time) error {
 		seenPeers[peer.NodeID] = struct{}{}
 	}
 	for _, endpoint := range view.Endpoints {
-		if !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
+		if endpoint.State != state.EndpointReady || !endpoint.Ready || endpoint.Version < 1 || endpoint.PublishedAt.IsZero() || endpoint.Endpoint.Validate() != nil {
 			return fmt.Errorf("invalid endpoint view")
 		}
 		if endpoint.Evidence != nil && (endpoint.ValidUntil.IsZero() || !endpoint.ValidUntil.After(view.EvaluatedAt)) {
 			return fmt.Errorf("invalid endpoint proof validity")
+		}
+	}
+	for _, rule := range view.IngressRules {
+		if rule.Source.Validate() != nil || (rule.Protocol != domain.BondTCP && rule.Protocol != domain.BondUDP) || len(rule.Ports) == 0 || rule.ValidUntil.IsZero() || !rule.ValidUntil.After(view.EvaluatedAt) {
+			return fmt.Errorf("invalid ingress rule")
 		}
 	}
 	return nil

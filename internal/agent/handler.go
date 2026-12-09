@@ -31,7 +31,7 @@ func NewHandler(store Store) http.Handler {
 		bonds = NewBondNetworkHandler(bondStore)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/agent/bond-network-view" || r.URL.Path == "/v1/agent/bond-endpoints" {
+		if r.URL.Path == "/v1/agent/bond-network-view" || r.URL.Path == "/v1/agent/bond-endpoints" || r.URL.Path == "/v1/agent/bond-endpoint-claims" {
 			if bonds == nil {
 				http.Error(w, "Bond network protocol unavailable", http.StatusNotImplemented)
 				return

@@ -36,10 +36,14 @@ type bondViewCursor struct {
 // the durable view version backward. Callers must discard the result at
 // ValidUntil even when a refresh returns the same version.
 func (c *Client) GetBondNetworkView(ctx context.Context, nodeID, atomID string, generation int64, minimumVersions ...int64) (BondNetworkView, error) {
+	return BondNetworkView{}, errors.New("exact assignment identity is required for a Bond network view")
+}
+
+func (c *Client) GetBondNetworkViewForAssignment(ctx context.Context, nodeID string, identity network.AssignmentIdentity, minimumVersions ...int64) (BondNetworkView, error) {
 	if err := c.validateNodeID(nodeID); err != nil {
 		return BondNetworkView{}, err
 	}
-	if !validToken(atomID, 128, false) || generation < 1 || len(minimumVersions) > 1 {
+	if err := identity.Validate(); err != nil || len(minimumVersions) > 1 {
 		return BondNetworkView{}, errors.New("invalid Bond network view identity")
 	}
 	minimumVersion := int64(0)
@@ -49,7 +53,7 @@ func (c *Client) GetBondNetworkView(ctx context.Context, nodeID, atomID string, 
 			return BondNetworkView{}, errors.New("invalid Bond network view version")
 		}
 	}
-	key := nodeID + "/" + atomID + "/" + strconv.FormatInt(generation, 10)
+	key := nodeID + "/" + identity.AssignmentID + "/" + strconv.FormatInt(identity.FencingEpoch, 10)
 	c.bondViewMu.Lock()
 	previous, seen := c.bondViews[key]
 	c.bondViewMu.Unlock()
@@ -60,9 +64,12 @@ func (c *Client) GetBondNetworkView(ctx context.Context, nodeID, atomID string, 
 	u.Path = "/v1/agent/bond-network-view"
 	u.RawPath = ""
 	query := url.Values{
-		"node_id":    []string{nodeID},
-		"atom_id":    []string{atomID},
-		"generation": []string{strconv.FormatInt(generation, 10)},
+		"node_id":       []string{nodeID},
+		"atom_id":       []string{identity.AtomID},
+		"generation":    []string{strconv.FormatInt(identity.Generation, 10)},
+		"assignment_id": []string{identity.AssignmentID},
+		"replica":       []string{strconv.Itoa(identity.Replica)},
+		"fencing_epoch": []string{strconv.FormatInt(identity.FencingEpoch, 10)},
 	}
 	if minimumVersion > 0 {
 		query.Set("min_version", strconv.FormatInt(minimumVersion, 10))
@@ -131,14 +138,54 @@ func (c *Client) GetBondNetworkView(ctx context.Context, nodeID, atomID string, 
 
 func bondViewDigest(view BondNetworkView) ([32]byte, error) {
 	payload, err := json.Marshal(struct {
-		Version   int64                  `json:"version"`
-		Peers     []state.NodeOverlay    `json:"peers"`
-		Endpoints []state.EndpointRecord `json:"endpoints"`
-	}{Version: view.Version, Peers: view.Peers, Endpoints: view.Endpoints})
+		Version      int64                   `json:"version"`
+		Peers        []state.NodeOverlay     `json:"peers"`
+		Endpoints    []state.EndpointRecord  `json:"endpoints"`
+		IngressRules []state.BondIngressRule `json:"ingress_rules"`
+	}{Version: view.Version, Peers: view.Peers, Endpoints: view.Endpoints, IngressRules: view.IngressRules})
 	if err != nil {
 		return [32]byte{}, err
 	}
 	return sha256.Sum256(payload), nil
+}
+
+func (c *Client) ClaimBondEndpoint(ctx context.Context, nodeID string, claim BondEndpointClaimRequest) (state.EndpointRecord, error) {
+	if err := c.validateNodeID(nodeID); err != nil {
+		return state.EndpointRecord{}, err
+	}
+	if claim.ExpectedVersion < 0 || claim.Endpoint.NodeID != nodeID || claim.Endpoint.Validate() != nil || claim.Evidence.ValidateFor(claim.Endpoint.Identity) != nil {
+		return state.EndpointRecord{}, errors.New("invalid Bond endpoint claim")
+	}
+	body, err := json.Marshal(claim)
+	if err != nil || len(body) > maxBondPublicationBody {
+		return state.EndpointRecord{}, errors.New("invalid Bond endpoint claim")
+	}
+	u := *c.serverURL
+	u.Path = "/v1/agent/bond-endpoint-claims"
+	u.RawPath = ""
+	u.RawQuery = url.Values{"node_id": []string{nodeID}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return state.EndpointRecord{}, errors.New("unable to create Bond endpoint claim")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return state.EndpointRecord{}, errors.New("Bond endpoint claim request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return state.EndpointRecord{}, fmt.Errorf("Bond endpoint claim returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAssignmentResponse+1))
+	if err != nil || len(data) > maxAssignmentResponse {
+		return state.EndpointRecord{}, errors.New("invalid Bond endpoint claim response")
+	}
+	var record state.EndpointRecord
+	if err := json.Unmarshal(data, &record); err != nil || record.State != state.EndpointClaimed || record.Ready || record.Endpoint != claim.Endpoint || record.Evidence == nil || !record.Evidence.Equal(claim.Evidence) {
+		return state.EndpointRecord{}, errors.New("invalid Bond endpoint claim response")
+	}
+	return record, nil
 }
 
 // PublishBondEndpoint reports one exact-epoch endpoint after provider

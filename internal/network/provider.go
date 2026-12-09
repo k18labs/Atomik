@@ -100,9 +100,19 @@ type InstallRequest struct {
 	NodeID               string
 	LocalEndpoint        Endpoint
 	DestinationEndpoints []Endpoint
+	IngressRules         []IngressRule
 	Peers                []NodePeer
 	ViewVersion          int64
 	ViewValidUntil       time.Time
+}
+
+// IngressRule authorizes one exact live source assignment to connect to this
+// workload. Rules are derived from authenticated destination-scoped state.
+type IngressRule struct {
+	Source     Endpoint            `json:"source"`
+	Protocol   domain.BondProtocol `json:"protocol"`
+	Ports      []uint16            `json:"ports"`
+	ValidUntil time.Time           `json:"valid_until"`
 }
 
 // NodePeer is the authenticated, public-only WireGuard configuration from a
@@ -226,6 +236,18 @@ func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]
 			return nil, nil, fmt.Errorf("%w: missing endpoint for %s", ErrInvalid, service)
 		}
 	}
+	for _, ingress := range r.IngressRules {
+		if err := ingress.Source.Validate(); err != nil || ingress.Source.Identity == r.Identity ||
+			(ingress.Protocol != domain.BondTCP && ingress.Protocol != domain.BondUDP) || len(ingress.Ports) == 0 || ingress.ValidUntil.IsZero() ||
+			!r.ViewValidUntil.IsZero() && ingress.ValidUntil.After(r.ViewValidUntil) {
+			return nil, nil, fmt.Errorf("%w: invalid or unbounded ingress authorization", ErrInvalid)
+		}
+		for _, port := range ingress.Ports {
+			if port == 0 {
+				return nil, nil, fmt.Errorf("%w: ingress port 0 is invalid", ErrInvalid)
+			}
+		}
+	}
 	peerByNode := make(map[string]NodePeer, len(r.Peers))
 	peerByKey := make(map[string]string, len(r.Peers))
 	for _, peer := range r.Peers {
@@ -254,6 +276,14 @@ func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]
 			peer, ok := peerByNode[endpoint.NodeID]
 			if !ok || !peer.OverlayCIDR.Contains(endpoint.OverlayAddress) {
 				return nil, nil, fmt.Errorf("%w: destination endpoint has no matching authorized peer", ErrInvalid)
+			}
+		}
+	}
+	for _, ingress := range r.IngressRules {
+		if ingress.Source.NodeID != r.NodeID {
+			peer, ok := peerByNode[ingress.Source.NodeID]
+			if !ok || !peer.OverlayCIDR.Contains(ingress.Source.OverlayAddress) {
+				return nil, nil, fmt.Errorf("%w: ingress source has no matching authorized peer", ErrInvalid)
 			}
 		}
 	}
@@ -294,13 +324,18 @@ func PolicyDigest(request InstallRequest) (string, error) {
 	}
 	peers := slices.Clone(request.Peers)
 	slices.SortFunc(peers, func(a, b NodePeer) int { return cmp.Compare(a.NodeID, b.NodeID) })
+	ingress := slices.Clone(request.IngressRules)
+	slices.SortFunc(ingress, func(a, b IngressRule) int {
+		return cmp.Or(cmp.Compare(a.Source.Identity.AssignmentID, b.Source.Identity.AssignmentID), cmp.Compare(a.Protocol, b.Protocol))
+	})
 	payload, err := json.Marshal(struct {
 		Version      int
 		Local        Endpoint
 		Rules        []policyRule
 		Destinations []Endpoint
 		Peers        []NodePeer
-	}{Version: 2, Local: request.LocalEndpoint, Rules: rules, Destinations: destinations, Peers: peers})
+		IngressRules []IngressRule
+	}{Version: 3, Local: request.LocalEndpoint, Rules: rules, Destinations: destinations, Peers: peers, IngressRules: ingress})
 	if err != nil {
 		return "", fmt.Errorf("encode network policy: %w", err)
 	}

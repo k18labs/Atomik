@@ -4,7 +4,7 @@
 
 **Goal:** Enforce and discover cross-node Bonds for native Linux workloads using WireGuard, isolated network namespaces, nftables, and assignment-fenced endpoint state.
 
-**Architecture:** Add a versioned Bond provider and endpoint catalog to the existing authenticated distributed-agent control plane. Agents exchange public WireGuard configuration and ready endpoint snapshots over enrolled-node mTLS; each agent installs a per-workload network namespace and default-deny policy before launching the pinned native executable. Endpoints are published only after configured health checks pass and are withdrawn before stop; exact assignment epochs govern recovery and cleanup.
+**Architecture:** Add a versioned Bond provider and endpoint catalog to the existing authenticated distributed-agent control plane. Agents exchange public WireGuard configuration and assignment-scoped views over enrolled-node mTLS; each agent installs a per-workload network namespace and default-deny policy before launching the pinned native executable. Exact provider-proved endpoint claims reserve addresses before health checks, but only ready endpoints appear in outbound discovery and DNS. Destination views contain only claimed/ready incoming source assignments authorized by the pinned Bond policy. Exact assignment epochs govern recovery and cleanup.
 
 **Tech Stack:** Go 1.27.4, SQLite and Etcd state backends, existing node mTLS API, Linux network namespaces, WireGuard (`golang.zx2c4.com/wireguard/wgctrl` at `v0.0.0-20241231184526-a9ab2273dd10`), rtnetlink (`github.com/vishvananda/netlink v1.3.1`), nftables (`github.com/google/nftables v0.3.0`), DNS (`github.com/miekg/dns v1.1.74`).
 
@@ -77,6 +77,8 @@
 - `PublishAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity AssignmentIdentity, expectedVersion, endpoint EndpointRecord) (EndpointRecord, error)` is idempotent for the same epoch and rejects stale epochs.
 - `WithdrawAssignmentEndpoint(ctx, nodeID, certificateFingerprint, identity AssignmentIdentity) error` withdraws only the exact current assignment epoch.
 - `ListBondNetworkView(ctx, nodeID, atomID, generation) (NetworkView, error)` returns only peers and ready endpoints authorized for that source Atom's Bonds.
+- Endpoint records have distinct `claimed`, `ready`, and `withdrawn` states. `ClaimAssignmentEndpoint` reserves the exact provider-evidenced endpoint before health without advertising it in outbound endpoint discovery.
+- `ListBondNetworkViewForAssignment(ctx,nodeID,identity)` verifies exact node/assignment/replica/generation/fencing epoch and returns incoming `IngressRules` only from live claimed/ready source assignments whose pinned Bond policy targets this destination service. Rules include exact source endpoint, protocol, ports, and proof/lease-bounded deadline.
 
 - [ ] Add shared backend conformance tests for unauthorized node, stale version, stale fencing epoch, duplicate publish, endpoint withdrawal, and authorization filtering.
 - [ ] Test atomic overlay publication rejects a prefix overlapping another enrolled node's allocation.
@@ -99,6 +101,8 @@
 
 **Interfaces:**
 - `GetBondNetworkView(ctx, nodeID, atomID, generation) (NetworkView, error)` uses the existing node mTLS identity and returns a versioned, authorization-filtered view.
+- GET views require exact `AssignmentIdentity`; a node-scoped view without assignment identity cannot authorize destination ingress.
+- `ClaimBondEndpoint` validates provider evidence and the exact destination-scoped view digest, then persists a non-ready claim. Healthy publication transitions the claim to ready; withdrawal tombstones the exact epoch.
 - `PublishBondEndpoint(ctx, nodeID, identity, evidence, health) error` validates certificate/node binding, assignment epoch, provider version, evidence digest, and health state.
 - Assignment envelopes carry the network-view version needed to reject stale snapshots; no private key is ever serialized.
 
@@ -122,6 +126,7 @@
 - `NewLinuxProvider(Config, StateStore, KernelOps) (*Provider, error)` validates host configuration and supports injectable kernel operations.
 - `Provider.ReserveEndpoint(ctx, AssignmentIdentity)` deterministically reserves a collision-safe address from the node overlay allocation; Task 6 places this exact address in `InstallRequest.LocalEndpoint`, and `Prepare` refuses to silently substitute a different address.
 - `InstallRequest` carries validated `NodePeer` records (node ID, underlay address/port, overlay prefix, public WireGuard key) from the authenticated network view; peers are sorted into the canonical policy digest.
+- `InstallRequest` also carries exact destination-scoped `IngressRules` (source endpoint, TCP/UDP ports, proof deadline); broad ingress is never inferred. Both peer and ingress sets are included in the canonical policy digest.
 - `(*Provider).Prepare(ctx, InstallRequest) (PreparedNetwork, error)` verifies the exact durable address reservation and records intent before kernel changes.
 - `(*Provider).Install(ctx, PreparedNetwork) (Evidence, error)` installs WireGuard peers/routes, per-assignment namespace/veth, DNS authorization, and Atomik-owned nftables policy, then reads kernel state back before returning evidence.
 - `Provider.Reconcile(ctx, InstallRequest, prior Evidence)` updates a live exact-epoch assignment for a newer view; shared node WireGuard peers/routes are reference-counted across assignment journals, while firewall/DNS policy remains per workload.
