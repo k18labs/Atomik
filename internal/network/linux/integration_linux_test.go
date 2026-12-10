@@ -259,14 +259,14 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("remove exact destination assignment: %v", err)
 	}
 	removedB = true
-	if err := provider.Remove(ctx, request.Identity, evidence); err != nil {
-		t.Fatalf("remove exact assignment: %v", err)
-	}
-	removed = true
 	gateway, err := store.Gateway(request.Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := provider.Remove(ctx, request.Identity, evidence); err != nil {
+		t.Fatalf("remove exact assignment: %v", err)
+	}
+	removed = true
 	for _, object := range installationObjects(provider.config, Reservation{Identity: request.Identity, Name: OpaqueName("ns", request.Identity), Address: address, Gateway: gateway, Request: request}, mustPlan(request)) {
 		if object.Kind == "wireguard" || object.Kind == "route" {
 			continue
