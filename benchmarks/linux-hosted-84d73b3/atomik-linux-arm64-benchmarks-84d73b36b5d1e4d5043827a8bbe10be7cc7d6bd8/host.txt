@@ -1,0 +1,7 @@
+revision=84d73b36b5d1e4d5043827a8bbe10be7cc7d6bd8
+runner=ubuntu-24.04-arm
+architecture=arm64
+kernel=Linux 7.0.0-1020-azure aarch64 GNU/Linux
+cpu=aarch64
+memory=15941 MiB
+go version go1.27.4 linux/arm64

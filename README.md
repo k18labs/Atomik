@@ -204,7 +204,7 @@ Linux is the target execution platform. Cross-platform compilation is useful for
 
 The release sequence and acceptance criteria are in [`DESIGN.md`](DESIGN.md), starting with a single-node native workload MVP, then staged deployments, distributed agents, OCI, security contracts and Bonds, WASI, HA, and production release gates.
 
-Run the deterministic scheduler benchmark with `go run ./cmd/atomik-bench`; methodology and a recorded Windows development-host run are in [`benchmarks/README.md`](benchmarks/README.md).
+Run the deterministic scheduler benchmark with `go run ./cmd/atomik-bench`; methodology and five-run Linux amd64/arm64 baselines are in [`benchmarks/README.md`](benchmarks/README.md).
 
 ## License
 

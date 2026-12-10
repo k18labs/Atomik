@@ -1,0 +1,7 @@
+revision=84d73b36b5d1e4d5043827a8bbe10be7cc7d6bd8
+runner=ubuntu-24.04
+architecture=amd64
+kernel=Linux 7.0.0-1018-aws x86_64 GNU/Linux
+cpu=Intel(R) Xeon(R) 6975P-C
+memory=15702 MiB
+go version go1.27.4 linux/amd64

@@ -1,0 +1,19 @@
+{
+  "measured_at_utc": "2026-12-10T20:12:21Z",
+  "source_revision": "84d73b36b5d1e4d5043827a8bbe10be7cc7d6bd8",
+  "operation": "sqlite_audited_create",
+  "backend": "sqlite_wal_synchronous_full",
+  "hardware": "Intel(R) Xeon(R) 6975P-C; 15702 MiB; GitHub-hosted ubuntu-24.04",
+  "go_version": "go1.27.4",
+  "os": "linux",
+  "architecture": "amd64",
+  "cpu_count": 4,
+  "gomaxprocs": 4,
+  "samples": 100,
+  "warmup_operations": 10,
+  "p50_latency_us": 229.883,
+  "p95_latency_us": 279.674,
+  "p99_latency_us": 464.069,
+  "mean_latency_us": 221.96464000000006,
+  "operations_per_second": 4503.756110077024
+}

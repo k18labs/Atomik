@@ -146,11 +146,25 @@ from the Actions tab or with:
 gh workflow run performance.yml --repo k18labs/Atomik --ref main
 ```
 
+The first five-run sample is recorded under
+[`linux-hosted-84d73b3`](linux-hosted-84d73b3) for source revision
+`84d73b36b5d1e4d5043827a8bbe10be7cc7d6bd8`. It ran on GitHub-hosted
+`ubuntu-24.04` (Intel Xeon 6975P-C, 4 vCPUs, 15.7 GiB) and
+`ubuntu-24.04-arm` (AArch64, 4 vCPUs, 15.9 GiB), both with Go 1.27.4.
+Across five runs, the 10-node/10-replica scheduler scenario had median per-run
+sample-mean p95 latency of 30.5 µs on amd64 and 38.9 µs on arm64. Audited
+SQLite create median p50/p95/p99 latencies were 268/322/521 µs on amd64 and
+562/1,103/1,926 µs on arm64. Native `/bin/sleep` lifecycle median durable-start
+p50/p95/p99 was 0.87/1.06/1.25 ms on amd64 and 1.68/2.13/2.55 ms on arm64;
+stop/cleanup was 1.58/1.94/2.35 ms and 2.63/3.08/3.26 ms, respectively. The
+sampled workload RSS is a single-process fixture, not Atomik daemon or peak
+RSS.
+
 These hosted-runner samples provide repeatable native-architecture baselines.
 They do not replace repeated measurements on representative operator hardware,
 or measure sustained CPU, concurrent workload capacity, full deployment
-latency, or recovery time. The broader performance targets in DESIGN.md §20
-remain open until those measurements are recorded.
+latency, idle control-plane/agent RSS, or recovery time. The broader performance
+targets in DESIGN.md §20 remain open until those measurements are recorded.
 
 An idle standalone daemon built from the source tree corresponding to commit
 `e115874` was started in a Go 1.27.4 Linux AMD64 container under Docker Desktop

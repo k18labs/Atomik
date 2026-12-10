@@ -1,0 +1,20 @@
+{
+  "measured_at_utc": "2026-12-10T20:12:28Z",
+  "source_revision": "84d73b36b5d1e4d5043827a8bbe10be7cc7d6bd8",
+  "hardware": "aarch64; 15941 MiB; GitHub-hosted ubuntu-24.04-arm",
+  "executable": "/bin/sleep",
+  "go_version": "go1.27.4",
+  "os": "linux",
+  "architecture": "arm64",
+  "cpu_count": 4,
+  "samples": 100,
+  "durable_start_p50_ms": 1.723625,
+  "durable_start_p95_ms": 2.153952,
+  "durable_start_p99_ms": 2.346395,
+  "stop_cleanup_p50_ms": 2.615404,
+  "stop_cleanup_p95_ms": 3.077224,
+  "stop_cleanup_p99_ms": 3.261397,
+  "observed_workload_rss_p50_bytes": 1318912,
+  "observed_workload_rss_p95_bytes": 1323008,
+  "observed_workload_rss_p99_bytes": 1323008
+}

@@ -311,7 +311,7 @@ Unit tests cover manifest validation, scheduling constraints, resource accountin
 | Minimum cluster | 1 node |
 | Mandatory external services in standalone mode | 0 |
 
-These are unmeasured targets. Benchmark on documented hardware with fixed workload counts, runtime versions and warmup periods. Report p50/p95/p99 latency, CPU, RSS, throughput, queue depth and recovery time. Separate scheduler computation from durable commit and workload startup. Compare against equivalent configurations of existing orchestrators, not unmatched feature sets. Go garbage collection and runtime overhead must be measured rather than assumed negligible.
+These targets are not yet validated on representative operator hardware. Five-run scheduler, SQLite commit, and native process lifecycle baselines on GitHub-hosted Linux amd64 and arm64 runners are recorded in [`benchmarks/README.md`](benchmarks/README.md); they do not cover sustained CPU, concurrent workload capacity, end-to-end deployment latency, idle daemon/agent RSS, or recovery time. Continue measuring p50/p95/p99 latency, CPU, RSS, throughput, queue depth, and recovery time with fixed workload counts, runtime versions, and warmup periods. Separate scheduler computation from durable commit and workload startup. Compare against equivalent configurations of existing orchestrators, not unmatched feature sets. Go garbage collection and runtime overhead must be measured rather than assumed negligible.
 
 ## 21. Roadmap
 
