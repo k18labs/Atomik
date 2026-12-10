@@ -342,6 +342,17 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 
 	// Policy drift narrows the allowed ports while retaining the exact
 	// assignment. The old port must stop working and the new port must work.
+	ingressDrift := nodeBRequest
+	ingressDrift.ViewVersion = nodeBRequest.ViewVersion + 1
+	ingressDrift.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
+	for i := range ingressDrift.IngressRules {
+		ingressDrift.IngressRules[i].Ports = []uint16{444}
+		ingressDrift.IngressRules[i].ValidUntil = ingressDrift.ViewValidUntil
+	}
+	evidenceB, err = providerB.Reconcile(ctx, ingressDrift, evidenceB)
+	if err != nil {
+		t.Fatalf("reconcile destination ingress policy drift: %v", err)
+	}
 	driftRequest := request
 	driftRequest.ViewVersion = request.ViewVersion + 3
 	driftRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
