@@ -67,8 +67,8 @@ jobs:
           sudo modprobe wireguard
           # Permit only Atomik workload veths to forward through the node overlay.
           # The workload namespace nftables policies enforce Bond tuples.
-          sudo iptables -I FORWARD 1 -i 'akv+' -o akw0 -j ACCEPT
-          sudo iptables -I FORWARD 1 -i akw0 -o 'akv+' -j ACCEPT
+          sudo iptables -I FORWARD 1 -i 'akv+' -o akwg0 -j ACCEPT
+          sudo iptables -I FORWARD 1 -i akwg0 -o 'akv+' -j ACCEPT
           sudo bash -euo pipefail -c '
             cap_hex=$(awk "/^CapEff:/ {print \$2}" /proc/self/status)
             cap_mask=$((16#$cap_hex))
