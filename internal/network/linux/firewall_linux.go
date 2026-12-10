@@ -529,6 +529,7 @@ func canonicalRuleSet(actual, want []*nftables.Rule) bool {
 }
 
 func canonicalExprSet(actual, want []expr.Any) bool {
+	want = canonicalizeKernelExpressions(want)
 	if len(actual) != len(want) {
 		return false
 	}
@@ -545,6 +546,22 @@ func canonicalExprSet(actual, want []expr.Any) bool {
 		}
 	}
 	return true
+}
+
+func canonicalizeKernelExpressions(expressions []expr.Any) []expr.Any {
+	canonical := make([]expr.Any, 0, len(expressions))
+	for i, expression := range expressions {
+		byteorder, ok := expression.(*expr.Byteorder)
+		if ok && byteorder.SourceRegister == uint32(unix.NFT_REG_1) && byteorder.DestRegister == uint32(unix.NFT_REG_1) && byteorder.Op == expr.ByteorderHton && byteorder.Len == 8 && byteorder.Size == 8 && i > 0 {
+			meta, precedingMeta := expressions[i-1].(*expr.Meta)
+			if precedingMeta && meta.Key == nftMetaTimeNS {
+				// Linux removes the native-endian no-op conversion when dumping this rule.
+				continue
+			}
+		}
+		canonical = append(canonical, expression)
+	}
+	return canonical
 }
 func removeWorkloadFirewall(object KernelObject) error {
 	ns, err := netns.GetFromPath("/var/run/netns/" + OpaqueName("ns", object.Identity))
