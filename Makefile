@@ -1,4 +1,4 @@
-.PHONY: test-etcd-integration
+.PHONY: test-etcd-integration test-etcd-bond-integration
 .PHONY: release-check
 
 # Cross-build Linux release archives, generate checksums, and verify the local
@@ -59,3 +59,21 @@ test-etcd-integration:
 	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
 	ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS=1 \
 	go test -tags=etcdintegration ./internal/state -run '^TestEtcdCriticalOperationsFailClosedWithoutQuorum$$' -count=1 -v
+
+test-etcd-bond-integration:
+	@set -eu; \
+	test_data_dir=$$(mktemp -d "$${TMPDIR:-/tmp}/atomik-etcd-bond.XXXXXX"); \
+	export ATOMIK_ETCD_TEST_DATA_DIR="$$test_data_dir"; \
+	compose='docker compose --project-name atomik-etcd-integration -f testdata/etcd/docker-compose.yml'; \
+	printf 'ATOMIK_ETCD_TEST_DATA_DIR=%s\n' "$$test_data_dir" > "$$test_data_dir/compose.env"; \
+	compose="docker compose --env-file '$$test_data_dir/compose.env' --project-name atomik-etcd-integration -f testdata/etcd/docker-compose.yml"; \
+	trap "$$compose down --volumes; rm -rf -- '$$test_data_dir'" EXIT; \
+	go run ./scripts/etcd-integration-certs --out "$$test_data_dir/certs"; \
+	$$compose up -d --wait --wait-timeout 120; \
+	sudo env "PATH=$$PATH" "HOME=$$HOME" "ATOMIK_ETCD_TEST_DATA_DIR=$$test_data_dir" \
+	ATOMIK_NETWORK_INTEGRATION=1 ATOMIK_ETCD_BOND_DATAPLANE=1 \
+	ATOMIK_ETCD_INTEGRATION_ENDPOINTS='https://localhost:23791,https://localhost:23792,https://localhost:23793' \
+	ATOMIK_ETCD_INTEGRATION_CA="$$test_data_dir/certs/ca.crt" \
+	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
+	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
+	"$$(command -v go)" test ./internal/network/linux -run '^TestLinuxPrivilegedEtcdBondQuorumRecovery$$' -count=1 -v

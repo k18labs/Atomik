@@ -99,3 +99,10 @@ jobs:
           set -euo pipefail
           sudo env "PATH=$PATH" "GOARCH=${{ matrix.arch }}" ATOMIK_NETWORK_INTEGRATION=1 "$(command -v go)" test -json ./internal/network/linux -run '^TestLinuxPrivilegedIntegration$' -count=1 | tee /tmp/atomik-bond-integration.jsonl
           jq -e 'select(.Action == "pass" and .Test == "TestLinuxPrivilegedIntegration")' /tmp/atomik-bond-integration.jsonl >/dev/null
+      - name: Exercise real Etcd quorum-loss Bond recovery
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          make test-etcd-bond-integration 2>&1 | tee /tmp/atomik-bond-etcd-integration.log
+          grep -q -- '--- PASS: TestLinuxPrivilegedEtcdBondQuorumRecovery' /tmp/atomik-bond-etcd-integration.log
