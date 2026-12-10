@@ -428,7 +428,16 @@ func (k *kernelOps) Inspect(ctx context.Context, o KernelObject) (KernelObject, 
 			return KernelObject{}, false, err
 		}
 	case "firewall":
+		namespacePath := filepath.Join("/var/run/netns", OpaqueName("ns", o.Identity))
+		if _, err := os.Stat(namespacePath); os.IsNotExist(err) {
+			return o, false, nil
+		} else if err != nil {
+			return KernelObject{}, false, err
+		}
 		ok, err := inspectWorkloadFirewall(o)
+		if os.IsNotExist(err) {
+			return o, false, nil
+		}
 		if err != nil || !ok {
 			return KernelObject{}, false, err
 		}
