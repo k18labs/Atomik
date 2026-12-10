@@ -532,6 +532,7 @@ func canonicalRuleSet(actual, want []*nftables.Rule) bool {
 }
 
 func canonicalExprSet(actual, want []expr.Any) bool {
+	actual = canonicalizeKernelExpressions(actual)
 	want = canonicalizeKernelExpressions(want)
 	if len(actual) != len(want) {
 		return false
