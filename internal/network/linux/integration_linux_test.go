@@ -115,6 +115,9 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	viewValidUntil := time.Now().UTC().Add(5 * time.Minute)
 	request.ViewValidUntil = viewValidUntil
 	request.Peers = []network.NodePeer{{NodeID: nodeBID, UnderlayAddress: netip.MustParseAddr(nodeBUnderlay), ListenPort: uint16(portB), OverlayCIDR: netip.MustParsePrefix(nodeBOverlay), PublicKey: publicB}}
+	if err := provider.UpdatePeers(ctx, request.Peers, request.ViewVersion); err != nil {
+		t.Fatalf("seed source node peer snapshot: %v", err)
+	}
 
 	destinationIdentity := network.AssignmentIdentity{AtomID: "db", Generation: 1, Replica: 0, AssignmentID: "integration-db-" + suffix, FencingEpoch: 1}
 	destination := network.Endpoint{Identity: destinationIdentity, Service: domain.ServiceIdentity{Namespace: "shop", Name: "db"}, NodeID: nodeBID}
@@ -129,6 +132,9 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 
 	nodeBEndpoint := network.Endpoint{Identity: destinationIdentity, Service: destination.Service, NodeID: nodeBID, OverlayAddress: destination.OverlayAddress}
 	nodeBRequest := network.InstallRequest{Spec: domain.AtomSpec{Runtime: domain.RuntimeNative, Replicas: 1, Name: "db", Namespace: "shop"}, Identity: destinationIdentity, NodeID: nodeBID, LocalEndpoint: nodeBEndpoint, ViewVersion: 1, ViewValidUntil: viewValidUntil, Peers: []network.NodePeer{{NodeID: nodeAID, UnderlayAddress: netip.MustParseAddr(nodeAUnderlay), ListenPort: uint16(portA), OverlayCIDR: netip.MustParsePrefix(nodeAOverlay), PublicKey: publicA}}}
+	if err := providerB.UpdatePeers(ctx, nodeBRequest.Peers, nodeBRequest.ViewVersion); err != nil {
+		t.Fatalf("seed destination node peer snapshot: %v", err)
+	}
 	for _, protocol := range []domain.BondProtocol{domain.BondTCP, domain.BondUDP} {
 		nodeBRequest.IngressRules = append(nodeBRequest.IngressRules, network.IngressRule{Source: request.LocalEndpoint, Protocol: protocol, Ports: []uint16{443}, ValidUntil: viewValidUntil})
 	}
