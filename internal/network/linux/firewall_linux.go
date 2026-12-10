@@ -355,7 +355,7 @@ func absoluteDeadlineExpr(deadline time.Time) []expr.Any {
 	}
 	var encoded [8]byte
 	binary.BigEndian.PutUint64(encoded[:], uint64(deadline.UnixNano()))
-	return []expr.Any{&expr.Meta{Key: nftMetaTimeNS, Register: uint32(unix.NFT_REG_1)}, &expr.Byteorder{SourceRegister: uint32(unix.NFT_REG_1), DestRegister: uint32(unix.NFT_REG_1), Op: expr.ByteorderHton, Len: 8, Size: 8}, &expr.Cmp{Op: expr.CmpOpLt, Register: uint32(unix.NFT_REG_1), Data: encoded[:]}}
+	return []expr.Any{&expr.Meta{Key: nftMetaTimeNS, Register: uint32(unix.NFT_REG_1)}, &expr.Cmp{Op: expr.CmpOpLt, Register: uint32(unix.NFT_REG_1), Data: encoded[:]}}
 }
 
 func protocolNumber(protocol string) byte {

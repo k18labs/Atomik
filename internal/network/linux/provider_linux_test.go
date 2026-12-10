@@ -180,40 +180,40 @@ func TestFirewallInputRulesConstrainFamilySourceDestinationProtocolAndPort(t *te
 	if len(rules) != 2 {
 		t.Fatalf("input rules=%d, want return rule + one exact ingress rule", len(rules))
 	}
-	stateCmp, ok := rules[0].Exprs[7].(*expr.Cmp)
+	stateCmp, ok := rules[0].Exprs[6].(*expr.Cmp)
 	if !ok || stateCmp.Op != expr.CmpOpNeq || string(stateCmp.Data) != "\x00\x00\x00\x00" {
 		t.Fatalf("return rule does not accept ESTABLISHED OR RELATED: %#v", rules[0].Exprs)
 	}
 	exprs := rules[1].Exprs
-	if len(exprs) != 11 {
+	if len(exprs) != 10 {
 		t.Fatalf("ingress expression count=%d: %#v", len(exprs), exprs)
 	}
-	familyCmp, ok := exprs[4].(*expr.Cmp)
+	familyCmp, ok := exprs[3].(*expr.Cmp)
 	if !ok || len(familyCmp.Data) != 1 || familyCmp.Data[0] != unix.NFPROTO_IPV4 {
 		t.Fatalf("missing explicit IPv4 family guard: %#v", exprs[:2])
 	}
-	sourcePayload, ok := exprs[5].(*expr.Payload)
+	sourcePayload, ok := exprs[4].(*expr.Payload)
 	if !ok || sourcePayload.Offset != 12 || sourcePayload.Len != 4 || sourcePayload.DestRegister != uint32(unix.NFT_REG_1) {
-		t.Fatalf("wrong IPv4 source selector: %#v", exprs[5])
+		t.Fatalf("wrong IPv4 source selector: %#v", exprs[4])
 	}
-	destPayload, ok := exprs[6].(*expr.Payload)
+	destPayload, ok := exprs[5].(*expr.Payload)
 	if !ok || destPayload.Offset != 16 || destPayload.Len != 4 || destPayload.DestRegister != uint32(unix.NFT_REG32_01) {
-		t.Fatalf("wrong IPv4 destination selector: %#v", exprs[6])
+		t.Fatalf("wrong IPv4 destination selector: %#v", exprs[5])
 	}
-	protocolMeta, ok := exprs[7].(*expr.Meta)
+	protocolMeta, ok := exprs[6].(*expr.Meta)
 	if !ok || protocolMeta.Key != expr.MetaKeyL4PROTO || protocolMeta.Register != uint32(unix.NFT_REG32_02) {
-		t.Fatalf("missing protocol tuple selector: %#v", exprs[7])
+		t.Fatalf("missing protocol tuple selector: %#v", exprs[6])
 	}
-	portPayload, ok := exprs[8].(*expr.Payload)
+	portPayload, ok := exprs[7].(*expr.Payload)
 	if !ok || portPayload.Base != expr.PayloadBaseTransportHeader || portPayload.Offset != 2 || portPayload.Len != 2 || portPayload.DestRegister != uint32(unix.NFT_REG32_03) {
-		t.Fatalf("missing destination port tuple selector: %#v", exprs[8])
+		t.Fatalf("missing destination port tuple selector: %#v", exprs[7])
 	}
-	lookup, ok := exprs[9].(*expr.Lookup)
+	lookup, ok := exprs[8].(*expr.Lookup)
 	if !ok || lookup.SetID != 2 || lookup.SetName != "in" || lookup.SourceRegister != uint32(unix.NFT_REG_1) {
-		t.Fatalf("ingress rule does not use the deadline set: %#v", exprs[9])
+		t.Fatalf("ingress rule does not use the deadline set: %#v", exprs[8])
 	}
-	if _, ok := exprs[10].(*expr.Verdict); !ok {
-		t.Fatalf("ingress rule has no accept verdict: %#v", exprs[10])
+	if _, ok := exprs[9].(*expr.Verdict); !ok {
+		t.Fatalf("ingress rule has no accept verdict: %#v", exprs[9])
 	}
 	if !hasAbsoluteDeadlineGuard(exprs, plan.IngressRules[0].ValidUntil) {
 		t.Fatalf("ingress rule lacks absolute deadline guard at %s: %#v", plan.IngressRules[0].ValidUntil, exprs[:2])
@@ -229,7 +229,7 @@ func TestFirewallInputRulesConstrainFamilySourceDestinationProtocolAndPort(t *te
 		t.Fatal("canonical readback accepted matching rules as different")
 	}
 	changed := inputFirewallRules(table, chain, plan, sets)
-	lookup = changed[1].Exprs[9].(*expr.Lookup)
+	lookup = changed[1].Exprs[8].(*expr.Lookup)
 	lookup.SetName = "foreign"
 	if canonicalRuleSet(changed, inputFirewallRules(table, chain, plan, sets)) {
 		t.Fatal("canonical readback accepted a wrong set selector")
@@ -276,16 +276,16 @@ func TestTupleLookupUsesPackedConcatenationRegisters(t *testing.T) {
 	if !hasAbsoluteDeadlineGuard(rule.Exprs, deadline) {
 		t.Fatalf("tuple lookup lacks absolute deadline guard: %#v", rule.Exprs[:2])
 	}
-	if got := rule.Exprs[5].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG_1) {
+	if got := rule.Exprs[4].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG_1) {
 		t.Fatalf("source register=%d", got)
 	}
-	if got := rule.Exprs[6].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_01) {
+	if got := rule.Exprs[5].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_01) {
 		t.Fatalf("destination register=%d", got)
 	}
-	if got := rule.Exprs[7].(*expr.Meta).Register; got != uint32(unix.NFT_REG32_02) {
+	if got := rule.Exprs[6].(*expr.Meta).Register; got != uint32(unix.NFT_REG32_02) {
 		t.Fatalf("protocol register=%d", got)
 	}
-	if got := rule.Exprs[8].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_03) {
+	if got := rule.Exprs[7].(*expr.Payload).DestRegister; got != uint32(unix.NFT_REG32_03) {
 		t.Fatalf("port register=%d", got)
 	}
 }
@@ -299,9 +299,8 @@ func hasAbsoluteDeadlineGuard(expressions []expr.Any, deadline time.Time) bool {
 		if i+2 >= len(expressions) {
 			return false
 		}
-		byteorder, ok := expressions[i+1].(*expr.Byteorder)
-		cmp, cmpOK := expressions[i+2].(*expr.Cmp)
-		return ok && cmpOK && byteorder.Op == expr.ByteorderHton && byteorder.SourceRegister == uint32(unix.NFT_REG_1) && byteorder.DestRegister == uint32(unix.NFT_REG_1) && byteorder.Len == 8 && byteorder.Size == 8 && cmp.Op == expr.CmpOpLt && len(cmp.Data) == 8 && binary.BigEndian.Uint64(cmp.Data) == uint64(deadline.UnixNano())
+		cmp, cmpOK := expressions[i+1].(*expr.Cmp)
+		return cmpOK && cmp.Register == uint32(unix.NFT_REG_1) && cmp.Op == expr.CmpOpLt && len(cmp.Data) == 8 && binary.BigEndian.Uint64(cmp.Data) == uint64(deadline.UnixNano())
 	}
 	return false
 }
