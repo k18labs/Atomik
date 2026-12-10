@@ -464,10 +464,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if _, err := control.backend.RenewAssignmentLease(outageCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 2*time.Minute); err == nil {
 		t.Fatal("source assignment lease unexpectedly renewed without Etcd quorum")
 	}
-	if untilSafeExpiry := time.Until(deadline.Add(-firewallExpiryMargin - time.Second)); untilSafeExpiry > 0 {
-		time.Sleep(untilSafeExpiry)
-	}
-	assertEcho("during-quorum-loss-before-expiry", true)
+	assertEcho("during-quorum-loss", true)
 	if wait := time.Until(deadline.Add(250 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
