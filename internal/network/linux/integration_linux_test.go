@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -206,7 +207,7 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 				}
 				return err
 			}); err != nil {
-				t.Errorf("allowed %s traffic failed: %v; source routes=%s; node-a routes=%s; node-b routes=%s; source firewall=%s; destination firewall=%s; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationRouteDiagnostic(launchFD.Name()), integrationRouteDiagnostic(""), integrationRouteDiagnostic(nodeBNSPath), integrationFirewallDiagnostic(request.Identity), integrationFirewallDiagnostic(destinationIdentity), integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
+				t.Errorf("allowed %s traffic failed: %v; source routes=%s; node-a routes=%s; node-b routes=%s; source firewall=%s; destination firewall=%s; host forwarding firewall=%s; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationRouteDiagnostic(launchFD.Name()), integrationRouteDiagnostic(""), integrationRouteDiagnostic(nodeBNSPath), integrationFirewallDiagnostic(request.Identity), integrationFirewallDiagnostic(destinationIdentity), integrationHostForwardingFirewallDiagnostic(), integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
 			}
 		})
 	}
@@ -368,6 +369,20 @@ func integrationFirewallDiagnostic(identity network.AssignmentIdentity) string {
 		}
 	}
 	return fmt.Sprint(result)
+}
+
+func integrationHostForwardingFirewallDiagnostic() string {
+	for _, command := range [][]string{{"nft", "list", "ruleset"}, {"iptables", "-S", "FORWARD"}} {
+		output, err := exec.Command(command[0], command[1:]...).CombinedOutput()
+		if err != nil {
+			continue
+		}
+		if len(output) > 6000 {
+			output = output[:6000]
+		}
+		return strings.TrimSpace(string(output))
+	}
+	return "unavailable"
 }
 
 func integrationPrerequisite() string {
