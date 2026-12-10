@@ -496,7 +496,7 @@ func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, wa
 		}
 		for key, tuple := range wantActive {
 			gotElement, ok := actualByKey[key]
-			if !ok || gotElement.Timeout <= 0 || gotElement.Expires <= 0 || gotElement.Expires > gotElement.Timeout {
+			if !ok || gotElement.Expires <= 0 || gotElement.Expires > got.Timeout {
 				return fmt.Errorf("set %q key %x element actual=%#v present=%t", got.Name, []byte(key), gotElement, ok)
 			}
 			remaining := time.Until(tuple.expires)
