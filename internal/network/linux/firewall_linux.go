@@ -427,8 +427,8 @@ func inspectWorkloadFirewall(object KernelObject) (bool, error) {
 	if !canonicalRuleSet(outRules, wantOut) || !canonicalRuleSet(inRules, wantIn) {
 		return false, fmt.Errorf("firewall rule readback mismatch: output actual=%#v expected=%#v input actual=%#v expected=%#v", firewallRuleExprs(outRules), firewallRuleExprs(wantOut), firewallRuleExprs(inRules), firewallRuleExprs(wantIn))
 	}
-	if !canonicalFirewallSetReadback(conn, table, sets, time.Now().UTC()) {
-		return false, fmt.Errorf("firewall timed set readback mismatch")
+	if err := canonicalFirewallSetReadback(conn, table, sets, time.Now().UTC()); err != nil {
+		return false, fmt.Errorf("firewall timed set readback mismatch: %w", err)
 	}
 	return true, nil
 }
@@ -454,10 +454,13 @@ func firewallRuleExprs(rules []*nftables.Rule) [][]string {
 	return result
 }
 
-func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, want []firewallSet, now time.Time) bool {
+func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, want []firewallSet, now time.Time) error {
 	actual, err := conn.GetSets(table)
-	if err != nil || len(actual) != len(want) {
-		return false
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(want) {
+		return fmt.Errorf("set count actual=%d expected=%d", len(actual), len(want))
 	}
 	byName := map[string]*nftables.Set{}
 	for _, s := range actual {
@@ -469,16 +472,16 @@ func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, wa
 	for _, expected := range want {
 		got, ok := byName[expected.Set.Name]
 		if !ok || got.Table == nil || got.Table.Name != table.Name || got.Table.Family != table.Family || got.KeyType != expected.Set.KeyType || !got.Concatenation || !got.HasTimeout || got.Timeout <= 0 {
-			return false
+			return fmt.Errorf("set %q metadata actual=%#v expected=%#v", expected.Set.Name, got, expected.Set)
 		}
 		values, err := conn.GetSetElements(got)
 		if err != nil {
-			return false
+			return fmt.Errorf("read set %q elements: %w", got.Name, err)
 		}
 		actualByKey := map[string]nftables.SetElement{}
 		for _, v := range values {
 			if _, dup := actualByKey[string(v.Key)]; dup {
-				return false
+				return fmt.Errorf("set %q contains duplicate key %x", got.Name, v.Key)
 			}
 			actualByKey[string(v.Key)] = v
 		}
@@ -489,12 +492,12 @@ func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, wa
 			}
 		}
 		if len(actualByKey) != len(wantActive) {
-			return false
+			return fmt.Errorf("set %q element count actual=%d expected=%d", got.Name, len(actualByKey), len(wantActive))
 		}
 		for key, tuple := range wantActive {
 			gotElement, ok := actualByKey[key]
 			if !ok || gotElement.Timeout <= 0 || gotElement.Expires <= 0 || gotElement.Expires > gotElement.Timeout {
-				return false
+				return fmt.Errorf("set %q key %x element actual=%#v present=%t", got.Name, []byte(key), gotElement, ok)
 			}
 			remaining := time.Until(tuple.expires)
 			if remaining < 0 {
@@ -505,11 +508,11 @@ func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, wa
 				delta = -delta
 			}
 			if delta > tolerance {
-				return false
+				return fmt.Errorf("set %q key %x expiry delta=%s actual=%#v expected remaining=%s", got.Name, []byte(key), delta, gotElement, remaining)
 			}
 		}
 	}
-	return true
+	return nil
 }
 
 func canonicalBaseChain(actual *nftables.Chain, name string, hook *nftables.ChainHook, table *nftables.Table) bool {
