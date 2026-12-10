@@ -1,5 +1,7 @@
 module github.com/k18labs/atomik
 
+replace github.com/google/nftables => ./third_party/nftables
+
 go 1.27.4
 
 require (
