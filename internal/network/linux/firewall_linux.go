@@ -443,10 +443,11 @@ func firewallRuleExprs(rules []*nftables.Rule) [][]string {
 		expressions := make([]string, 0, len(rule.Exprs))
 		for _, expression := range rule.Exprs {
 			value := reflect.ValueOf(expression)
+			var printable any = expression
 			if value.IsValid() && value.Kind() == reflect.Pointer {
-				expression = value.Elem().Interface()
+				printable = value.Elem().Interface()
 			}
-			expressions = append(expressions, fmt.Sprintf("%#v", expression))
+			expressions = append(expressions, fmt.Sprintf("%#v", printable))
 		}
 		result = append(result, expressions)
 	}
