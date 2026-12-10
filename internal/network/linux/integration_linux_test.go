@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"github.com/k18labs/atomik/internal/domain"
 	network "github.com/k18labs/atomik/internal/network"
 	"github.com/miekg/dns"
@@ -204,7 +206,7 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 				}
 				return err
 			}); err != nil {
-				t.Errorf("allowed %s traffic failed: %v; source routes=%s; node-a routes=%s; node-b routes=%s; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationRouteDiagnostic(launchFD.Name()), integrationRouteDiagnostic(""), integrationRouteDiagnostic(nodeBNSPath), integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
+				t.Errorf("allowed %s traffic failed: %v; source routes=%s; node-a routes=%s; node-b routes=%s; source firewall=%s; destination firewall=%s; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationRouteDiagnostic(launchFD.Name()), integrationRouteDiagnostic(""), integrationRouteDiagnostic(nodeBNSPath), integrationFirewallDiagnostic(request.Identity), integrationFirewallDiagnostic(destinationIdentity), integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
 			}
 		})
 	}
@@ -329,6 +331,43 @@ func integrationRouteDiagnostic(namespacePath string) string {
 		return fmt.Sprintf("unavailable: %v", err)
 	}
 	return diagnostic
+}
+
+func integrationFirewallDiagnostic(identity network.AssignmentIdentity) string {
+	ns, err := netns.GetFromPath(filepath.Join("/var/run/netns", OpaqueName("ns", identity)))
+	if err != nil {
+		return fmt.Sprintf("unavailable: %v", err)
+	}
+	defer ns.Close()
+	conn, err := nftables.New(nftables.WithNetNSFd(int(ns)))
+	if err != nil {
+		return fmt.Sprintf("unavailable: %v", err)
+	}
+	table, err := conn.ListTableOfFamily("ak_"+OpaqueName("fw", identity), nftables.TableFamilyINet)
+	if err != nil || table == nil {
+		return fmt.Sprintf("unavailable: table: %v", err)
+	}
+	var result []string
+	for _, chainName := range []string{"output", "input"} {
+		chain, err := conn.ListChain(table, chainName)
+		if err != nil || chain == nil {
+			result = append(result, fmt.Sprintf("%s unavailable: %v", chainName, err))
+			continue
+		}
+		rules, err := conn.GetRules(table, chain)
+		if err != nil {
+			result = append(result, fmt.Sprintf("%s unavailable: %v", chainName, err))
+			continue
+		}
+		for _, rule := range rules {
+			for _, expression := range rule.Exprs {
+				if counter, ok := expression.(*expr.Counter); ok {
+					result = append(result, fmt.Sprintf("%s packets=%d bytes=%d", chainName, counter.Packets, counter.Bytes))
+				}
+			}
+		}
+	}
+	return fmt.Sprint(result)
 }
 
 func integrationPrerequisite() string {

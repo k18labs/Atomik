@@ -337,13 +337,13 @@ func ingressDeadline(plan Plan) time.Time {
 
 func tupleLookupRule(table *nftables.Table, chain *nftables.Chain, set *nftables.Set, deadline time.Time) *nftables.Rule {
 	regs := []uint32{unix.NFT_REG_1, unix.NFT_REG32_01, unix.NFT_REG32_02, unix.NFT_REG32_03}
-	exprs := append(absoluteDeadlineExpr(deadline), &expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}}, &expr.Payload{DestRegister: regs[0], Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4}, &expr.Payload{DestRegister: regs[1], Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4}, &expr.Meta{Key: expr.MetaKeyL4PROTO, Register: regs[2]}, &expr.Payload{DestRegister: regs[3], Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2}, &expr.Lookup{SourceRegister: regs[0], SetID: set.ID, SetName: set.Name}, &expr.Verdict{Kind: expr.VerdictAccept})
+	exprs := append(absoluteDeadlineExpr(deadline), &expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}}, &expr.Payload{DestRegister: regs[0], Base: expr.PayloadBaseNetworkHeader, Offset: 12, Len: 4}, &expr.Payload{DestRegister: regs[1], Base: expr.PayloadBaseNetworkHeader, Offset: 16, Len: 4}, &expr.Meta{Key: expr.MetaKeyL4PROTO, Register: regs[2]}, &expr.Payload{DestRegister: regs[3], Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2}, &expr.Lookup{SourceRegister: regs[0], SetID: set.ID, SetName: set.Name}, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictAccept})
 	return &nftables.Rule{Table: table, Chain: chain, Exprs: exprs}
 }
 
 func conntrackReturnRule(table *nftables.Table, chain *nftables.Chain, set *nftables.Set, deadline time.Time) *nftables.Rule {
 	regs := []uint32{unix.NFT_REG_1, unix.NFT_REG32_01, unix.NFT_REG32_02, unix.NFT_REG32_03}
-	exprs := append(absoluteDeadlineExpr(deadline), &expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}}, &expr.Ct{Register: 1, Key: expr.CtKeySTATE}, &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: []byte{6, 0, 0, 0}, Xor: []byte{0, 0, 0, 0}}, &expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte{0, 0, 0, 0}}, &expr.Ct{Register: regs[0], Key: expr.CtKeySRC, Direction: 0}, &expr.Ct{Register: regs[1], Key: expr.CtKeyDST, Direction: 0}, &expr.Ct{Register: regs[2], Key: expr.CtKeyPROTOCOL}, &expr.Ct{Register: regs[3], Key: expr.CtKeyPROTODST, Direction: 0}, &expr.Lookup{SourceRegister: regs[0], SetID: set.ID, SetName: set.Name}, &expr.Verdict{Kind: expr.VerdictAccept})
+	exprs := append(absoluteDeadlineExpr(deadline), &expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.NFPROTO_IPV4}}, &expr.Ct{Register: 1, Key: expr.CtKeySTATE}, &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: []byte{6, 0, 0, 0}, Xor: []byte{0, 0, 0, 0}}, &expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: []byte{0, 0, 0, 0}}, &expr.Ct{Register: regs[0], Key: expr.CtKeySRC, Direction: 0}, &expr.Ct{Register: regs[1], Key: expr.CtKeyDST, Direction: 0}, &expr.Ct{Register: regs[2], Key: expr.CtKeyPROTOCOL}, &expr.Ct{Register: regs[3], Key: expr.CtKeyPROTODST, Direction: 0}, &expr.Lookup{SourceRegister: regs[0], SetID: set.ID, SetName: set.Name}, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictAccept})
 	return &nftables.Rule{Table: table, Chain: chain, Exprs: exprs}
 }
 
@@ -537,6 +537,13 @@ func canonicalExprSet(actual, want []expr.Any) bool {
 		return false
 	}
 	for i := range actual {
+		if got, ok := actual[i].(*expr.Counter); ok {
+			if _, expectedOK := want[i].(*expr.Counter); !expectedOK {
+				return false
+			}
+			_ = got // Packet and byte counts change while the installed policy is active.
+			continue
+		}
 		if got, ok := actual[i].(*expr.Lookup); ok {
 			expected, expectedOK := want[i].(*expr.Lookup)
 			if !expectedOK || got.SourceRegister != expected.SourceRegister || got.DestRegister != expected.DestRegister || got.IsDestRegSet != expected.IsDestRegSet || got.SetName != expected.SetName || got.Invert != expected.Invert {
