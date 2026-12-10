@@ -204,7 +204,7 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 				}
 				return err
 			}); err != nil {
-				t.Errorf("allowed %s traffic failed: %v", networkName, err)
+				t.Errorf("allowed %s traffic failed: %v; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
 			}
 		})
 	}
@@ -279,6 +279,31 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	if _, ok := DNSAddressForAssignment(request.Identity); ok {
 		t.Error("assignment DNS listener survived Remove")
 	}
+}
+
+func integrationWireGuardDiagnostic(namespacePath string) string {
+	diagnostic := ""
+	err := withNetworkNamespace(namespacePath, func() error {
+		client, err := wgctrl.New()
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		device, err := client.Device("akwg0")
+		if err != nil {
+			return err
+		}
+		peers := make([]string, 0, len(device.Peers))
+		for _, peer := range device.Peers {
+			peers = append(peers, fmt.Sprintf("endpoint=%v handshake=%s sent=%d received=%d allowed=%v", peer.Endpoint, peer.LastHandshakeTime.UTC().Format(time.RFC3339Nano), peer.TransmitBytes, peer.ReceiveBytes, peer.AllowedIPs))
+		}
+		diagnostic = fmt.Sprintf("listen=%d peers=%v", device.ListenPort, peers)
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("unavailable: %v", err)
+	}
+	return diagnostic
 }
 
 func integrationPrerequisite() string {

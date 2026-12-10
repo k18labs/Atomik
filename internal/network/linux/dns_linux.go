@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,7 +126,11 @@ func installDNSAuthorization(object KernelObject) error {
 	records := map[string][]netip.Addr{}
 	for _, rule := range cfg.Plan.Rules {
 		name := rule.Service.Name + "." + rule.Service.Namespace + ".svc.atomik"
-		records[name] = append(records[name], rule.Destinations...)
+		for _, address := range rule.Destinations {
+			if !slices.Contains(records[name], address) {
+				records[name] = append(records[name], address)
+			}
+		}
 	}
 	resolver := NewDNSResolver()
 	resolver.ReplacePolicy(records, cfg.Plan.ViewValidUntil, cfg.Plan.Source)
