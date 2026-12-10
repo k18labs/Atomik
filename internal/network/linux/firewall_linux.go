@@ -424,7 +424,13 @@ func inspectWorkloadFirewall(object KernelObject) (bool, error) {
 	}
 	wantOut := outputFirewallRules(table, out, plan, sets)
 	wantIn := inputFirewallRules(table, in, plan, sets)
-	return canonicalRuleSet(outRules, wantOut) && canonicalRuleSet(inRules, wantIn) && canonicalFirewallSetReadback(conn, table, sets, time.Now().UTC()), nil
+	if !canonicalRuleSet(outRules, wantOut) || !canonicalRuleSet(inRules, wantIn) {
+		return false, fmt.Errorf("firewall rule readback mismatch: output actual=%#v expected=%#v input actual=%#v expected=%#v", outRules, wantOut, inRules, wantIn)
+	}
+	if !canonicalFirewallSetReadback(conn, table, sets, time.Now().UTC()) {
+		return false, fmt.Errorf("firewall timed set readback mismatch")
+	}
+	return true, nil
 }
 
 func canonicalFirewallSetReadback(conn *nftables.Conn, table *nftables.Table, want []firewallSet, now time.Time) bool {
