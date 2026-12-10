@@ -204,7 +204,7 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 				}
 				return err
 			}); err != nil {
-				t.Errorf("allowed %s traffic failed: %v; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
+				t.Errorf("allowed %s traffic failed: %v; source routes=%s; node-a routes=%s; node-b routes=%s; node-a wireguard=%s; node-b wireguard=%s", networkName, err, integrationRouteDiagnostic(launchFD.Name()), integrationRouteDiagnostic(""), integrationRouteDiagnostic(nodeBNSPath), integrationWireGuardDiagnostic(""), integrationWireGuardDiagnostic(nodeBNSPath))
 			}
 		})
 	}
@@ -298,6 +298,31 @@ func integrationWireGuardDiagnostic(namespacePath string) string {
 			peers = append(peers, fmt.Sprintf("endpoint=%v handshake=%s sent=%d received=%d allowed=%v", peer.Endpoint, peer.LastHandshakeTime.UTC().Format(time.RFC3339Nano), peer.TransmitBytes, peer.ReceiveBytes, peer.AllowedIPs))
 		}
 		diagnostic = fmt.Sprintf("listen=%d peers=%v", device.ListenPort, peers)
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("unavailable: %v", err)
+	}
+	return diagnostic
+}
+
+func integrationRouteDiagnostic(namespacePath string) string {
+	diagnostic := ""
+	err := withNetworkNamespace(namespacePath, func() error {
+		links, err := netlink.LinkList()
+		if err != nil {
+			return err
+		}
+		linkInfo := make([]string, 0, len(links))
+		for _, link := range links {
+			addresses, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
+			linkInfo = append(linkInfo, fmt.Sprintf("%s(index=%d,alias=%q,addresses=%v)", link.Attrs().Name, link.Attrs().Index, link.Attrs().Alias, addresses))
+		}
+		routes, err := netlink.RouteList(nil, netlink.FAMILY_ALL)
+		if err != nil {
+			return err
+		}
+		diagnostic = fmt.Sprintf("links=%v routes=%v", linkInfo, routes)
 		return nil
 	})
 	if err != nil {
