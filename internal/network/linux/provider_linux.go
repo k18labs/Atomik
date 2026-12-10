@@ -431,7 +431,7 @@ func (p *Provider) Reconcile(ctx context.Context, request network.InstallRequest
 	if old.PolicyDigest != previous.PolicyDigest || old.NamespaceInode != previous.NamespaceInode || !old.Installed {
 		return network.Evidence{}, network.ErrIdentityMismatch
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForReconcile(); err != nil {
 		return network.Evidence{}, err
 	}
 	if err := validateLiveRequest(request, p.now().UTC()); err != nil {
@@ -554,7 +554,7 @@ func (p *Provider) Verify(ctx context.Context, request network.InstallRequest, e
 	if err := validateLiveRequest(request, p.now().UTC()); err != nil {
 		return network.Evidence{}, err
 	}
-	if _, err := BuildPlan(request); err != nil {
+	if _, err := BuildPlanForReconcile(request); err != nil {
 		return network.Evidence{}, err
 	}
 	reservation, err := p.store.Get(request.Identity)
@@ -858,7 +858,7 @@ func nsInode(o KernelObject) uint64 {
 	}
 	return 0
 }
-func mustPlan(r network.InstallRequest) Plan { p, _ := BuildPlan(r); return p }
+func mustPlan(r network.InstallRequest) Plan { p, _ := BuildPlanForReconcile(r); return p }
 func mustPlanForCleanup(r network.InstallRequest) Plan {
 	plan, err := BuildPlan(r)
 	if err == nil {

@@ -153,7 +153,15 @@ func allZero(b []byte) bool {
 }
 
 func (r InstallRequest) Validate() error {
-	_, _, err := r.policy()
+	_, _, err := r.policy(false)
+	return err
+}
+
+// ValidateForReconcile permits unresolved required destinations so a running
+// assignment can replace stale grants with an empty, default-drop policy.
+// Initial preparation and launch must continue to use Validate.
+func (r InstallRequest) ValidateForReconcile() error {
+	_, _, err := r.policy(true)
 	return err
 }
 
@@ -168,7 +176,7 @@ type policyRule struct {
 	Ports    []uint16               `json:"ports"`
 }
 
-func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]Endpoint, error) {
+func (r InstallRequest) policy(allowUnresolved bool) (map[policyKey]map[uint16]struct{}, map[string]Endpoint, error) {
 	if r.Spec.Runtime != domain.RuntimeNative {
 		return nil, nil, fmt.Errorf("%w: Bonds require the native runtime", ErrInvalid)
 	}
@@ -233,7 +241,7 @@ func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]
 		destinations[endpoint.Service] = true
 	}
 	for service, found := range destinations {
-		if !found {
+		if !found && !allowUnresolved {
 			return nil, nil, fmt.Errorf("%w: missing endpoint for %s", ErrInvalid, service)
 		}
 	}
@@ -294,7 +302,7 @@ func (r InstallRequest) policy() (map[policyKey]map[uint16]struct{}, map[string]
 // PolicyDigest hashes the normalized rules and exact resolved endpoints. The
 // view version is recorded separately so an unchanged policy retains its digest.
 func PolicyDigest(request InstallRequest) (string, error) {
-	portsByRule, endpoints, err := request.policy()
+	portsByRule, endpoints, err := request.policy(true)
 	if err != nil {
 		return "", err
 	}

@@ -653,6 +653,34 @@ func TestReconcileRequiresMonotonicLiveViewAndRetainsExactAssignment(t *testing.
 	if _, err := provider.Verify(ctx, next, current); err != nil {
 		t.Fatalf("verify reconciled policy: %v", err)
 	}
+	withdrawn := next
+	withdrawn.ViewVersion++
+	withdrawn.ViewValidUntil = time.Now().UTC().Add(time.Minute)
+	withdrawn.DestinationEndpoints = nil
+	if err := withdrawn.Validate(); err == nil {
+		t.Fatal("initial-install validation accepted a missing required destination")
+	}
+	withdrawnEvidence, err := provider.Reconcile(ctx, withdrawn, current)
+	if err != nil {
+		t.Fatalf("reconcile missing destination to fail-closed policy: %v", err)
+	}
+	plan, err := BuildPlanForReconcile(withdrawn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DefaultAction != ActionDrop || len(plan.CrossNodeRoutes) != 0 || len(plan.SameNodeRoutes) != 0 {
+		t.Fatalf("unresolved destination policy is not default-drop: %+v", plan)
+	}
+	for _, rule := range plan.Rules {
+		if len(rule.Destinations) != 0 {
+			t.Fatalf("unresolved destination retained a traffic grant: %+v", rule)
+		}
+	}
+	if _, err := provider.Verify(ctx, withdrawn, withdrawnEvidence); err != nil {
+		t.Fatalf("verify reconciled fail-closed policy: %v", err)
+	}
+	current = withdrawnEvidence
+	next = withdrawn
 	renewed := next
 	renewed.ViewValidUntil = time.Now().UTC().Add(2 * time.Minute)
 	refreshed, err := provider.Reconcile(ctx, renewed, current)

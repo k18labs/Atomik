@@ -55,6 +55,20 @@ func BuildPlan(request network.InstallRequest) (Plan, error) {
 	if err := request.Validate(); err != nil {
 		return Plan{}, err
 	}
+	return buildPlan(request)
+}
+
+// BuildPlanForReconcile can represent an unresolved destination set. Its
+// result contains no grants for absent endpoints and retains the default drop
+// action. Callers must use it only to replace an already installed policy.
+func BuildPlanForReconcile(request network.InstallRequest) (Plan, error) {
+	if err := request.ValidateForReconcile(); err != nil {
+		return Plan{}, err
+	}
+	return buildPlan(request)
+}
+
+func buildPlan(request network.InstallRequest) (Plan, error) {
 	if request.LocalEndpoint.OverlayAddress.Is6() {
 		return Plan{}, fmt.Errorf("%w: IPv6 workload overlays are unsupported until neighbor discovery policy is implemented", network.ErrInvalid)
 	}
