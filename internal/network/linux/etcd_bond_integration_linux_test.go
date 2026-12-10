@@ -308,7 +308,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if _, err := control.backend.ClaimAssignmentEndpoint(ctx, bID, control.fingerB, idB, 0, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB); err != nil {
 		t.Fatal(err)
 	}
-	viewB, err = control.backend.ListBondNetworkViewForAssignment(recoveryCtx, bID, idB)
+	viewB, err = control.backend.ListBondNetworkViewForAssignment(ctx, bID, idB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,10 +374,10 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if len(reqB.IngressRules) != 1 {
 		t.Fatalf("destination view ingress rules=%d", len(reqB.IngressRules))
 	}
-	if err := providerB.UpdatePeers(recoveryCtx, reqB.Peers, reqB.ViewVersion); err != nil {
+	if err := providerB.UpdatePeers(ctx, reqB.Peers, reqB.ViewVersion); err != nil {
 		t.Fatal(err)
 	}
-	evidenceB, err = providerB.Reconcile(recoveryCtx, reqB, evidenceB)
+	evidenceB, err = providerB.Reconcile(ctx, reqB, evidenceB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +506,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	t.Log("running assignment leases renewed after quorum recovery")
 	// Re-establish destination readiness from a fresh authenticated view. The old
 	// endpoint proof expired during the outage, while both workload leases remain live.
-	viewB, err = control.backend.ListBondNetworkViewForAssignment(ctx, bID, idB)
+	viewB, err = control.backend.ListBondNetworkViewForAssignment(recoveryCtx, bID, idB)
 	if err != nil {
 		t.Fatal(err)
 	}
