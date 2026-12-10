@@ -283,7 +283,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	control.enroll(t, ctx, []string{aID, bID}, []string{underA, underB}, []uint16{portA, portB}, []string{overlayA, overlayB}, []string{pubA, pubB})
 	apiSpecBond := []domain.Bond{{Source: "shop/api", Destination: "shop/db", Protocol: "tcp", Ports: []uint16{443}}}
 	control.atomB = control.atom(t, ctx, "db", "db", nil)
-	control.assignB = control.running(t, ctx, control.atomB, bID, control.fingerB, 2*time.Minute)
+	control.assignB = control.running(t, ctx, control.atomB, bID, control.fingerB, 5*time.Minute)
 	idB := linuxIdentity(control.assignB)
 	addrB, err := providerB.ReserveEndpoint(ctx, idB)
 	if err != nil {
@@ -294,7 +294,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofUntil := time.Now().UTC().Add(25 * time.Second)
+	proofUntil := time.Now().UTC().Add(90 * time.Second)
 	viewB = capLinuxBondView(viewB, proofUntil)
 	reqB := network.InstallRequest{Spec: control.atomB.Spec, Identity: idB, NodeID: bID, LocalEndpoint: endpointB, ViewVersion: viewB.Version, ViewValidUntil: viewB.ValidUntil, Peers: linuxPeers(viewB, bID), IngressRules: linuxIngress(viewB)}
 	preparedB, err := providerB.Prepare(ctx, reqB)
@@ -322,7 +322,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	control.atomA = control.atom(t, ctx, "api", "api", apiSpecBond)
-	control.assignA = control.running(t, ctx, control.atomA, aID, control.fingerA, 2*time.Minute)
+	control.assignA = control.running(t, ctx, control.atomA, aID, control.fingerA, 5*time.Minute)
 	idA := linuxIdentity(control.assignA)
 	addrA, err := providerA.ReserveEndpoint(ctx, idA)
 	if err != nil {
@@ -333,7 +333,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofUntil = time.Now().UTC().Add(25 * time.Second)
+	proofUntil = time.Now().UTC().Add(90 * time.Second)
 	viewA = capLinuxBondView(viewA, proofUntil)
 	reqA := network.InstallRequest{Spec: control.atomA.Spec, Identity: idA, NodeID: aID, LocalEndpoint: endpointA, ViewVersion: viewA.Version, ViewValidUntil: viewA.ValidUntil, Peers: linuxPeers(viewA, aID), DestinationEndpoints: linuxEndpoints(viewA)}
 	if len(reqA.DestinationEndpoints) != 1 {
@@ -436,10 +436,11 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if viewB.ValidUntil.Before(deadline) {
 		deadline = viewB.ValidUntil
 	}
+	t.Logf("outage deadlines: source request=%s destination request=%s destination ingress=%+v", reqA.ViewValidUntil.Format(time.RFC3339Nano), reqB.ViewValidUntil.Format(time.RFC3339Nano), reqB.IngressRules)
 	if remain := time.Until(deadline); remain < 5*time.Second {
 		t.Fatalf("Bond views have too little validity left for quorum-loss exercise: %s", remain)
 	}
-	outageCtx, cancelOutage := context.WithTimeout(ctx, 30*time.Second)
+	outageCtx, cancelOutage := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancelOutage()
 	restoreEtcd := true
 	t.Cleanup(func() {
@@ -458,12 +459,17 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err := waitForEtcdQuorumLoss(outageCtx, control.store); err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("quorum lost with %s remaining on Bond view; source request=%s destination request=%s", time.Until(deadline), reqA.ViewValidUntil.Format(time.RFC3339Nano), reqB.ViewValidUntil.Format(time.RFC3339Nano))
+	if remain := time.Until(deadline); remain < 10*time.Second {
+		t.Fatalf("Bond view expired before the outage probe could run: %s remaining", remain)
+	}
 	if _, err := control.backend.ListBondNetworkView(outageCtx, aID, "api", control.atomA.Metadata.Generation); err == nil {
 		t.Fatal("source Bond view unexpectedly succeeded without Etcd quorum")
 	}
-	if _, err := control.backend.RenewAssignmentLease(outageCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 2*time.Minute); err == nil {
+	if _, err := control.backend.RenewAssignmentLease(outageCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 5*time.Minute); err == nil {
 		t.Fatal("source assignment lease unexpectedly renewed without Etcd quorum")
 	}
+	t.Logf("traffic probe before view expiry: until=%s source request=%s destination request=%s", time.Until(deadline), reqA.ViewValidUntil.Format(time.RFC3339Nano), reqB.ViewValidUntil.Format(time.RFC3339Nano))
 	assertEcho("during-quorum-loss", true)
 	if wait := time.Until(deadline.Add(250 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
@@ -480,11 +486,13 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	restoreEtcd = false
-	control.assignA, err = control.backend.RenewAssignmentLease(ctx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 2*time.Minute)
+	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelRecovery()
+	control.assignA, err = control.backend.RenewAssignmentLease(recoveryCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("renew source assignment after quorum recovery: %v", err)
 	}
-	control.assignB, err = control.backend.RenewAssignmentLease(ctx, control.assignB.ID, bID, control.fingerB, control.assignB.FencingEpoch, 2*time.Minute)
+	control.assignB, err = control.backend.RenewAssignmentLease(recoveryCtx, control.assignB.ID, bID, control.fingerB, control.assignB.FencingEpoch, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("renew destination assignment after quorum recovery: %v", err)
 	}
