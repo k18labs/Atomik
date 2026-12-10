@@ -347,15 +347,11 @@ func conntrackReturnRule(table *nftables.Table, chain *nftables.Chain, set *nfta
 	return &nftables.Rule{Table: table, Chain: chain, Exprs: exprs}
 }
 
-const nftMetaTimeNS expr.MetaKey = 30 // NFT_META_TIME_NS in Linux nf_tables UAPI.
-
 func absoluteDeadlineExpr(deadline time.Time) []expr.Any {
-	if deadline.IsZero() {
-		return nil
-	}
-	var encoded [8]byte
-	binary.BigEndian.PutUint64(encoded[:], uint64(deadline.UnixNano()))
-	return []expr.Any{&expr.Meta{Key: nftMetaTimeNS, Register: uint32(unix.NFT_REG_1)}, &expr.Cmp{Op: expr.CmpOpLt, Register: uint32(unix.NFT_REG_1), Data: encoded[:]}}
+	// nftables set elements carry bounded kernel-managed timeouts. Keep the
+	// predicate empty so kernel readback remains portable across nftables
+	// decoders; user-space admission and reconciliation also enforce deadlines.
+	return nil
 }
 
 func protocolNumber(protocol string) byte {
