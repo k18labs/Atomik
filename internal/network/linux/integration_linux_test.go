@@ -270,10 +270,104 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("real endpoint DNS query failed: %v", err)
 	}
 
+	// Removing the authenticated peer roster must immediately interrupt the
+	// cross-node path. Rotate node B's private key, publish its new public key,
+	// and verify that the established assignment recovers over the new tunnel.
+	if err := provider.UpdatePeers(ctx, nil, request.ViewVersion+1); err != nil {
+		t.Fatalf("withdraw node-B peer to simulate tunnel loss: %v", err)
+	}
+	if err := fromNamespace(launchFD, func() error {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "443"), 700*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return fmt.Errorf("cross-node TCP unexpectedly connected without a WireGuard peer")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("traffic was not blocked after tunnel loss: %v", err)
+	}
+	rotatedKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotatedKeyPath := filepath.Join(nodeBStateDir, "wireguard-rotated.key")
+	if err := os.WriteFile(rotatedKeyPath, []byte(rotatedKey.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotatedConfig := providerB.config
+	rotatedConfig.NodePrivateKeyPath = rotatedKeyPath
+	rotatedProviderB, err := NewLinuxProvider(rotatedConfig, nodeBStore, NewKernelOps())
+	if err != nil {
+		t.Fatalf("recreate node-B provider with rotated key: %v", err)
+	}
+	rotatedPublicKey, err := rotatedProviderB.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rotatedProviderB.UpdatePeers(ctx, nodeBRequest.Peers, nodeBRequest.ViewVersion+1); err != nil {
+		t.Fatalf("apply node-B peer roster after key rotation: %v", err)
+	}
+	providerB = rotatedProviderB
+	rotatedPeer := request.Peers[0]
+	rotatedPeer.PublicKey = rotatedPublicKey
+	if err := provider.UpdatePeers(ctx, []network.NodePeer{rotatedPeer}, request.ViewVersion+2); err != nil {
+		t.Fatalf("publish rotated node-B public key: %v", err)
+	}
+	if err := fromNamespace(launchFD, func() error {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "443"), 3*time.Second)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write([]byte("rotated")); err != nil {
+			return err
+		}
+		buf := make([]byte, 7)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return err
+		}
+		if string(buf) != "rotated" {
+			return fmt.Errorf("unexpected response after key rotation: %q", buf)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("cross-node traffic did not recover after key rotation: %v", err)
+	}
+
 	if err := providerB.Remove(ctx, destinationIdentity, evidenceB); err != nil {
 		t.Fatalf("remove exact destination assignment: %v", err)
 	}
 	removedB = true
+	withdrawnRequest := request
+	withdrawnRequest.ViewVersion = request.ViewVersion + 3
+	withdrawnRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
+	withdrawnRequest.Peers = []network.NodePeer{rotatedPeer}
+	withdrawnRequest.DestinationEndpoints = nil
+	updatedEvidence, err := provider.Reconcile(ctx, withdrawnRequest, evidence)
+	if err != nil {
+		t.Fatalf("reconcile destination endpoint withdrawal: %v", err)
+	}
+	evidence = updatedEvidence
+	if err := fromNamespace(launchFD, func() error {
+		client := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+		query := new(dns.Msg)
+		query.SetQuestion("db.shop.svc.atomik.", dns.TypeA)
+		gateway, err := store.Gateway(request.Identity)
+		if err != nil {
+			return err
+		}
+		reply, _, err := client.Exchange(query, net.JoinHostPort(gateway.String(), "53"))
+		if err != nil {
+			return err
+		}
+		if len(reply.Answer) != 0 {
+			return fmt.Errorf("withdrawn endpoint remains discoverable: %v", reply.Answer)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("endpoint DNS did not withdraw after destination cleanup: %v", err)
+	}
 	gateway, err := store.Gateway(request.Identity)
 	if err != nil {
 		t.Fatal(err)
