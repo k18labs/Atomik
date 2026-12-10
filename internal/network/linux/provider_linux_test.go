@@ -673,6 +673,70 @@ func TestReconcileRequiresMonotonicLiveViewAndRetainsExactAssignment(t *testing.
 	}
 }
 
+func TestProviderRecoversInstalledAssignmentAfterRestartAndWireGuardLoss(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(stateDir, "state.json")
+	firstStore, err := NewFileStateStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeKernelOps()
+	config := Config{NodeID: "node-a", UnderlayAddress: netip.MustParseAddr("203.0.113.2"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.40.0.0/24"), StateDir: stateDir}
+	first, err := NewLinuxProvider(config, firstStore, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := reserveTestRequest(t, first)
+	if err := first.UpdatePeers(ctx, request.Peers, request.ViewVersion); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := first.Prepare(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := first.Install(ctx, prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restartedStore, err := NewFileStateStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewLinuxProvider(config, restartedStore, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Remove(ctx, request.Identity, evidence) })
+	recovered, recoveredEvidence, err := restarted.Recover(ctx, request, evidence)
+	if err != nil {
+		t.Fatalf("recover installed assignment after provider restart: %v", err)
+	}
+	if !recoveredEvidence.Equal(evidence) {
+		t.Fatalf("recovered evidence changed: got=%+v want=%+v", recoveredEvidence, evidence)
+	}
+	file, err := recovered.Launch.OpenNamespace()
+	if err != nil {
+		t.Fatalf("open recovered namespace: %v", err)
+	}
+	_ = file.Close()
+
+	delete(ops.objects, "wireguardakwg0")
+	if _, _, err := restarted.Recover(ctx, request, evidence); !errors.Is(err, network.ErrUnavailable) {
+		t.Fatalf("recover after WireGuard device loss=%v, want unavailable", err)
+	}
+	if err := restarted.UpdatePeers(ctx, request.Peers, request.ViewVersion); err != nil {
+		t.Fatalf("reconcile durable peer roster after WireGuard loss: %v", err)
+	}
+	if _, _, err := restarted.Recover(ctx, request, evidence); err != nil {
+		t.Fatalf("recover after peer-roster reconciliation: %v", err)
+	}
+}
+
 func TestCheckHealthRunsInVerifiedWorkloadNamespace(t *testing.T) {
 	if reason := integrationPrerequisite(); reason != "" {
 		t.Skip(reason)

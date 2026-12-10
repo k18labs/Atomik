@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -68,7 +69,9 @@ func TestEtcdSnapshotRestoreRecovery(t *testing.T) {
 	}
 
 	certDir := filepath.Join(work, "certs")
-	if _, err := docker(ctx, "run", "--rm", "--network", "atomik-etcd-integration_default", "-v", work+":/backup", "-v", certDir+":/tls:ro", "quay.io/coreos/etcd:v3.7.3", "/usr/local/bin/etcdctl", "--endpoints=https://etcd1:2379", "--cacert=/tls/ca.crt", "--cert=/tls/client.crt", "--key=/tls/client.key", "snapshot", "save", "/backup/recovery-snapshot.db"); err != nil {
+	snapshotArgs := append([]string{"run", "--rm"}, dockerHostUserArgs()...)
+	snapshotArgs = append(snapshotArgs, "--network", "atomik-etcd-integration_default", "-v", work+":/backup", "-v", certDir+":/tls:ro", "quay.io/coreos/etcd:v3.7.3", "/usr/local/bin/etcdctl", "--endpoints=https://etcd1:2379", "--cacert=/tls/ca.crt", "--cert=/tls/client.crt", "--key=/tls/client.key", "snapshot", "save", "/backup/recovery-snapshot.db")
+	if _, err := docker(ctx, snapshotArgs...); err != nil {
 		t.Fatalf("save etcd snapshot: %v", err)
 	}
 
@@ -80,7 +83,9 @@ func TestEtcdSnapshotRestoreRecovery(t *testing.T) {
 		if err := os.MkdirAll(memberDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := docker(ctx, "run", "--rm", "-v", snapshot+":/snapshot.db:ro", "-v", memberDir+":/restored", "quay.io/coreos/etcd:v3.7.3", "/usr/local/bin/etcdutl", "snapshot", "restore", "/snapshot.db", "--name", name, "--data-dir", "/restored", "--initial-cluster", "etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380", "--initial-cluster-token", clusterToken, "--initial-advertise-peer-urls", "https://"+name+":2380", "--bump-revision", "1000000", "--mark-compacted"); err != nil {
+		args := append([]string{"run", "--rm"}, dockerHostUserArgs()...)
+		args = append(args, "-v", snapshot+":/snapshot.db:ro", "-v", memberDir+":/restored", "quay.io/coreos/etcd:v3.7.3", "/usr/local/bin/etcdutl", "snapshot", "restore", "/snapshot.db", "--name", name, "--data-dir", "/restored", "--initial-cluster", "etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380", "--initial-cluster-token", clusterToken, "--initial-advertise-peer-urls", "https://"+name+":2380", "--bump-revision", "1000000", "--mark-compacted")
+		if _, err := docker(ctx, args...); err != nil {
 			t.Fatalf("restore member %s from snapshot: %v", name, err)
 		}
 	}
@@ -156,6 +161,17 @@ func TestEtcdSnapshotRestoreRecovery(t *testing.T) {
 	if err != nil || !exists || string(value) != "snapshot-state-survived" {
 		t.Fatalf("recovered value=%q exists=%v err=%v", value, exists, err)
 	}
+}
+
+func dockerHostUserArgs() []string {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	current, err := user.Current()
+	if err != nil {
+		panic("resolve Docker integration runner identity: " + err.Error())
+	}
+	return []string{"--user", current.Uid + ":" + current.Gid}
 }
 
 func docker(ctx context.Context, args ...string) ([]byte, error) {
