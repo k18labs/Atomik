@@ -169,6 +169,21 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install real provider dataplane: %v", err)
 	}
+	// Reopen the durable provider state and recover the installed assignment as
+	// a restarted daemon would before allowing the workload to use its namespace.
+	restartedStore, err := NewFileStateStore(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		t.Fatalf("reopen provider state after install: %v", err)
+	}
+	restarted, err := NewLinuxProvider(provider.config, restartedStore, NewKernelOps())
+	if err != nil {
+		t.Fatalf("recreate provider after install: %v", err)
+	}
+	prepared, evidence, err = restarted.Recover(ctx, request, evidence)
+	if err != nil {
+		t.Fatalf("recover real installed dataplane after provider restart: %v", err)
+	}
+	provider = restarted
 	removed := false
 	t.Cleanup(func() {
 		if !removed {
