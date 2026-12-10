@@ -183,6 +183,11 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recover real installed dataplane after provider restart: %v", err)
 	}
+	staleIdentity := request.Identity
+	staleIdentity.FencingEpoch++
+	if err := restarted.Remove(ctx, staleIdentity, evidence); err == nil {
+		t.Fatal("stale epoch removed the newer assignment's dataplane")
+	}
 	provider = restarted
 	removed := false
 	t.Cleanup(func() {
@@ -335,16 +340,58 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("cross-node traffic did not recover after key rotation: %v", err)
 	}
 
+	// Policy drift narrows the allowed ports while retaining the exact
+	// assignment. The old port must stop working and the new port must work.
+	driftRequest := request
+	driftRequest.ViewVersion = request.ViewVersion + 3
+	driftRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
+	driftRequest.Peers = []network.NodePeer{rotatedPeer}
+	driftRequest.Spec.Network.Bonds = append([]domain.Bond(nil), request.Spec.Network.Bonds...)
+	for i := range driftRequest.Spec.Network.Bonds {
+		driftRequest.Spec.Network.Bonds[i].Ports = []uint16{444}
+	}
+	updatedEvidence, err := provider.Reconcile(ctx, driftRequest, evidence)
+	if err != nil {
+		t.Fatalf("reconcile live Bond policy drift: %v", err)
+	}
+	evidence = updatedEvidence
+	if err := fromNamespace(launchFD, func() error {
+		if conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "443"), 700*time.Millisecond); err == nil {
+			_ = conn.Close()
+			return fmt.Errorf("removed TCP port 443 remained allowed after policy drift")
+		}
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "444"), 3*time.Second)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write([]byte("drifted")); err != nil {
+			return err
+		}
+		buf := make([]byte, 7)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return err
+		}
+		if string(buf) != "drifted" {
+			return fmt.Errorf("unexpected response after policy drift: %q", buf)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("live Bond policy drift was not enforced: %v", err)
+	}
+
 	if err := providerB.Remove(ctx, destinationIdentity, evidenceB); err != nil {
 		t.Fatalf("remove exact destination assignment: %v", err)
 	}
 	removedB = true
 	withdrawnRequest := request
-	withdrawnRequest.ViewVersion = request.ViewVersion + 3
+	withdrawnRequest.ViewVersion = request.ViewVersion + 4
 	withdrawnRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
 	withdrawnRequest.Peers = []network.NodePeer{rotatedPeer}
 	withdrawnRequest.DestinationEndpoints = nil
-	updatedEvidence, err := provider.Reconcile(ctx, withdrawnRequest, evidence)
+	withdrawnRequest.Spec.Network.Bonds = append([]domain.Bond(nil), driftRequest.Spec.Network.Bonds...)
+	updatedEvidence, err = provider.Reconcile(ctx, withdrawnRequest, evidence)
 	if err != nil {
 		t.Fatalf("reconcile destination endpoint withdrawal: %v", err)
 	}
