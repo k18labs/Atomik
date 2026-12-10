@@ -133,6 +133,25 @@ VM and include durable recovery-record writes in startup. They do not measure
 peak RSS, idle Atomik memory, CPU, concurrency, recovery, or production capacity.
 The broader performance targets in DESIGN.md §20 remain unmeasured.
 
+## Native Linux baseline workflow
+
+The manual `Linux performance baselines` GitHub Actions workflow runs five
+repeats of the scheduler planner, audited SQLite create, and native process
+lifecycle benchmarks on native Linux amd64 and arm64 GitHub-hosted runners.
+Each run records the source revision, runner model, CPU, memory, kernel, Go
+version, and raw JSON reports as downloadable workflow artifacts. Dispatch it
+from the Actions tab or with:
+
+```sh
+gh workflow run performance.yml --repo k18labs/Atomik --ref main
+```
+
+These hosted-runner samples provide repeatable native-architecture baselines.
+They do not replace repeated measurements on representative operator hardware,
+or measure sustained CPU, concurrent workload capacity, full deployment
+latency, or recovery time. The broader performance targets in DESIGN.md §20
+remain open until those measurements are recorded.
+
 An idle standalone daemon built from the source tree corresponding to commit
 `e115874` was started in a Go 1.27.4 Linux AMD64 container under Docker Desktop
 on the same development host. After startup, two process snapshots 15 seconds apart

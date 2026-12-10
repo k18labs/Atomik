@@ -1,0 +1,64 @@
+name: Linux performance baselines
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Native Linux ${{ matrix.arch }} baselines
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Record runner hardware and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-reports
+          cpu=$(awk -F ': ' '/model name|Hardware/ {print $2; exit}' /proc/cpuinfo)
+          memory=$(awk '/MemTotal/ {printf "%.0f MiB", $2 / 1024}' /proc/meminfo)
+          if [[ -z "$cpu" ]]; then cpu=$(uname -m); fi
+          hardware="$cpu; $memory; GitHub-hosted ${{ matrix.runner }}"
+          printf 'BENCHMARK_HARDWARE=%s\n' "$hardware" >> "$GITHUB_ENV"
+          {
+            echo "revision=$GITHUB_SHA"
+            echo "runner=${{ matrix.runner }}"
+            echo "architecture=${{ matrix.arch }}"
+            echo "kernel=$(uname -srmo)"
+            echo "cpu=$cpu"
+            echo "memory=$memory"
+            go version
+          } > benchmark-reports/host.txt
+      - name: Run five scheduler, state, and lifecycle samples
+        shell: bash
+        env:
+          ATOMIK_SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for run in 1 2 3 4 5; do
+            prefix="benchmark-reports/${{ matrix.arch }}-run${run}"
+            go run ./cmd/atomik-bench -samples 100 -hardware "$BENCHMARK_HARDWARE" > "${prefix}-scheduler.json"
+            go run ./cmd/atomik-state-bench -samples 100 -warmup 10 -hardware "$BENCHMARK_HARDWARE" > "${prefix}-state.json"
+            go run ./cmd/atomik-runtime-bench -samples 100 -sleep-seconds 2 -hardware "$BENCHMARK_HARDWARE" > "${prefix}-lifecycle.json"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: atomik-linux-${{ matrix.arch }}-benchmarks-${{ github.sha }}
+          path: benchmark-reports/
+          if-no-files-found: error
+          retention-days: 30
