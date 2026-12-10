@@ -66,7 +66,7 @@ test-etcd-bond-integration:
 	export ATOMIK_ETCD_TEST_DATA_DIR="$$test_data_dir"; \
 	compose='docker compose --project-name atomik-etcd-integration -f testdata/etcd/docker-compose.yml'; \
 	printf 'ATOMIK_ETCD_TEST_DATA_DIR=%s\n' "$$test_data_dir" > "$$test_data_dir/compose.env"; \
-	compose="docker compose --env-file '$$test_data_dir/compose.env' --project-name atomik-etcd-integration -f testdata/etcd/docker-compose.yml"; \
+	compose="docker compose --env-file $$test_data_dir/compose.env --project-name atomik-etcd-integration -f testdata/etcd/docker-compose.yml"; \
 	trap "$$compose down --volumes; rm -rf -- '$$test_data_dir'" EXIT; \
 	go run ./scripts/etcd-integration-certs --out "$$test_data_dir/certs"; \
 	$$compose up -d --wait --wait-timeout 120; \

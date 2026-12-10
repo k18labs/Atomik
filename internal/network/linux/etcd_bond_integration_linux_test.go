@@ -188,7 +188,12 @@ func linuxEtcdCompose(ctx context.Context, args ...string) error {
 		return os.ErrInvalid
 	}
 	compose := filepath.Join(filepath.Dir(file), "..", "..", "..", "testdata", "etcd", "docker-compose.yml")
-	all := append([]string{"compose", "--project-name", "atomik-etcd-integration", "-f", compose}, args...)
+	all := []string{"compose", "--project-name", "atomik-etcd-integration"}
+	if dataDir := os.Getenv("ATOMIK_ETCD_TEST_DATA_DIR"); dataDir != "" {
+		all = append(all, "--env-file", filepath.Join(dataDir, "compose.env"))
+	}
+	all = append(all, "-f", compose)
+	all = append(all, args...)
 	cmd := exec.CommandContext(ctx, "docker", all...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
