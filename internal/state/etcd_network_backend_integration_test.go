@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 )
 
 func TestEtcdBondNetworkBackendConformance(t *testing.T) {
+	if os.Getenv("ATOMIK_ETCD_BOND_QUORUM_LOSS") != "1" {
+		t.Skip("set ATOMIK_ETCD_BOND_QUORUM_LOSS=1 to stop two Etcd members during Bond conformance")
+	}
 	options := etcdIntegrationOptions(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
