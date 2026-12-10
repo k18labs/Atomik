@@ -182,6 +182,18 @@ func linuxIngress(view state.BondNetworkView) []network.IngressRule {
 	return out
 }
 
+func capLinuxBondView(view state.BondNetworkView, deadline time.Time) state.BondNetworkView {
+	if deadline.Before(view.ValidUntil) {
+		view.ValidUntil = deadline
+	}
+	for i := range view.IngressRules {
+		if deadline.Before(view.IngressRules[i].ValidUntil) {
+			view.IngressRules[i].ValidUntil = deadline
+		}
+	}
+	return view
+}
+
 func linuxEtcdCompose(ctx context.Context, args ...string) error {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
@@ -282,6 +294,8 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proofUntil := time.Now().UTC().Add(25 * time.Second)
+	viewB = capLinuxBondView(viewB, proofUntil)
 	reqB := network.InstallRequest{Spec: control.atomB.Spec, Identity: idB, NodeID: bID, LocalEndpoint: endpointB, ViewVersion: viewB.Version, ViewValidUntil: viewB.ValidUntil, Peers: linuxPeers(viewB, bID), IngressRules: linuxIngress(viewB)}
 	preparedB, err := providerB.Prepare(ctx, reqB)
 	if err != nil {
@@ -303,10 +317,6 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofUntil := time.Now().UTC().Add(15 * time.Second)
-	if viewB.ValidUntil.Before(proofUntil) {
-		proofUntil = viewB.ValidUntil
-	}
 	readyB, err := control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, 1, viewB.Version, proofUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
 	if err != nil {
 		t.Fatal(err)
@@ -323,6 +333,8 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proofUntil = time.Now().UTC().Add(25 * time.Second)
+	viewA = capLinuxBondView(viewA, proofUntil)
 	reqA := network.InstallRequest{Spec: control.atomA.Spec, Identity: idA, NodeID: aID, LocalEndpoint: endpointA, ViewVersion: viewA.Version, ViewValidUntil: viewA.ValidUntil, Peers: linuxPeers(viewA, aID), DestinationEndpoints: linuxEndpoints(viewA)}
 	if len(reqA.DestinationEndpoints) != 1 {
 		t.Fatalf("source view destinations=%d", len(reqA.DestinationEndpoints))
@@ -338,10 +350,6 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofUntil = time.Now().UTC().Add(15 * time.Second)
-	if viewA.ValidUntil.Before(proofUntil) {
-		proofUntil = viewA.ValidUntil
-	}
 	if _, err := control.backend.ClaimAssignmentEndpoint(ctx, aID, control.fingerA, idA, 0, viewA.Version, proofUntil, state.EndpointRecord{Endpoint: endpointA}, evidenceA); err != nil {
 		t.Fatal(err)
 	}
@@ -349,6 +357,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	viewA = capLinuxBondView(viewA, proofUntil)
 	reqA.ViewVersion, reqA.ViewValidUntil = viewA.Version, viewA.ValidUntil
 	reqA.Peers, reqA.DestinationEndpoints = linuxPeers(viewA, aID), linuxEndpoints(viewA)
 	evidenceA, err = providerA.Reconcile(ctx, reqA, evidenceA)
@@ -359,6 +368,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	viewB = capLinuxBondView(viewB, proofUntil)
 	reqB.ViewVersion, reqB.ViewValidUntil = viewB.Version, viewB.ValidUntil
 	reqB.Peers, reqB.IngressRules = linuxPeers(viewB, bID), linuxIngress(viewB)
 	if len(reqB.IngressRules) != 1 {
@@ -371,10 +381,6 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proofUntil = time.Now().UTC().Add(15 * time.Second)
-	if viewB.ValidUntil.Before(proofUntil) {
-		proofUntil = viewB.ValidUntil
-	}
 	if _, err := control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, readyB.Version, viewB.Version, proofUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB); err != nil {
 		t.Fatal(err)
 	}
@@ -382,6 +388,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	viewA = capLinuxBondView(viewA, proofUntil)
 	reqA.ViewVersion, reqA.ViewValidUntil = viewA.Version, viewA.ValidUntil
 	reqA.Peers, reqA.DestinationEndpoints = linuxPeers(viewA, aID), linuxEndpoints(viewA)
 	evidenceA, err = providerA.Reconcile(ctx, reqA, evidenceA)
@@ -457,7 +464,10 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if _, err := control.backend.RenewAssignmentLease(outageCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 2*time.Minute); err == nil {
 		t.Fatal("source assignment lease unexpectedly renewed without Etcd quorum")
 	}
-	assertEcho("during-quorum-loss", true)
+	if untilSafeExpiry := time.Until(deadline.Add(-firewallExpiryMargin - time.Second)); untilSafeExpiry > 0 {
+		time.Sleep(untilSafeExpiry)
+	}
+	assertEcho("during-quorum-loss-before-expiry", true)
 	if wait := time.Until(deadline.Add(250 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
