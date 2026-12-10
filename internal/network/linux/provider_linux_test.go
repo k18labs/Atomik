@@ -212,8 +212,11 @@ func TestFirewallInputRulesConstrainFamilySourceDestinationProtocolAndPort(t *te
 	if !ok || lookup.SetID != 2 || lookup.SetName != "in" || lookup.SourceRegister != uint32(unix.NFT_REG_1) {
 		t.Fatalf("ingress rule does not use the deadline set: %#v", exprs[9])
 	}
-	if _, ok := exprs[10].(*expr.Verdict); !ok {
-		t.Fatalf("ingress rule has no accept verdict: %#v", exprs[10])
+	if _, ok := exprs[10].(*expr.Counter); !ok {
+		t.Fatalf("ingress rule has no post-lookup counter: %#v", exprs[10])
+	}
+	if _, ok := exprs[11].(*expr.Verdict); !ok {
+		t.Fatalf("ingress rule has no accept verdict: %#v", exprs[11])
 	}
 	if !hasAbsoluteDeadlineGuard(exprs, plan.IngressRules[0].ValidUntil) {
 		t.Fatalf("ingress rule lacks absolute deadline guard: %#v", exprs[:4])
