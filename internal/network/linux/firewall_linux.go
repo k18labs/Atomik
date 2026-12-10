@@ -433,14 +433,22 @@ func inspectWorkloadFirewall(object KernelObject) (bool, error) {
 	return true, nil
 }
 
-func firewallRuleExprs(rules []*nftables.Rule) [][]expr.Any {
-	result := make([][]expr.Any, 0, len(rules))
+func firewallRuleExprs(rules []*nftables.Rule) [][]string {
+	result := make([][]string, 0, len(rules))
 	for _, rule := range rules {
 		if rule == nil {
 			result = append(result, nil)
 			continue
 		}
-		result = append(result, rule.Exprs)
+		expressions := make([]string, 0, len(rule.Exprs))
+		for _, expression := range rule.Exprs {
+			value := reflect.ValueOf(expression)
+			if value.IsValid() && value.Kind() == reflect.Pointer {
+				expression = value.Elem().Interface()
+			}
+			expressions = append(expressions, fmt.Sprintf("%#v", expression))
+		}
+		result = append(result, expressions)
 	}
 	return result
 }
