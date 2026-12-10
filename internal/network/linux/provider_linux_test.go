@@ -185,7 +185,7 @@ func TestFirewallInputRulesConstrainFamilySourceDestinationProtocolAndPort(t *te
 		t.Fatalf("return rule does not accept ESTABLISHED OR RELATED: %#v", rules[0].Exprs)
 	}
 	exprs := rules[1].Exprs
-	if len(exprs) != 11 {
+	if len(exprs) != 12 {
 		t.Fatalf("ingress expression count=%d: %#v", len(exprs), exprs)
 	}
 	familyCmp, ok := exprs[4].(*expr.Cmp)

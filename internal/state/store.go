@@ -25,7 +25,10 @@ var (
 	ErrInvalid       = errors.New("invalid state operation")
 )
 
-const schemaVersion = 12
+// CurrentSchemaVersion is the current SQLite migration version.
+const CurrentSchemaVersion = 12
+
+const schemaVersion = CurrentSchemaVersion
 const MaxPageLimit = 500
 
 // Store is a durable, single-writer SQLite store. One open connection ensures
