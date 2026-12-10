@@ -308,7 +308,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if _, err := control.backend.ClaimAssignmentEndpoint(ctx, bID, control.fingerB, idB, 0, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB); err != nil {
 		t.Fatal(err)
 	}
-	viewB, err = control.backend.ListBondNetworkViewForAssignment(ctx, bID, idB)
+	viewB, err = control.backend.ListBondNetworkViewForAssignment(recoveryCtx, bID, idB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,10 +374,10 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if len(reqB.IngressRules) != 1 {
 		t.Fatalf("destination view ingress rules=%d", len(reqB.IngressRules))
 	}
-	if err := providerB.UpdatePeers(ctx, reqB.Peers, reqB.ViewVersion); err != nil {
+	if err := providerB.UpdatePeers(recoveryCtx, reqB.Peers, reqB.ViewVersion); err != nil {
 		t.Fatal(err)
 	}
-	evidenceB, err = providerB.Reconcile(ctx, reqB, evidenceB)
+	evidenceB, err = providerB.Reconcile(recoveryCtx, reqB, evidenceB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,54 +519,57 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readyB, err = control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, readyB.Version, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
+	readyB, err = control.backend.PublishVerifiedAssignmentEndpoint(recoveryCtx, bID, control.fingerB, idB, readyB.Version, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
 	if err != nil {
 		t.Fatalf("republish destination readiness: %v", err)
 	}
-	viewA, err = control.backend.ListBondNetworkView(ctx, aID, "api", control.atomA.Metadata.Generation)
+	t.Log("destination endpoint readiness restored")
+	viewA, err = control.backend.ListBondNetworkView(recoveryCtx, aID, "api", control.atomA.Metadata.Generation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reqA.ViewVersion, reqA.ViewValidUntil = viewA.Version, viewA.ValidUntil
 	reqA.Peers, reqA.DestinationEndpoints = linuxPeers(viewA, aID), linuxEndpoints(viewA)
-	if err := providerA.UpdatePeers(ctx, reqA.Peers, reqA.ViewVersion); err != nil {
+	if err := providerA.UpdatePeers(recoveryCtx, reqA.Peers, reqA.ViewVersion); err != nil {
 		t.Fatal(err)
 	}
-	evidenceA, err = providerA.Reconcile(ctx, reqA, evidenceA)
+	evidenceA, err = providerA.Reconcile(recoveryCtx, reqA, evidenceA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = control.backend.PublishVerifiedAssignmentEndpoint(ctx, aID, control.fingerA, idA, 1, viewA.Version, viewA.ValidUntil, state.EndpointRecord{Endpoint: endpointA}, evidenceA)
+	_, err = control.backend.PublishVerifiedAssignmentEndpoint(recoveryCtx, aID, control.fingerA, idA, 1, viewA.Version, viewA.ValidUntil, state.EndpointRecord{Endpoint: endpointA}, evidenceA)
 	if err != nil {
 		t.Fatalf("publish source readiness after recovery: %v", err)
 	}
-	viewB, err = control.backend.ListBondNetworkViewForAssignment(ctx, bID, idB)
+	t.Log("source endpoint readiness restored")
+	viewB, err = control.backend.ListBondNetworkViewForAssignment(recoveryCtx, bID, idB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reqB.ViewVersion, reqB.ViewValidUntil = viewB.Version, viewB.ValidUntil
 	reqB.Peers, reqB.IngressRules = linuxPeers(viewB, bID), linuxIngress(viewB)
-	if err := providerB.UpdatePeers(ctx, reqB.Peers, reqB.ViewVersion); err != nil {
+	if err := providerB.UpdatePeers(recoveryCtx, reqB.Peers, reqB.ViewVersion); err != nil {
 		t.Fatal(err)
 	}
-	evidenceB, err = providerB.Reconcile(ctx, reqB, evidenceB)
+	evidenceB, err = providerB.Reconcile(recoveryCtx, reqB, evidenceB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	readyB, err = control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, readyB.Version, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
+	readyB, err = control.backend.PublishVerifiedAssignmentEndpoint(recoveryCtx, bID, control.fingerB, idB, readyB.Version, viewB.Version, viewB.ValidUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
 	if err != nil {
 		t.Fatalf("refresh destination readiness after source recovery: %v", err)
 	}
-	viewA, err = control.backend.ListBondNetworkView(ctx, aID, "api", control.atomA.Metadata.Generation)
+	t.Log("destination ingress reconciled after source readiness")
+	viewA, err = control.backend.ListBondNetworkView(recoveryCtx, aID, "api", control.atomA.Metadata.Generation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reqA.ViewVersion, reqA.ViewValidUntil = viewA.Version, viewA.ValidUntil
 	reqA.Peers, reqA.DestinationEndpoints = linuxPeers(viewA, aID), linuxEndpoints(viewA)
-	if err := providerA.UpdatePeers(ctx, reqA.Peers, reqA.ViewVersion); err != nil {
+	if err := providerA.UpdatePeers(recoveryCtx, reqA.Peers, reqA.ViewVersion); err != nil {
 		t.Fatal(err)
 	}
-	evidenceA, err = providerA.Reconcile(ctx, reqA, evidenceA)
+	evidenceA, err = providerA.Reconcile(recoveryCtx, reqA, evidenceA)
 	if err != nil {
 		t.Fatal(err)
 	}
