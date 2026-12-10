@@ -59,10 +59,11 @@ func runEtcdAssignmentBackendConformance(t *testing.T, store *EtcdStore, ctx con
 	runEtcdStopStartRaceConformance(t, backend)
 	// Bonds are accepted by the durable state path only when a live,
 	// provider-evidenced destination endpoint exists in the pinned view.
-	bondSourceInput := testAtom(name + "-bond-source")
+	bondSourceInput := testAtom("bond-source-" + uniqueID)
 	bondSourceInput.Spec.Digest = "sha256:" + strings.Repeat("d", 64)
 	bondSourceInput.Spec.Network.Provider = "atomik/linux-v1"
-	bondSourceInput.Spec.Network.Bonds = []domain.Bond{{Source: bondSourceInput.Spec.Namespace + "/" + bondSourceInput.Spec.Name, Destination: bondSourceInput.Spec.Namespace + "/missing-bond-target", Protocol: "tcp", Ports: []uint16{5432}}}
+	bondSourceIdentity := bondSourceInput.Spec.ServiceIdentity().String()
+	bondSourceInput.Spec.Network.Bonds = []domain.Bond{{Source: bondSourceIdentity, Destination: bondSourceInput.Spec.ServiceIdentity().Namespace + "/missing-bond-target", Protocol: "tcp", Ports: []uint16{5432}}}
 	bondSource, err := backend.CreateAtomAudited(ctx, "assignment-fixture", bondSourceInput)
 	if err != nil {
 		t.Fatal(err)

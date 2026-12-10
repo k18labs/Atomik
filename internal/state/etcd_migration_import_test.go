@@ -264,6 +264,31 @@ func TestEtcdMigrationImportResumeAndUncertainChunk(t *testing.T) {
 	}
 }
 
+func TestEtcdMigrationVerificationAllowsOnlyCanonicalBondViewMarker(t *testing.T) {
+	snapshot := smallEtcdMigrationSnapshot(t, "migration-bond-view-marker-test")
+	plan, err := buildEtcdMigrationPlan(snapshot, snapshot.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := chunkEtcdMigrationPlan(plan.Entries, plan.Digest, snapshot, 10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newMemoryEtcdMigrationStore(10, 1<<20)
+	if err := importEtcdMigrationSnapshot(context.Background(), fake, snapshot, plan, chunks); err != nil {
+		t.Fatalf("import snapshot: %v", err)
+	}
+	viewMarker := etcdBondViewVersionKey()
+	fake.seed(viewMarker, []byte("bond-view-v1"))
+	if err := verifyEtcdMigrationPlan(context.Background(), fake, plan); err != nil {
+		t.Fatalf("verify with canonical Bond view marker: %v", err)
+	}
+	fake.seed(viewMarker, []byte("unexpected"))
+	if err := verifyEtcdMigrationPlan(context.Background(), fake, plan); !errors.Is(err, ErrEtcdMigrationVerification) {
+		t.Fatalf("verify with altered Bond view marker = %v, want migration verification error", err)
+	}
+}
+
 func TestEtcdMigrationImportRejectsDifferentSnapshotAndCorruption(t *testing.T) {
 	snapshot := smallEtcdMigrationSnapshot(t, "migration-corrupt-test")
 	plan, _ := buildEtcdMigrationPlan(snapshot, snapshot.Digest)

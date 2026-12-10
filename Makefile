@@ -25,4 +25,25 @@ test-etcd-integration:
 	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
 	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
 	ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS=1 \
-	go test -tags=etcdintegration ./internal/state -run '^TestEtcdStoreRealQuorum$$' -count=1 -v
+	go test -tags=etcdintegration ./internal/state -run '^TestEtcdStoreRealQuorum$$' -count=1 -v; \
+	ATOMIK_ETCD_INTEGRATION_ENDPOINTS='https://localhost:23791,https://localhost:23792,https://localhost:23793' \
+	ATOMIK_ETCD_INTEGRATION_CA="$$test_data_dir/certs/ca.crt" \
+	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
+	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
+	go test -tags=etcdintegration ./internal/state -run '^TestEtcdIndependentStoreAssignmentFencing$$' -count=1 -v; \
+	ATOMIK_ETCD_INTEGRATION_ENDPOINTS='https://localhost:23791,https://localhost:23792,https://localhost:23793' \
+	ATOMIK_ETCD_INTEGRATION_CA="$$test_data_dir/certs/ca.crt" \
+	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
+	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
+	go test -tags=etcdintegration ./internal/agent -run '^TestEtcdBackedAssignmentWorkerMTLS$$' -count=1 -v; \
+	ATOMIK_ETCD_INTEGRATION_ENDPOINTS='https://localhost:23791,https://localhost:23792,https://localhost:23793' \
+	ATOMIK_ETCD_INTEGRATION_CA="$$test_data_dir/certs/ca.crt" \
+	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
+	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
+	go test -tags=etcdintegration ./internal/state -run '^TestEtcdSnapshotRestoreRecovery$$' -count=1 -v; \
+	ATOMIK_ETCD_INTEGRATION_ENDPOINTS='https://localhost:23791,https://localhost:23792,https://localhost:23793' \
+	ATOMIK_ETCD_INTEGRATION_CA="$$test_data_dir/certs/ca.crt" \
+	ATOMIK_ETCD_INTEGRATION_CERT="$$test_data_dir/certs/client.crt" \
+	ATOMIK_ETCD_INTEGRATION_KEY="$$test_data_dir/certs/client.key" \
+	ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS=1 \
+	go test -tags=etcdintegration ./internal/state -run '^TestEtcdCriticalOperationsFailClosedWithoutQuorum$$' -count=1 -v

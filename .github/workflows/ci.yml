@@ -28,6 +28,19 @@ jobs:
       - run: go test -race ./...
       - run: go build ./...
 
+  etcd-release-gates:
+    name: Etcd quorum and recovery gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run isolated three-member Etcd release-gate suite
+        run: make test-etcd-integration
+
   cross-build:
     name: Linux architecture builds
     runs-on: ubuntu-latest

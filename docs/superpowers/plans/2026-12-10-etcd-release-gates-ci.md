@@ -1,0 +1,41 @@
+# Etcd Release Gates in CI Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Run Atomik's existing real Etcd quorum, assignment fencing, authenticated-agent, snapshot recovery, and quorum-loss release-gate tests automatically in CI.
+
+**Architecture:** Add a CI job that provisions the repository's isolated three-member Etcd Docker Compose fixture through the Make target. Keep the POSIX and PowerShell runners aligned on the same five test groups.
+
+**Tech Stack:** Go 1.27.4, GitHub Actions, Docker Compose, Etcd 3.7.3.
+
+**Spec:** `DESIGN.md` sections 19 and 22; `docs/adr/0003-high-availability-state-backend.md`.
+
+## Global Constraints
+
+- SQLite remains the default state backend; Etcd remains experimental until all release gates are satisfied.
+- CI uses short-lived test-only TLS credentials and an isolated GitHub-hosted runner.
+- Distributed agents remain disabled until restart, partition, and recovery behavior is proven.
+
+## Review Focus
+
+- Docker fixture startup failure must fail the job and clean up containers and temporary credentials.
+- Missing any one of the five integration tests must fail the CI job.
+- The Etcd job must not grant repository write or OIDC permissions.
+- The change must not enable Etcd or distributed agents in the production daemon.
+
+---
+
+### Task 1: Make the full Etcd release-gate suite routine
+
+**Files:**
+- Modify: `.github/workflows/ci.yml`
+- Modify: `Makefile`
+- Modify: `README.md`
+
+**Interfaces:**
+- Reuse `testdata/etcd/docker-compose.yml` and `scripts/etcd-integration-certs` as the isolated fixture; keep `scripts/test-etcd-integration.ps1` and the Make target aligned.
+
+- [x] Add a CI job that runs the integration target on a GitHub-hosted Ubuntu runner with Go and Docker Compose available.
+- [x] Run all five named release-gate test groups in the Make target.
+- [x] Update README to state which gates CI executes while preserving the experimental status and caveats.
+- [x] Run the five-group suite locally, run formatting and static checks, cross-build Linux amd64/arm64, run the race suite, and parse the workflow YAML.

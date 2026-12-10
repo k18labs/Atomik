@@ -388,6 +388,12 @@ func verifyEtcdMigrationPlan(ctx context.Context, store etcdMigrationImportStore
 			if actual.Key == etcdKeyPrefix+"health" || actual.Key == etcdMigrationMarkerKey() {
 				continue
 			}
+			if actual.Key == etcdBondViewVersionKey() {
+				if !equalBytes(actual.Value, []byte("bond-view-v1")) {
+					return fmt.Errorf("%w: unexpected or altered Etcd key %q", ErrEtcdMigrationVerification, actual.Key)
+				}
+				continue
+			}
 			want, ok := expected[actual.Key]
 			if !ok || !equalBytes(actual.Value, want) {
 				return fmt.Errorf("%w: unexpected or altered Etcd key %q", ErrEtcdMigrationVerification, actual.Key)
