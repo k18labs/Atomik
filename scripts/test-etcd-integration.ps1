@@ -42,9 +42,15 @@ try {
     $testExitCode = $LASTEXITCODE
     if ($testExitCode -ne 0) { throw "independent Etcd store assignment fencing test failed with exit code $testExitCode" }
 
+    Remove-Item Env:ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS -ErrorAction SilentlyContinue
     & go test -tags=etcdintegration ./internal/agent -run '^TestEtcdBackedAssignmentWorkerMTLS$' -count=1 -v
     $testExitCode = $LASTEXITCODE
-    if ($testExitCode -ne 0) { throw "Etcd-backed agent integration test failed with exit code $testExitCode" }
+    if ($testExitCode -ne 0) { throw "Etcd-backed agent lost-response integration test failed with exit code $testExitCode" }
+
+    $env:ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS = "1"
+    & go test -tags=etcdintegration ./internal/agent -run '^TestEtcdBackedAssignmentWorkerMTLS$' -count=1 -v
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) { throw "Etcd-backed agent quorum-loss integration test failed with exit code $testExitCode" }
 
     & go test -tags=etcdintegration ./internal/state -run '^TestEtcdSnapshotRestoreRecovery$' -count=1 -v
     $testExitCode = $LASTEXITCODE
@@ -60,7 +66,7 @@ finally {
     if ($null -eq $previousEnvironment.Cert) { Remove-Item Env:ATOMIK_ETCD_INTEGRATION_CERT -ErrorAction SilentlyContinue } else { $env:ATOMIK_ETCD_INTEGRATION_CERT = $previousEnvironment.Cert }
     if ($null -eq $previousEnvironment.Key) { Remove-Item Env:ATOMIK_ETCD_INTEGRATION_KEY -ErrorAction SilentlyContinue } else { $env:ATOMIK_ETCD_INTEGRATION_KEY = $previousEnvironment.Key }
     if ($null -eq $previousEnvironment.QuorumLoss) { Remove-Item Env:ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS -ErrorAction SilentlyContinue } else { $env:ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS = $previousEnvironment.QuorumLoss }
-    & docker @composeArgs down
+    & docker @composeArgs down --volumes
     if ($null -eq $previousEnvironment.DataDir) { Remove-Item Env:ATOMIK_ETCD_TEST_DATA_DIR -ErrorAction SilentlyContinue } else { $env:ATOMIK_ETCD_TEST_DATA_DIR = $previousEnvironment.DataDir }
     $resolvedTempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $resolvedDataDir = [IO.Path]::GetFullPath($dataDir)

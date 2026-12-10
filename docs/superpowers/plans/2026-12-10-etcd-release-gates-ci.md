@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Run Atomik's existing real Etcd quorum, assignment fencing, authenticated-agent, snapshot recovery, and quorum-loss release-gate tests automatically in CI.
+**Goal:** Run Atomik's real Etcd quorum, assignment fencing, agent response-loss and quorum-loss, snapshot recovery, and fail-closed tests automatically in CI.
 
-**Architecture:** Add a CI job that provisions the repository's isolated three-member Etcd Docker Compose fixture through the Make target. Keep the POSIX and PowerShell runners aligned on the same five test groups.
+**Architecture:** Add a CI job that provisions the repository's isolated three-member Etcd Docker Compose fixture through the Make target. Keep the POSIX and PowerShell runners aligned on the same five test functions, exercising the agent test in both response-loss modes.
 
 **Tech Stack:** Go 1.27.4, GitHub Actions, Docker Compose, Etcd 3.7.3.
 
@@ -19,7 +19,7 @@
 ## Review Focus
 
 - Docker fixture startup failure must fail the job and clean up containers and temporary credentials.
-- Missing any one of the five integration tests must fail the CI job.
+- Missing any one of the five integration test functions or either agent failure mode must fail the CI job.
 - The Etcd job must not grant repository write or OIDC permissions.
 - The change must not enable Etcd or distributed agents in the production daemon.
 
@@ -36,6 +36,6 @@
 - Reuse `testdata/etcd/docker-compose.yml` and `scripts/etcd-integration-certs` as the isolated fixture; keep `scripts/test-etcd-integration.ps1` and the Make target aligned.
 
 - [x] Add a CI job that runs the integration target on a GitHub-hosted Ubuntu runner with Go and Docker Compose available.
-- [x] Run all five named release-gate test groups in the Make target.
+- [x] Run all five named release-gate test functions in the Make target and exercise the agent test with both response-loss and quorum-loss conditions.
 - [x] Update README to state which gates CI executes while preserving the experimental status and caveats.
-- [x] Run the five-group suite locally, run formatting and static checks, cross-build Linux amd64/arm64, run the race suite, and parse the workflow YAML.
+- [x] Run the suite locally, run formatting and static checks, cross-build Linux amd64/arm64, run the race suite, and parse the workflow YAML.

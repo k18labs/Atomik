@@ -27,8 +27,8 @@ services:
         source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
         target: /etc/etcd/tls
         read_only: true
-      - type: bind
-        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member1
+      - type: volume
+        source: etcd1-data
         target: /etcd-data
     healthcheck:
       test:
@@ -73,8 +73,8 @@ services:
         source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
         target: /etc/etcd/tls
         read_only: true
-      - type: bind
-        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member2
+      - type: volume
+        source: etcd2-data
         target: /etcd-data
     healthcheck:
       test:
@@ -119,8 +119,8 @@ services:
         source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/certs
         target: /etc/etcd/tls
         read_only: true
-      - type: bind
-        source: ${ATOMIK_ETCD_TEST_DATA_DIR:?set ATOMIK_ETCD_TEST_DATA_DIR}/member3
+      - type: volume
+        source: etcd3-data
         target: /etcd-data
     healthcheck:
       test:
@@ -136,3 +136,8 @@ services:
       timeout: 2s
       retries: 30
       start_period: 5s
+
+volumes:
+  etcd1-data:
+  etcd2-data:
+  etcd3-data:

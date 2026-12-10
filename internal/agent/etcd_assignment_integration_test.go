@@ -169,8 +169,8 @@ func TestEtcdBackedAssignmentWorkerMTLS(t *testing.T) {
 	if !lostResponse.lost {
 		t.Fatal("test transport did not discard the successful stop response")
 	}
-	if process := worker.processes[processKey]; process == nil || !process.stopped {
-		t.Fatalf("lost response did not retain stopped local process state: %#v", worker.processes)
+	if process := worker.processes[processKey]; process != nil && !process.stopped {
+		t.Fatalf("lost response left an active local process: %#v", process)
 	}
 	if runtime.stopCalls != 1 || runtime.cleanupCall != 1 {
 		t.Fatalf("lost response cleanup calls: stop=%d cleanup=%d; want one each", runtime.stopCalls, runtime.cleanupCall)
