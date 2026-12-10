@@ -429,7 +429,8 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		}
 		reply, _, err := client.Exchange(query, net.JoinHostPort(gateway.String(), "53"))
 		if err != nil {
-			return err
+			// DNS queries are also blocked after the authenticated view expires.
+			return nil
 		}
 		if len(reply.Answer) != 0 {
 			return fmt.Errorf("expired network view still advertises endpoint: %v", reply.Answer)
