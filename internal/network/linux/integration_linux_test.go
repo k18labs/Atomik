@@ -372,17 +372,21 @@ func integrationFirewallDiagnostic(identity network.AssignmentIdentity) string {
 }
 
 func integrationHostForwardingFirewallDiagnostic() string {
-	for _, command := range [][]string{{"nft", "list", "ruleset"}, {"iptables", "-S", "FORWARD"}} {
+	var outputs []string
+	for _, command := range [][]string{{"iptables", "-S", "FORWARD"}, {"iptables", "-L", "FORWARD", "-vn"}} {
 		output, err := exec.Command(command[0], command[1:]...).CombinedOutput()
 		if err != nil {
 			continue
 		}
-		if len(output) > 6000 {
-			output = output[:6000]
+		if len(output) > 3000 {
+			output = output[:3000]
 		}
-		return strings.TrimSpace(string(output))
+		outputs = append(outputs, strings.TrimSpace(string(output)))
 	}
-	return "unavailable"
+	if len(outputs) == 0 {
+		return "unavailable"
+	}
+	return strings.Join(outputs, " | ")
 }
 
 func integrationPrerequisite() string {
