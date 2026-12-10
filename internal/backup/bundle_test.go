@@ -77,7 +77,7 @@ func TestCreateAndRestorePreservesRevisionsAndCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateBackup(restored): %v", err)
 	}
-	if info.SchemaVersion != 10 || info.AtomCount != 1 || info.RevisionCount != 2 {
+	if info.SchemaVersion != domain.CurrentSchemaVersion || info.AtomCount != 1 || info.RevisionCount != 2 {
 		t.Fatalf("restored state summary=%#v, want current schema, one atom, two revisions", info)
 	}
 	manager, err := auth.Open(filepath.Join(restored, "credentials.json"))
