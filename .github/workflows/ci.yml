@@ -59,6 +59,7 @@ jobs:
     name: Privileged Bond dataplane (${{ matrix.arch }})
     # Isolated GitHub-hosted VMs; never run privileged networking on a self-hosted runner.
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

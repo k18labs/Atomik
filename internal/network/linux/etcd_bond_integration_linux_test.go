@@ -432,6 +432,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 		}
 	}
 	assertEcho("before-quorum-loss", true)
+	t.Log("live Bond traffic verified before quorum loss")
 	deadline := viewA.ValidUntil
 	if viewB.ValidUntil.Before(deadline) {
 		deadline = viewB.ValidUntil
@@ -459,6 +460,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err := waitForEtcdQuorumLoss(outageCtx, control.store); err != nil {
 		t.Fatal(err)
 	}
+	t.Log("Etcd quorum loss observed")
 	t.Logf("quorum lost with %s remaining on Bond view; source request=%s destination request=%s", time.Until(deadline), reqA.ViewValidUntil.Format(time.RFC3339Nano), reqB.ViewValidUntil.Format(time.RFC3339Nano))
 	if remain := time.Until(deadline); remain < 10*time.Second {
 		t.Fatalf("Bond view expired before the outage probe could run: %s remaining", remain)
@@ -466,15 +468,18 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if _, err := control.backend.ListBondNetworkView(outageCtx, aID, "api", control.atomA.Metadata.Generation); err == nil {
 		t.Fatal("source Bond view unexpectedly succeeded without Etcd quorum")
 	}
+	t.Log("authenticated Bond view failed closed without quorum")
 	if _, err := control.backend.RenewAssignmentLease(outageCtx, control.assignA.ID, aID, control.fingerA, control.assignA.FencingEpoch, 5*time.Minute); err == nil {
 		t.Fatal("source assignment lease unexpectedly renewed without Etcd quorum")
 	}
 	t.Logf("traffic probe before view expiry: until=%s source request=%s destination request=%s", time.Until(deadline), reqA.ViewValidUntil.Format(time.RFC3339Nano), reqB.ViewValidUntil.Format(time.RFC3339Nano))
 	assertEcho("during-quorum-loss", true)
+	t.Log("installed Bond traffic remained available during the control-plane outage")
 	if wait := time.Until(deadline.Add(250 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
 	assertEcho("after-view-expiry", false)
+	t.Log("expired Bond view stopped dataplane traffic")
 	if externalOutage {
 		if os.Getenv("ATOMIK_ETCD_BOND_QUORUM_RESTORED") != "1" {
 			t.Fatal("restore Etcd quorum and set ATOMIK_ETCD_BOND_QUORUM_RESTORED=1")
@@ -485,6 +490,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	} else if err := linuxEtcdCompose(outageCtx, "up", "-d", "--wait", "--wait-timeout", "75", "etcd2", "etcd3"); err != nil {
 		t.Fatal(err)
 	}
+	t.Log("Etcd quorum restored")
 	restoreEtcd = false
 	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancelRecovery()
@@ -496,6 +502,7 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renew destination assignment after quorum recovery: %v", err)
 	}
+	t.Log("running assignment leases renewed after quorum recovery")
 	// Re-establish destination readiness from a fresh authenticated view. The old
 	// endpoint proof expired during the outage, while both workload leases remain live.
 	viewB, err = control.backend.ListBondNetworkViewForAssignment(ctx, bID, idB)
