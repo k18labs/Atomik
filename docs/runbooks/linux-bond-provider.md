@@ -6,6 +6,7 @@ The native Linux Bond provider connects enrolled agents with a kernel WireGuard 
 
 - Linux with network namespaces, veth, nftables, kernel WireGuard support, and the `NFT_META_TIME_NS` nftables metadata expression (kernel nf_tables UAPI key 30). The provider uses this kernel timestamp to enforce absolute authorization deadlines even if a netlink update is delayed.
 - Agent privileges to create namespaces and interfaces, configure routes and WireGuard, and manage the Atomik-owned nftables table. The provider requires `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`; do not grant these capabilities to workloads.
+- Host IPv4 forwarding must be enabled. Configure the host firewall to permit forwarding between Atomik-managed workload veth interfaces (`akv*`) and the node WireGuard interface (`akwg0`) in both directions. Keep unrelated forwarding denied; per-workload nftables policy enforces each Bond tuple before packets leave its namespace.
 - A routable underlay IP address and UDP reachability on the configured WireGuard listen port between every participating node.
 - A unique, non-overlapping private IPv4 overlay allocation for each node. Workload IPv6 is not supported by this provider version.
 - A dedicated nonzero UID and GID used for workload processes.
