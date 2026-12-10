@@ -207,8 +207,8 @@
 - Modify: `docs/adr/0002-artifact-trust-and-bond-enforcement.md`
 
 - [ ] Add end-to-end tests for node-key rotation, stale agent cleanup, tunnel loss, quorum/Etcd outage, restart recovery, endpoint withdrawal, and policy drift.
-- [ ] Add privileged Linux CI jobs for amd64 and arm64 which verify actual WireGuard, namespace, DNS, and nftables behavior; keep ordinary unprivileged jobs independent.
-- [ ] Update ADR 0002 to record the approved Linux provider and keep vNET unchanged.
-- [ ] Document required privileges, kernel support, underlay port/address, overlay CIDR uniqueness, key-file permissions/rotation, troubleshooting, failure reasons, and unsupported runtimes.
+- [x] Add privileged Linux CI jobs for amd64 and arm64 which verify actual WireGuard, namespace, DNS, and nftables behavior; keep ordinary unprivileged jobs independent.
+- [x] Update ADR 0002 to record the approved Linux provider and keep vNET unchanged.
+- [x] Document required privileges, kernel support, underlay port/address, overlay CIDR uniqueness, key-file permissions/rotation, troubleshooting, failure reasons, and unsupported runtimes.
 - [ ] Run `gofmt`, `go vet ./...`, `go test -race ./...`, `go build ./...`, Linux cross-builds, Etcd integration suite, and privileged network integration on both native architectures.
 - [ ] Update the platform plan and implementation docs with measured behavior and explicit remaining production gates; commit and push Atomik changes, then verify GitHub Actions and CodeQL.

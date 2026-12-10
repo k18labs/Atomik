@@ -1,6 +1,6 @@
 # ADR 0002: Artifact trust and Bond enforcement
 
-**Status:** Seal v1 verifier implemented for Linux native and WASI files; native Linux Bond provider implemented, with privileged cross-architecture and distributed recovery gates still pending
+**Status:** Seal v1 verifier implemented for Linux native and WASI files; native Linux Bond provider and privileged amd64/arm64 dataplane CI implemented; distributed failure and independent security review gates remain
 **Date:** 2026-12-09
 
 ## Context
@@ -60,8 +60,11 @@ workload-attachment API or node-authenticated control channel.
   `NFT_META_TIME_NS`, and a configured reachable underlay and non-overlapping
   private IPv4 node allocation.
 - Capability heartbeats alone are not enforcement evidence. Privileged native
-  Linux amd64 and arm64 CI, restart/partition recovery tests, and independent
-  security review remain production gates.
+  Linux amd64 and arm64 CI now exercises real WireGuard, namespace, DNS,
+  nftables, allowed/denied traffic, cleanup, and provider reconstruction after
+  restart. End-to-end node-key rotation, tunnel loss, stale-agent cleanup,
+  distributed partition recovery, and independent security review remain
+  production gates.
 - Do not claim that existing vNET APIs enforce Atomik Bonds. Reconsider a vNET
   adapter only after vNET exposes a narrow workload attachment API and an
   authenticated agent control path; vNET remains unchanged.

@@ -47,4 +47,4 @@ Use a process or application health check where the workload needs more than pro
 
 ## Verification status
 
-Portable Go tests and Linux provider unit tests cover policy construction, journal behavior, peer rotation/removal, namespace launch evidence, and rollback with fake kernel operations. The live multi-node packet path still requires privileged native Linux CI on amd64 and arm64; local WSL unit execution does not prove WireGuard, nftables, DNS, or namespace packet enforcement on production hosts.
+Portable Go tests and Linux provider unit tests cover policy construction, journal behavior, peer rotation/removal, namespace launch evidence, restart recovery, and rollback with fake kernel operations. Push and pull request CI also runs the live multi-node packet path on isolated native Linux amd64 and arm64 runners, including allowed and denied TCP/UDP traffic, endpoint DNS, and exact assignment cleanup. This repeatable kernel integration gate does not replace testing on an operator's target kernel, firewall, and underlay; node-key rotation, tunnel loss, and distributed recovery under Etcd outages remain additional release gates.
