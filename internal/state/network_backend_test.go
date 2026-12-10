@@ -270,7 +270,7 @@ func TestBondIngressRuleDeadlinesAreCappedIndependentOfSourceOrder(t *testing.T)
 	}
 }
 
-func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend, prefix string, seedBonds func(context.Context, string, []domain.Bond) error, normalizeLegacy func(context.Context, AssignmentRecord, AssignmentRecord) error) {
+func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend, prefix string, seedBonds func(context.Context, string, []domain.Bond) error, normalizeLegacy func(context.Context, AssignmentRecord, AssignmentRecord) error, afterReady ...func(context.Context, bondNetworkBackend, AssignmentRecord, AssignmentRecord) error) {
 	t.Helper()
 	ctx := context.Background()
 	ids := []string{prefix + "-src", prefix + "-dst", prefix + "-hidden"}
@@ -284,7 +284,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 			t.Fatalf("heartbeat %s: %v", nodeID, err)
 		}
 		allocation := testPrivatePrefix(prefix+"-endpoints", i)
-		if _, err := backend.PublishNodeOverlay(ctx, nodeID, fingerprints[i], 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr([]string{"198.51.100.21", "198.51.100.22", "198.51.100.23"}[i]), ListenPort: 51820, OverlayCIDR: allocation, PublicKey: testWireGuardPublicKey(byte(i + 1))}); err != nil {
+		if _, err := backend.PublishNodeOverlay(ctx, nodeID, fingerprints[i], 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr([]string{"198.51.100.21", "198.51.100.22", "198.51.100.23"}[i]), ListenPort: 51820, OverlayCIDR: allocation, PublicKey: testWireGuardPublicKey(byte(i + 17))}); err != nil {
 			t.Fatalf("publish overlay %s: %v", nodeID, err)
 		}
 	}
@@ -463,7 +463,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	// A view can be current when read and stale by the time the provider
 	// publishes. Mutating a peer overlay between those steps must fence the
 	// ready write even though the endpoint CAS version still matches.
-	changedOverlay := NodeOverlay{NodeID: ids[2], Version: 2, UnderlayAddress: netip.MustParseAddr("198.51.100.23"), ListenPort: 51821, OverlayCIDR: testPrivatePrefix(prefix+"-endpoints", 2), PublicKey: testWireGuardPublicKey(3)}
+	changedOverlay := NodeOverlay{NodeID: ids[2], Version: 2, UnderlayAddress: netip.MustParseAddr("198.51.100.23"), ListenPort: 51821, OverlayCIDR: testPrivatePrefix(prefix+"-endpoints", 2), PublicKey: testWireGuardPublicKey(19)}
 	if _, err := backend.PublishNodeOverlay(ctx, ids[2], fingerprints[2], 1, changedOverlay); err != nil {
 		t.Fatalf("mutate peer overlay after view read: %v", err)
 	}
@@ -637,7 +637,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if err != nil {
 		t.Fatalf("create lease-boundary destination: %v", err)
 	}
-	leaseSet, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", leaseTarget.Metadata.ID, leaseTarget.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[1]}}, time.Minute, 500*time.Millisecond)
+	leaseSet, err := backend.CreateAssignmentSet(ctx, "bond-scheduler", leaseTarget.Metadata.ID, leaseTarget.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: ids[1]}}, time.Minute, 5*time.Second)
 	if err != nil {
 		t.Fatalf("assign lease-boundary destination: %v", err)
 	}
@@ -667,7 +667,7 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	if remainingLease < 30*time.Millisecond {
 		t.Fatalf("lease-boundary fixture has only %s left", remainingLease)
 	}
-	proofValidUntil := time.Now().UTC().Add(min(100*time.Millisecond, remainingLease/2))
+	proofValidUntil := time.Now().UTC().Add(min(2*time.Second, remainingLease/2))
 	proofEvidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: toIdentity(leaseAssignment), NamespaceInode: 22, WorkloadAddress: netip.MustParseAddr("10.20.0.22"), OverlayAddress: leaseEndpoint.Endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: leaseView.Version, VerifiedAt: time.Now().UTC()}
 	claimed, err := backend.ClaimAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(leaseAssignment), 1, leaseView.Version, proofValidUntil, leaseEndpoint, proofEvidence)
 	if err != nil || claimed.State != EndpointClaimed {
@@ -738,6 +738,22 @@ func runBondEndpointBackendConformance(t *testing.T, backend bondNetworkBackend,
 	afterRevoke, err := backend.ListBondNetworkView(ctx, ids[1], reservationProbe.AtomID, reservationProbe.Generation)
 	if err != nil || afterRevoke.Version <= beforeRevoke.Version {
 		t.Fatalf("view version after node revocation=%d err=%v; want advance from %d", afterRevoke.Version, err, beforeRevoke.Version)
+	}
+	quorumRecoveryTarget := createRunning("quorum-recovery-target")
+	quorumRecoveryBond := []domain.Bond{{Source: prefix + "/client", Destination: prefix + "/quorum-recovery-target", Protocol: "tcp", Ports: []uint16{8181}}}
+	if err := seedBonds(ctx, assignments[0].AtomID, quorumRecoveryBond); err != nil {
+		t.Fatalf("seed live Bond target for quorum recovery: %v", err)
+	}
+	quorumRecoveryEndpoint := makeEndpoint(quorumRecoveryTarget, ids[1], prefix+"/quorum-recovery-target", testPrivatePrefix(prefix+"-endpoints", 1).Addr().Next().Next().Next().Next().Next().Next().Next().Next().Next().Next().String())
+	if _, err := backend.PublishAssignmentEndpoint(ctx, ids[1], fingerprints[1], toIdentity(quorumRecoveryTarget), 0, quorumRecoveryEndpoint); err != nil {
+		t.Fatalf("publish live Bond target for quorum recovery: %v", err)
+	}
+	for _, hook := range afterReady {
+		if hook != nil {
+			if err := hook(ctx, backend, assignments[0], quorumRecoveryTarget); err != nil {
+				t.Fatalf("after-ready Bond backend hook: %v", err)
+			}
+		}
 	}
 	if err := backend.RevokeNodeAudited(ctx, "bond-admin", ids[1]); err != nil {
 		t.Fatalf("revoke destination node: %v", err)

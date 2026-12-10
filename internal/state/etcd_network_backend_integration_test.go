@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -86,7 +87,48 @@ func TestEtcdBondNetworkBackendConformance(t *testing.T) {
 			return ErrConflict
 		}
 		return nil
-	}, nil)
+	}, nil, func(ctx context.Context, bondBackend bondNetworkBackend, source, destination AssignmentRecord) error {
+		before, err := bondBackend.ListBondNetworkView(ctx, prefix+"-src", source.AtomID, source.Generation)
+		if err != nil || len(before.Endpoints) != 1 {
+			return fmt.Errorf("pre-quorum source Bond view endpoints=%d err=%v; want one ready endpoint", len(before.Endpoints), err)
+		}
+		stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer stopCancel()
+		if err := etcdIntegrationCompose(stopCtx, "stop", "-t", "1", "etcd2", "etcd3"); err != nil {
+			return fmt.Errorf("stop Etcd quorum members: %w", err)
+		}
+		quorumStopped := true
+		startMembers := func() error {
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer restoreCancel()
+			if err := etcdIntegrationCompose(restoreCtx, "up", "-d", "--wait", "--wait-timeout", "75", "etcd2", "etcd3"); err != nil {
+				return err
+			}
+			return store.Ping(restoreCtx)
+		}
+		t.Cleanup(func() {
+			if quorumStopped {
+				if err := startMembers(); err != nil {
+					t.Errorf("restore Etcd quorum after Bond view test: %v", err)
+				}
+			}
+		})
+		lossCtx, lossCancel := context.WithTimeout(ctx, 8*time.Second)
+		_, lossErr := bondBackend.ListBondNetworkView(lossCtx, prefix+"-src", source.AtomID, source.Generation)
+		lossCancel()
+		if lossErr == nil {
+			return errors.New("Etcd-backed Bond network view succeeded without quorum")
+		}
+		if err := startMembers(); err != nil {
+			return fmt.Errorf("restore Etcd quorum: %w", err)
+		}
+		quorumStopped = false
+		after, err := bondBackend.ListBondNetworkView(ctx, prefix+"-src", source.AtomID, source.Generation)
+		if err != nil || len(after.Endpoints) != 1 || after.Endpoints[0].Endpoint.Identity.AssignmentID != destination.ID {
+			return fmt.Errorf("post-quorum source Bond view=%+v err=%v; want recovered destination %q", after.Endpoints, err, destination.ID)
+		}
+		return nil
+	})
 	// Simulate an imported/pre-marker Etcd state. Unauthenticated requests must
 	// not initialize the marker; an authorized view request bootstraps it, then
 	// returns a snapshot pinned to the committed marker revision.

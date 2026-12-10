@@ -42,6 +42,10 @@ try {
     $testExitCode = $LASTEXITCODE
     if ($testExitCode -ne 0) { throw "independent Etcd store assignment fencing test failed with exit code $testExitCode" }
 
+    & go test -tags=etcdintegration ./internal/state -run '^TestEtcdBondNetworkBackendConformance$' -count=1 -v
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) { throw "Etcd Bond network-view quorum-loss test failed with exit code $testExitCode" }
+
     Remove-Item Env:ATOMIK_ETCD_INTEGRATION_QUORUM_LOSS -ErrorAction SilentlyContinue
     & go test -tags=etcdintegration ./internal/agent -run '^TestEtcdBackedAssignmentWorkerMTLS$' -count=1 -v
     $testExitCode = $LASTEXITCODE

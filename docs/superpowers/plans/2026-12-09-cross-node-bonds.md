@@ -209,7 +209,7 @@
 - Modify: `docs/adr/0002-artifact-trust-and-bond-enforcement.md`
 
 - [x] Add privileged end-to-end coverage for node-key rotation, stale-epoch cleanup rejection, tunnel loss, provider restart recovery, endpoint withdrawal, policy drift, and fail-closed behavior for expired network views on native amd64 and arm64 runners.
-- [ ] Exercise the live Bond provider while its authenticated network-view control plane loses Etcd quorum, then verify reconciliation after quorum returns. The separate Etcd suite already checks quorum failure and recovery for state operations.
+- [ ] Exercise the live Linux Bond provider and traffic path while its authenticated network-view control plane loses Etcd quorum, then verify provider reconciliation after quorum returns. Etcd CI now separately proves the authorized ready-endpoint view fails closed during quorum loss and recovers afterward; the real provider/traffic integration remains open.
 - [x] Add privileged Linux CI jobs for amd64 and arm64 which verify actual WireGuard, namespace, DNS, and nftables behavior; keep ordinary unprivileged jobs independent.
 - [x] Update ADR 0002 to record the approved Linux provider and keep vNET unchanged.
 - [x] Document required privileges, kernel support, underlay port/address, overlay CIDR uniqueness, key-file permissions/rotation, troubleshooting, failure reasons, and unsupported runtimes.
