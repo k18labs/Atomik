@@ -63,9 +63,10 @@ workload-attachment API or node-authenticated control channel.
   Linux amd64 and arm64 CI now exercises real WireGuard, namespace, DNS,
   nftables, allowed/denied traffic, cleanup, provider reconstruction after
   restart, stale-epoch cleanup rejection, tunnel loss and key rotation, live
-  policy drift, and endpoint withdrawal. Etcd quorum and restore failures are
-  tested separately; cross-node provider behavior during a control-plane
-  partition and independent security review remain production gates.
+  policy drift, endpoint withdrawal, and expiring network views. Etcd quorum
+  and restore failures are tested separately; end-to-end provider
+  reconciliation during a real Etcd quorum loss and independent security
+  review remain production gates.
 - Do not claim that existing vNET APIs enforce Atomik Bonds. Reconsider a vNET
   adapter only after vNET exposes a narrow workload attachment API and an
   authenticated agent control path; vNET remains unchanged.

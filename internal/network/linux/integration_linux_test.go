@@ -397,10 +397,81 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("live Bond policy drift was not enforced: %v", err)
 	}
 
+	// If the authenticated control plane cannot renew a view during a
+	// partition, the kernel deadline must stop traffic until a newer view is
+	// installed. Keep the destination present to exercise lease expiry itself.
+	partitionRequest := driftRequest
+	partitionRequest.ViewVersion = driftRequest.ViewVersion + 1
+	partitionRequest.ViewValidUntil = time.Now().UTC().Add(4 * time.Second)
+	updatedEvidence, err = provider.Reconcile(ctx, partitionRequest, evidence)
+	if err != nil {
+		t.Fatalf("install short-lived view before simulated control-plane outage: %v", err)
+	}
+	evidence = updatedEvidence
+	time.Sleep(time.Until(partitionRequest.ViewValidUntil) + 100*time.Millisecond)
+	if err := fromNamespace(launchFD, func() error {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "444"), 700*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return fmt.Errorf("cross-node traffic remained available after its view expired")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("expired network view did not fail closed: %v", err)
+	}
+	if err := fromNamespace(launchFD, func() error {
+		client := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+		query := new(dns.Msg)
+		query.SetQuestion("db.shop.svc.atomik.", dns.TypeA)
+		gateway, err := store.Gateway(request.Identity)
+		if err != nil {
+			return err
+		}
+		reply, _, err := client.Exchange(query, net.JoinHostPort(gateway.String(), "53"))
+		if err != nil {
+			return err
+		}
+		if len(reply.Answer) != 0 {
+			return fmt.Errorf("expired network view still advertises endpoint: %v", reply.Answer)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("endpoint discovery did not expire with its network view: %v", err)
+	}
+	recoveredView := partitionRequest
+	recoveredView.ViewVersion++
+	recoveredView.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
+	updatedEvidence, err = provider.Reconcile(ctx, recoveredView, evidence)
+	if err != nil {
+		t.Fatalf("reconcile a fresh view after simulated control-plane recovery: %v", err)
+	}
+	evidence = updatedEvidence
+	if err := fromNamespace(launchFD, func() error {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "444"), 3*time.Second)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := conn.Write([]byte("recovered")); err != nil {
+			return err
+		}
+		buf := make([]byte, 9)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return err
+		}
+		if string(buf) != "recovered" {
+			return fmt.Errorf("unexpected response after view recovery: %q", buf)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("cross-node traffic did not recover with a fresh view: %v", err)
+	}
+
 	// Withdraw the source's stale grant before releasing the destination
 	// assignment, so its address cannot be reused while any source rule remains.
 	withdrawnRequest := request
-	withdrawnRequest.ViewVersion = request.ViewVersion + 4
+	withdrawnRequest.ViewVersion = request.ViewVersion + 6
 	withdrawnRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
 	withdrawnRequest.Peers = []network.NodePeer{rotatedPeer}
 	withdrawnRequest.DestinationEndpoints = nil
