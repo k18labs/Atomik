@@ -1,5 +1,7 @@
 module github.com/k18labs/atomik
 
+// The local Apache-2.0 fork fixes kernel readback for one-byte conntrack
+// direction attributes and implements byteorder expression decoding.
 replace github.com/google/nftables => ./third_party/nftables
 
 go 1.27.4
