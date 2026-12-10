@@ -381,7 +381,8 @@ func TestLinuxPrivilegedEtcdBondQuorumRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, readyB.Version, viewB.Version, proofUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB); err != nil {
+	readyB, err = control.backend.PublishVerifiedAssignmentEndpoint(ctx, bID, control.fingerB, idB, readyB.Version, viewB.Version, proofUntil, state.EndpointRecord{Endpoint: endpointB}, evidenceB)
+	if err != nil {
 		t.Fatal(err)
 	}
 	viewA, err = control.backend.ListBondNetworkView(ctx, aID, "api", control.atomA.Metadata.Generation)
