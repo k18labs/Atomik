@@ -37,6 +37,9 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Skip("Linux kernel networking required")
 	}
 	if reason := integrationPrerequisite(); reason != "" {
+		if os.Getenv("ATOMIK_NETWORK_INTEGRATION") == "1" {
+			t.Fatalf("privileged integration was required but prerequisites are unavailable: %s", reason)
+		}
 		t.Skip(reason)
 	}
 

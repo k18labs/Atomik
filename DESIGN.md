@@ -145,7 +145,7 @@ Security contracts describe required isolation class, privilege restrictions, ar
 
 ## 10. Bonds and networking
 
-Bonds represent authorized service communication, with source identity, destination identity, protocol and permitted ports. A Bond is intent, not proof of enforcement. The network adapter must confirm that supported policy is installed before readiness. Existing host networking is supported for explicitly trusted workloads; isolated workloads require a suitable enforcement backend. vNET integration is optional and must negotiate API versions and capabilities. Service discovery returns healthy authorized endpoints; DNS alone is not access control. Public exposure is explicit and separate from internal discovery. No custom perimeter gateway is required.
+Bonds represent authorized service communication, with source identity, destination identity, protocol and permitted ports. A Bond is intent, not proof of enforcement. The initial Atomik-native provider supports distributed native workloads on Linux amd64 and arm64 using enrolled-node mTLS, kernel WireGuard, per-workload network namespaces and veth links, default-drop nftables policy, and assignment-scoped DNS. The provider confirms installed policy before launch and gates endpoint readiness on provider evidence and workload health. Service discovery returns only healthy authorized endpoints; DNS alone is not access control. Public exposure and arbitrary egress are unsupported. OCI, WASI, Windows, and standalone Bonds fail closed. The provider needs `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, kernel WireGuard, nftables `NFT_META_TIME_NS`, reachable operator-configured underlay addresses, and unique private IPv4 overlay allocations. See [the Linux Bond runbook](docs/runbooks/linux-bond-provider.md) and [ADR 0002](docs/adr/0002-artifact-trust-and-bond-enforcement.md). The live packet path, restart and partition recovery, and independent security review remain release gates; this implementation is not a production security certification. vNET remains unchanged and is not the Bond enforcement backend.
 
 ## 11. Storage
 
@@ -248,7 +248,7 @@ Structured logs include workload ID, revision, node, operation ID and reason cod
 | relay | Connectivity integration, subject to its actual supported interfaces |
 | k18 / k18-arm | Future experimental host support |
 
-Integrations use versioned adapters and explicit capability negotiation. None is required for standalone operation. Atomik verifies Seal v1 detached Ed25519 file signatures for Linux native and WASI artifacts against operator-managed keys; OCI signatures remain unsupported. memguard is an in-process allocator hardening library for compatible applications, not a process sandbox or general protection for arbitrary binaries. The current vNET API has no Atomik workload-attachment or authenticated agent-control interface, so Bonds remain unsupported without a provider that can install and report assignment-scoped enforcement. Relay is an optional reverse proxy, not a workload network-policy provider. k18-arm is a future host-platform experiment, not a guest runtime. MicroVMs and the unsupported integrations remain unavailable until their enforcement, identity, and recovery contracts are implemented; see [ADR 0002](docs/adr/0002-artifact-trust-and-bond-enforcement.md) and [ADR 0004](docs/adr/0004-microvm-and-k18-integration-evaluation.md).
+Integrations use versioned adapters and explicit capability negotiation. None is required for standalone operation. Atomik verifies Seal v1 detached Ed25519 file signatures for Linux native and WASI artifacts against operator-managed keys; OCI signatures remain unsupported. memguard is an in-process allocator hardening library for compatible applications, not a process sandbox or general protection for arbitrary binaries. Atomik's initial Bonds backend is the native Linux provider described in Section 10; vNET has no Atomik workload-attachment or authenticated agent-control interface and remains unchanged. Relay is an optional reverse proxy, not a workload network-policy provider. k18-arm is a future host-platform experiment, not a guest runtime. MicroVMs and the unsupported integrations remain unavailable until their enforcement, identity, and recovery contracts are implemented; see [ADR 0002](docs/adr/0002-artifact-trust-and-bond-enforcement.md) and [ADR 0004](docs/adr/0004-microvm-and-k18-integration-evaluation.md).
 
 ## 18. Repository layout
 
@@ -321,7 +321,7 @@ These are unmeasured targets. Benchmark on documented hardware with fixed worklo
 | 0.2 | Manifests, resource limits, health checks, manual scaling; tested accounting and validation |
 | 0.3 | Authenticated distributed agents, scheduling, leases; duplicate and partition handling |
 | 0.4 | OCI adapter; verified lifecycle and supported isolation |
-| 0.5 | Security contracts and Bonds; mandatory enforcement checks |
+| 0.5 | Security contracts and native Linux Bonds; mandatory enforcement checks and privileged amd64/arm64 dataplane gates |
 | 0.6 | Optional vNET and memguard adapters; compatibility and failure tests |
 | 0.7 | Revisioned rolling deployment and rollback; readiness and recovery tests |
 | 0.8 | WASI Preview 1 adapter; guest-memory capability and resource enforcement tests |

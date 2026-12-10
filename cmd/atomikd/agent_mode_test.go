@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/k18labs/atomik/internal/domain"
 	"github.com/k18labs/atomik/internal/network"
 )
 
@@ -73,6 +74,23 @@ func TestBuildLocalAgentHeartbeatAdvertisesConfiguredSignatureCapability(t *test
 	}
 	if !heartbeat.Capabilities.ArtifactSignatureVerification {
 		t.Fatal("heartbeat omitted supported signature verification")
+	}
+}
+
+func TestBondProviderCapabilitiesFlowIntoHeartbeat(t *testing.T) {
+	heartbeat, err := buildLocalAgentHeartbeat("linux", "amd64", 2, []byte("MemAvailable: 100 kB\n"), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heartbeat = applyBondProviderCapabilities(heartbeat, network.ProviderCapabilities{ProviderVersion: network.SupportedBondProviderVersion, Protocols: []domain.BondProtocol{domain.BondTCP, domain.BondUDP}})
+	providerFound := false
+	for _, provider := range heartbeat.Capabilities.NetworkProviders {
+		if provider == network.SupportedBondProviderVersion {
+			providerFound = true
+		}
+	}
+	if !heartbeat.Capabilities.BondEnforcement || !providerFound || len(heartbeat.Capabilities.BondProtocols) != 2 {
+		t.Fatalf("Bond provider capability missing from heartbeat: %#v", heartbeat.Capabilities)
 	}
 }
 

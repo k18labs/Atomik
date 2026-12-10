@@ -86,7 +86,7 @@ func TestEtcdBondNetworkBackendConformance(t *testing.T) {
 			return ErrConflict
 		}
 		return nil
-	})
+	}, nil)
 	// Simulate an imported/pre-marker Etcd state. Unauthenticated requests must
 	// not initialize the marker; an authorized view request bootstraps it, then
 	// returns a snapshot pinned to the committed marker revision.

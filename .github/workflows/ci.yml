@@ -41,3 +41,44 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: GOOS=linux GOARCH=${{ matrix.arch }} go build ./...
+
+  bond-dataplane:
+    name: Privileged Bond dataplane (${{ matrix.arch }})
+    # Isolated GitHub-hosted VMs; never run privileged networking on a self-hosted runner.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Prepare isolated runner networking
+        shell: bash
+        run: |
+          sudo sysctl -w net.ipv4.ip_forward=1
+          sudo modprobe wireguard
+          sudo bash -euo pipefail -c '
+            cap_hex=$(awk "/^CapEff:/ {print \$2}" /proc/self/status)
+            cap_mask=$((16#$cap_hex))
+            for bit in 12 21; do
+              if (( (cap_mask & (1 << bit)) == 0 )); then
+                echo "Required network capability bit $bit is unavailable (CapEff=$cap_hex)" >&2
+                exit 1
+              fi
+            done
+            test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+          '
+      - name: Exercise and assert the real Bond dataplane test
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env "PATH=$PATH" "GOARCH=${{ matrix.arch }}" ATOMIK_NETWORK_INTEGRATION=1 "$(command -v go)" test -json ./internal/network/linux -run '^TestLinuxPrivilegedIntegration$' -count=1 | tee /tmp/atomik-bond-integration.jsonl
+          jq -e 'select(.Action == "pass" and .Test == "TestLinuxPrivilegedIntegration")' /tmp/atomik-bond-integration.jsonl >/dev/null

@@ -5,6 +5,7 @@ package state
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,8 +43,11 @@ func runEtcdAssignmentBackendConformance(t *testing.T, store *EtcdStore, ctx con
 	if _, err := backend.RegisterNodeAudited(ctx, "assignment-fixture", registration); err != nil {
 		t.Fatal(err)
 	}
-	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 150, MemoryBytes: 1 << 30, PIDs: 100}, Runtimes: []string{"native"}}
+	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 150, MemoryBytes: 1 << 30, PIDs: 100}, Runtimes: []string{"native"}, Capabilities: NodeCapabilities{BondEnforcement: true, BondProtocols: []string{"tcp", "udp"}, NetworkProviders: []string{"atomik/linux-v1"}}}
 	if _, err := backend.RecordNodeHeartbeat(ctx, nodeID, fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.PublishNodeOverlay(ctx, nodeID, fingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.29"), ListenPort: 51820, OverlayCIDR: testPrivatePrefix(uniqueID, 5), PublicKey: testWireGuardPublicKey(4)}); err != nil {
 		t.Fatal(err)
 	}
 	node, err := backend.GetNode(ctx, nodeID)
@@ -53,6 +57,19 @@ func runEtcdAssignmentBackendConformance(t *testing.T, store *EtcdStore, ctx con
 	runAssignmentReadBackendConformance(t, backend, atom, node, heartbeat)
 	runEtcdConcurrentReservationConformance(t, backend)
 	runEtcdStopStartRaceConformance(t, backend)
+	// Bonds are accepted by the durable state path only when a live,
+	// provider-evidenced destination endpoint exists in the pinned view.
+	bondSourceInput := testAtom(name + "-bond-source")
+	bondSourceInput.Spec.Digest = "sha256:" + strings.Repeat("d", 64)
+	bondSourceInput.Spec.Network.Provider = "atomik/linux-v1"
+	bondSourceInput.Spec.Network.Bonds = []domain.Bond{{Source: bondSourceInput.Spec.Namespace + "/" + bondSourceInput.Spec.Name, Destination: bondSourceInput.Spec.Namespace + "/missing-bond-target", Protocol: "tcp", Ports: []uint16{5432}}}
+	bondSource, err := backend.CreateAtomAudited(ctx, "assignment-fixture", bondSourceInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.CreateAssignmentSet(ctx, "assignment-fixture", bondSource.Metadata.ID, bondSource.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: nodeID}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Etcd Bond reservation without live endpoint error=%v, want ErrConflict", err)
+	}
 }
 
 // runEtcdConcurrentReservationConformance makes independent workload requests

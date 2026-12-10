@@ -197,7 +197,11 @@ func listEtcdBondRecords[T any](ctx context.Context, store *EtcdStore, collectio
 	return values, err
 }
 
-func listEtcdBondRecordsAtRevision[T any](ctx context.Context, store *EtcdStore, collection, kind string, requestedRevision int64) ([]T, int64, error) {
+type etcdBondRecordLister interface {
+	List(context.Context, string, string, int64, int64) ([]EtcdKV, int64, bool, error)
+}
+
+func listEtcdBondRecordsAtRevision[T any](ctx context.Context, store etcdBondRecordLister, collection, kind string, requestedRevision int64) ([]T, int64, error) {
 	prefix, err := etcdCollectionPrefix(collection)
 	if err != nil {
 		return nil, 0, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +40,54 @@ func TestDistributedExecutionSpecRejectsLocalVolumes(t *testing.T) {
 	spec.Volumes = []domain.VolumeClaim{{Name: "data", MountPath: "/var/lib/app"}}
 	if err := validateDistributedExecutionSpec(spec); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("distributed execution with a local volume error=%v, want ErrInvalid", err)
+	}
+}
+
+func TestSQLiteBondAssignmentRequiresLiveProviderEndpoint(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	fingerprint := testFingerprint
+	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 1000, MemoryBytes: 1 << 30, PIDs: 100}, Runtimes: []string{"native"}, Capabilities: NodeCapabilities{BondEnforcement: true, BondProtocols: []string{"tcp", "udp"}, NetworkProviders: []string{"atomik/linux-v1"}}}
+	if _, err := s.RecordNodeHeartbeat(ctx, "node-a", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PublishNodeOverlay(ctx, "node-a", fingerprint, 0, NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.51"), ListenPort: 51820, OverlayCIDR: testPrivatePrefix("assignment-bond-overlay", 0), PublicKey: testWireGuardPublicKey(1)}); err != nil {
+		t.Fatal(err)
+	}
+	source := assignmentSpec(1, 100, 1024, 1)
+	source.Spec.Network.Provider = "atomik/linux-v1"
+	source.Spec.Network.Bonds = []domain.Bond{{Source: "default/assignment", Destination: "default/database", Protocol: "tcp", Ports: []uint16{5432}}}
+	createdSource, err := s.CreateAtom(ctx, source)
+	if err != nil {
+		t.Fatalf("create Bond source: %v", err)
+	}
+	destination := assignmentSpec(1, 100, 1024, 1)
+	destination.Spec.Name = "database"
+	if _, err := s.CreateAtom(ctx, destination); err != nil {
+		t.Fatalf("create destination: %v", err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", createdSource.Metadata.ID, createdSource.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Bond reservation without a live provider-evidenced endpoint error=%v, want ErrConflict", err)
+	}
+	if assignments, err := s.ListAssignments(ctx, createdSource.Metadata.ID, 10, 0); err != nil || len(assignments) != 0 {
+		t.Fatalf("rejected Bond reservation persisted assignments=%#v err=%v", assignments, err)
+	}
+}
+
+func TestSQLiteRequiredProviderCannotReserveOnUnenforcedNode(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestStore(t)
+	assignmentNode(t, s, "node-a", 1000, 1<<30, 100)
+	spec := assignmentSpec(1, 100, 1024, 1)
+	spec.Spec.Network.Provider = "atomik/linux-v1"
+	spec.Spec.Network.Required = true
+	created, err := s.CreateAtom(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAssignmentSet(ctx, "scheduler-1", created.Metadata.ID, created.Metadata.Generation, []AssignmentPlacement{{Replica: 0, NodeID: "node-a"}}, time.Minute, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("required provider placement without node enforcement error=%v, want ErrConflict", err)
 	}
 }
 

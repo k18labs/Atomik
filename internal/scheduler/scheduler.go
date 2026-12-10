@@ -37,6 +37,7 @@ type Node struct {
 	Capabilities     map[string]bool
 	MemoryProviders  []string
 	NetworkProviders []string
+	BondProtocols    []string
 	StorageProviders []string
 	Labels           map[string]string
 	FailureDomain    string
@@ -258,9 +259,33 @@ func eligibleCandidates(spec domain.AtomSpec, nodes []Node, used map[string]doma
 			addFailure("required_network_provider_unavailable", fmt.Sprintf("node %q does not provide required network provider %q", node.ID, provider))
 			continue
 		}
+		if requiredNetworkProvider(spec) == "atomik/linux-v1" && !node.Capabilities["network.bonds"] {
+			addFailure("bond_enforcement_unavailable", fmt.Sprintf("node %q does not enforce the required network provider", node.ID))
+			continue
+		}
 		if len(spec.Network.Bonds) > 0 && !node.Capabilities["network.bonds"] {
 			addFailure("bond_enforcement_unavailable", fmt.Sprintf("node %q cannot enforce Bonds", node.ID))
 			continue
+		}
+		if len(spec.Network.Bonds) > 0 {
+			protocols := make(map[string]struct{}, len(node.BondProtocols))
+			for _, protocol := range node.BondProtocols {
+				protocols[strings.ToLower(strings.TrimSpace(protocol))] = struct{}{}
+			}
+			missing := ""
+			for _, bond := range spec.Network.Bonds {
+				_, protocol, validationErr := bond.ValidateFor(spec.ServiceIdentity())
+				if validationErr != nil {
+					missing = strings.ToLower(strings.TrimSpace(bond.Protocol))
+				} else if _, ok := protocols[strings.ToLower(string(protocol))]; !ok {
+					missing = strings.ToLower(string(protocol))
+					break
+				}
+			}
+			if missing != "" {
+				addFailure("bond_protocol_unavailable", fmt.Sprintf("node %q cannot enforce %s Bonds", node.ID, missing))
+				continue
+			}
 		}
 		if len(spec.SecretRefs) > 0 && !node.Capabilities["secret_references"] {
 			addFailure("secret_store_unavailable", fmt.Sprintf("node %q has no protected secret store", node.ID))
@@ -425,7 +450,7 @@ func effectiveNetworkProvider(spec domain.AtomSpec) string {
 }
 
 func requiredNetworkProvider(spec domain.AtomSpec) string {
-	if networkIsRequired(spec) || len(spec.Network.Bonds) > 0 {
+	if networkIsRequired(spec) || len(spec.Network.Bonds) > 0 || effectiveNetworkProvider(spec) == "atomik/linux-v1" {
 		return effectiveNetworkProvider(spec)
 	}
 	return ""

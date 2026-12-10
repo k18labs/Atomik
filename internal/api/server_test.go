@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/runtime/adapter"
 	"github.com/k18labs/atomik/internal/state"
@@ -836,6 +839,119 @@ func TestAssignmentSchedulingMapsAdvertisedSignatureVerificationCapability(t *te
 	placed := request(server, http.MethodPost, "/v1/assignments", token, body)
 	if placed.Code != http.StatusCreated || !strings.Contains(placed.Body.String(), `"node_id":"edge-signed"`) {
 		t.Fatalf("API plan omitted signature capability: status=%d body=%s", placed.Code, placed.Body.String())
+	}
+}
+
+func TestSQLiteAPIRequiresProviderEndpointDespiteReadyAggregateStatus(t *testing.T) {
+	ctx := context.Background()
+	persistent, err := state.Open(filepath.Join(t.TempDir(), "atomik.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer persistent.Close()
+	manager, err := auth.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := manager.Create("test", auth.RoleAdmin, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := New(persistent, manager)
+	sourceSpec := validSpec()
+	sourceSpec.Name, sourceSpec.Namespace = "api", "default"
+	sourceSpec.Digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sourceSpec.Network.Provider = "atomik/linux-v1"
+	sourceSpec.Network.Bonds = []domain.Bond{{Source: "default/api", Destination: "storage/database", Protocol: "tcp", Ports: []uint16{5432}}}
+	createViaAPI := func(spec domain.AtomSpec) domain.Atom {
+		t.Helper()
+		payload, marshalErr := json.Marshal(map[string]any{"spec": spec})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		created := request(server, http.MethodPost, "/v1/deployments", token, string(payload))
+		if created.Code != http.StatusCreated {
+			t.Fatalf("create %s/%s via API: status=%d body=%s", spec.Namespace, spec.Name, created.Code, created.Body.String())
+		}
+		atom, lookupErr := persistent.GetAtomByName(ctx, spec.Namespace, spec.Name)
+		if lookupErr != nil {
+			t.Fatal(lookupErr)
+		}
+		return atom
+	}
+	source := createViaAPI(sourceSpec)
+	destinationSpec := validSpec()
+	destinationSpec.Name, destinationSpec.Namespace = "database", "storage"
+	destinationSpec.Digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	destinationSpec.Network.Provider = "atomik/linux-v1"
+	destination := createViaAPI(destinationSpec)
+	destination.Status = domain.AtomStatus{Phase: domain.PhaseReady, ReadyReplicas: 1, ObservedGeneration: destination.Metadata.Generation}
+	if _, err := persistent.UpdateStatus(ctx, destination.Metadata.ID, destination.Metadata.ResourceVersion, destination.Status); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := strings.Repeat("f", 64)
+	if _, err := persistent.RegisterNode(ctx, state.NodeRegistration{ID: "bond-edge-sqlite", CertificateFingerprint: fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := state.NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: state.NodeCapacity{CPUMilli: 2000, MemoryBytes: 2 << 30, PIDs: 128}, Runtimes: []string{"native"}, Capabilities: state.NodeCapabilities{BondEnforcement: true, BondProtocols: []string{"tcp"}, NetworkProviders: []string{"atomik/linux-v1"}}}
+	if _, err := persistent.RecordNodeHeartbeat(ctx, "bond-edge-sqlite", fingerprint, heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	publicKeyBytes := make([]byte, 32)
+	publicKeyBytes[0] = 1
+	if _, err := persistent.PublishNodeOverlay(ctx, "bond-edge-sqlite", fingerprint, 0, state.NodeOverlay{UnderlayAddress: netip.MustParseAddr("198.51.100.19"), ListenPort: 51820, OverlayCIDR: netip.MustParsePrefix("10.240.0.0/24"), PublicKey: base64.StdEncoding.EncodeToString(publicKeyBytes)}); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("{\"atom_id\":%q,\"expected_generation\":%d}", source.Metadata.ID, source.Metadata.Generation)
+	response := request(server, http.MethodPost, "/v1/assignments", token, body)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"reason":"bond_destination_not_ready"`) {
+		t.Fatalf("ready aggregate without endpoint status=%d body=%s", response.Code, response.Body.String())
+	}
+	assignments, err := persistent.ListAssignments(ctx, source.Metadata.ID, 10, 0)
+	if err != nil || len(assignments) != 0 {
+		t.Fatalf("failed endpoint preflight reserved assignments=%#v err=%v", assignments, err)
+	}
+	// Exercise the successful public API path with a real, fenced assignment
+	// and a provider-evidenced endpoint in SQLite.
+	targetAssignment, err := persistent.CreateAssignmentSet(ctx, "test-scheduler", destination.Metadata.ID, destination.Metadata.Generation, []state.AssignmentPlacement{{Replica: 0, NodeID: "bond-edge-sqlite"}}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatalf("create destination assignment: %v", err)
+	}
+	target := targetAssignment[0]
+	if _, err := persistent.AcknowledgeAssignment(ctx, target.ID, "bond-edge-sqlite", fingerprint, target.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistent.MarkAssignmentStarting(ctx, target.ID, "bond-edge-sqlite", fingerprint, target.FencingEpoch); err != nil {
+		t.Fatal(err)
+	}
+	target, err = persistent.MarkAssignmentStarted(ctx, target.ID, "bond-edge-sqlite", fingerprint, target.FencingEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetIdentity := network.AssignmentIdentity{AtomID: target.AtomID, Generation: target.Generation, Replica: target.Replica, AssignmentID: target.ID, FencingEpoch: target.FencingEpoch}
+	targetView, err := persistent.ListBondNetworkViewForAssignment(ctx, "bond-edge-sqlite", targetIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := network.Endpoint{Identity: targetIdentity, Service: destinationSpec.ServiceIdentity(), NodeID: "bond-edge-sqlite", OverlayAddress: netip.MustParseAddr("10.240.0.2")}
+	endpointRecord := state.EndpointRecord{Endpoint: endpoint}
+	validUntil := targetView.ValidUntil
+	proof := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: targetIdentity, NamespaceInode: 100, WorkloadAddress: netip.MustParseAddr("10.0.0.2"), OverlayAddress: endpoint.OverlayAddress, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: targetView.Version, VerifiedAt: time.Now().UTC()}
+	claimed, err := persistent.ClaimAssignmentEndpoint(ctx, "bond-edge-sqlite", fingerprint, targetIdentity, 0, targetView.Version, validUntil, endpointRecord, proof)
+	if err != nil {
+		t.Fatalf("claim target endpoint: %v", err)
+	}
+	promotionView, err := persistent.ListBondNetworkViewForAssignment(ctx, "bond-edge-sqlite", targetIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.ViewVersion, proof.VerifiedAt = promotionView.Version, time.Now().UTC()
+	if _, err := persistent.PublishVerifiedAssignmentEndpoint(ctx, "bond-edge-sqlite", fingerprint, targetIdentity, claimed.Version, promotionView.Version, validUntil, endpointRecord, proof); err != nil {
+		t.Fatalf("publish verified destination endpoint: %v", err)
+	}
+	response = request(server, http.MethodPost, "/v1/assignments", token, body)
+	if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), `"node_id":"bond-edge-sqlite"`) {
+		t.Fatalf("real API failed to schedule against verified destination endpoint: status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

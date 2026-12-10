@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 )
 
 const (
@@ -26,6 +27,20 @@ const (
 )
 
 var distributedArtifactDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var ErrBondDestinationNotReady = errors.New("Bond destination is not ready")
+
+func containsString(values []string, expected string) bool {
+	for _, value := range values {
+		if value == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func bondNetworkRequired(spec domain.AtomSpec) bool {
+	return len(spec.Network.Bonds) > 0 || spec.Network.Required || spec.Security.NetworkRequired || spec.Network.Provider == network.SupportedBondProviderVersion || spec.Security.NetworkProvider == network.SupportedBondProviderVersion
+}
 
 type AssignmentState string
 
@@ -89,6 +104,9 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 	if err := validateDistributedExecutionSpec(atom.Spec); err != nil {
 		return nil, err
 	}
+	if _, err := validateBondDestinationsSQLite(ctx, tx, atom.Spec, now); err != nil {
+		return nil, err
+	}
 	if atom.Spec.Suspended {
 		return nil, fmt.Errorf("%w: suspended workload cannot receive assignments", ErrConflict)
 	}
@@ -145,6 +163,25 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 		if err := json.Unmarshal(infoJSON, &heartbeat); err != nil {
 			return nil, fmt.Errorf("decode target node heartbeat: %w", err)
 		}
+		if bondNetworkRequired(atom.Spec) {
+			if heartbeat.OS != "linux" || heartbeat.Architecture != "amd64" && heartbeat.Architecture != "arm64" || !containsString(heartbeat.Runtimes, string(domain.RuntimeNative)) {
+				return nil, fmt.Errorf("%w: target node %s lacks the Linux native execution contract required for network enforcement", ErrConflict, placement.NodeID)
+			}
+			if !heartbeat.Capabilities.BondEnforcement || !containsString(heartbeat.Capabilities.NetworkProviders, network.SupportedBondProviderVersion) {
+				return nil, fmt.Errorf("%w: target node %s does not advertise the required Bond provider", ErrConflict, placement.NodeID)
+			}
+			for _, bond := range atom.Spec.Network.Bonds {
+				_, protocol, bondErr := bond.ValidateFor(atom.Spec.ServiceIdentity())
+				if bondErr != nil || !containsString(heartbeat.Capabilities.BondProtocols, string(protocol)) {
+					return nil, fmt.Errorf("%w: target node %s cannot enforce the requested Bond protocol", ErrConflict, placement.NodeID)
+				}
+			}
+			if _, enrolled, overlayErr := getNodeOverlayTx(ctx, tx, placement.NodeID); overlayErr != nil {
+				return nil, overlayErr
+			} else if !enrolled {
+				return nil, fmt.Errorf("%w: target node %s has no registered Bond overlay", ErrConflict, placement.NodeID)
+			}
+		}
 		for _, candidate := range placements {
 			if candidate.NodeID != placement.NodeID || candidate.ExpectedHeartbeat == nil && candidate.ExpectedHeartbeatAt.IsZero() {
 				continue
@@ -197,6 +234,16 @@ func (s *Store) CreateAssignmentSet(ctx context.Context, actorID, atomID string,
 	}
 	if _, err := insertPolicyDecision(ctx, tx, actorID, PolicyAccepted, "placement_accepted", atomID); err != nil {
 		return nil, err
+	}
+	if bondNetworkRequired(atom.Spec) {
+		validUntil, err := validateBondDestinationsSQLite(ctx, tx, atom.Spec, time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
+		commitAt := time.Now().UTC()
+		if !validUntil.IsZero() && !commitAt.Before(validUntil) {
+			return nil, fmt.Errorf("%w: Bond endpoint lease expired at reservation commit: %w", ErrConflict, ErrBondDestinationNotReady)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit assignment set: %w", err)
@@ -260,12 +307,95 @@ func validateDistributedExecutionSpec(spec domain.AtomSpec) error {
 	if spec.Digest == "" || !distributedArtifactDigest.MatchString(spec.Digest) {
 		return fmt.Errorf("%w: distributed assignments require an immutable sha256 artifact digest", ErrInvalid)
 	}
+	selectedNetworkProvider := spec.Network.Provider
+	if selectedNetworkProvider == "" {
+		selectedNetworkProvider = spec.Security.NetworkProvider
+	}
 	if len(spec.Volumes) != 0 || spec.Runtime != domain.RuntimeNative || spec.Security.Isolation != domain.IsolationTrusted || spec.Security.Privileged || spec.Security.VerifySignature || spec.Resources.Limits != nil ||
-		spec.Security.MemoryProvider != "" || spec.Security.MemoryProfile != "" || spec.Security.MemoryRequired || spec.Security.NetworkProvider != "" || spec.Security.NetworkRequired || len(spec.Security.AllowedProviders) != 0 ||
-		spec.Network.Provider != "" || spec.Network.Network != "" || spec.Network.Required || spec.Network.Public || len(spec.Network.Bonds) != 0 {
+		spec.Security.MemoryProvider != "" || spec.Security.MemoryProfile != "" || spec.Security.MemoryRequired || spec.Security.NetworkProvider != "" && spec.Security.NetworkProvider != network.SupportedBondProviderVersion ||
+		spec.Network.Provider != "" && spec.Network.Provider != network.SupportedBondProviderVersion || spec.Network.Network != "" || spec.Network.Required && selectedNetworkProvider != network.SupportedBondProviderVersion || spec.Security.NetworkRequired && selectedNetworkProvider != network.SupportedBondProviderVersion || spec.Network.Public || len(spec.Network.Bonds) != 0 && selectedNetworkProvider != network.SupportedBondProviderVersion || len(spec.Security.AllowedProviders) != 0 {
 		return fmt.Errorf("%w: distributed agents currently support only native trusted workloads without hard limits, signature checks, or external policy providers", ErrInvalid)
 	}
 	return nil
+}
+
+func validateBondDestinationsSQLite(ctx context.Context, tx *sql.Tx, spec domain.AtomSpec, now time.Time) (time.Time, error) {
+	if len(spec.Network.Bonds) == 0 {
+		return time.Time{}, nil
+	}
+	required := make(map[domain.ServiceIdentity]struct{}, len(spec.Network.Bonds))
+	for _, bond := range spec.Network.Bonds {
+		destination, _, bondErr := bond.ValidateFor(spec.ServiceIdentity())
+		if bondErr != nil {
+			return time.Time{}, fmt.Errorf("%w: invalid Bond destination", ErrInvalid)
+		}
+		required[destination] = struct{}{}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.assignment_id,e.endpoint_json,a.id,a.atom_id,a.generation,a.replica_index,a.fencing_epoch,a.target_node_id,a.state,a.stop_requested_at,a.lease_expires_at,n.status FROM bond_assignment_endpoints e JOIN assignments a ON a.id=e.assignment_id JOIN enrolled_nodes n ON n.id=e.node_id WHERE e.ready=1 ORDER BY e.atom_id,e.replica_index`)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read live Bond destinations: %w", err)
+	}
+	defer rows.Close()
+	found := make(map[domain.ServiceIdentity]bool, len(required))
+	validUntil := time.Time{}
+	for rows.Next() {
+		var raw []byte
+		var endpointAssignment, assignmentID, atomID, nodeID, assignmentState, stopAt, leaseRaw, nodeStatus string
+		var generation, epoch int64
+		var replica int
+		if err := rows.Scan(&endpointAssignment, &raw, &assignmentID, &atomID, &generation, &replica, &epoch, &nodeID, &assignmentState, &stopAt, &leaseRaw, &nodeStatus); err != nil {
+			return time.Time{}, err
+		}
+		var record EndpointRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return time.Time{}, fmt.Errorf("decode Bond destination endpoint: %w", err)
+		}
+		if endpointAssignment != assignmentID || nodeStatus != NodeStatusApproved || assignmentState != string(AssignmentRunning) || stopAt != "" {
+			continue
+		}
+		lease, err := parseAssignmentLease(leaseRaw)
+		if err != nil {
+			return time.Time{}, err
+		}
+		identity := record.Endpoint.Identity
+		if !now.Before(lease) || identity.AssignmentID != assignmentID || identity.AtomID != atomID || identity.Generation != generation || identity.Replica != replica || identity.FencingEpoch != epoch || record.Endpoint.NodeID != nodeID || !record.Ready || record.State != EndpointReady || record.Evidence == nil || record.ValidUntil.IsZero() || !now.Before(record.ValidUntil) {
+			continue
+		}
+		if err := record.Evidence.ValidateFor(identity); err != nil || record.Evidence.ProviderVersion != network.SupportedBondProviderVersion || record.Evidence.OverlayAddress != record.Endpoint.OverlayAddress || record.Evidence.VerifiedAt.After(now.Add(network.ProviderClockSkewTolerance)) {
+			continue
+		}
+		service, err := atomServiceAtRevision(ctx, tx, atomID, generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
+		if service != record.Endpoint.Service {
+			continue
+		}
+		overlay, enrolled, err := getNodeOverlayTx(ctx, tx, nodeID)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if !enrolled || !addressInOverlay(overlay.OverlayCIDR, record.Endpoint.OverlayAddress) {
+			continue
+		}
+		if _, ok := required[service]; ok {
+			found[service] = true
+			validUntil = earlierBoundary(validUntil, record.ValidUntil)
+			validUntil = earlierBoundary(validUntil, lease)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return time.Time{}, err
+	}
+	for service := range required {
+		if !found[service] {
+			return time.Time{}, fmt.Errorf("%w: required Bond destination %s has no live provider-evidenced ready endpoint: %w", ErrConflict, service, ErrBondDestinationNotReady)
+		}
+	}
+	return validUntil, nil
 }
 
 func (s *Store) MarkAssignmentUnknown(ctx context.Context, actorID, assignmentID string, fencingEpoch int64) (AssignmentRecord, error) {

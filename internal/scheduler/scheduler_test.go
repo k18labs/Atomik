@@ -195,6 +195,52 @@ func TestBuildPlanFiltersRequiredSecurityAndNetworkCapabilities(t *testing.T) {
 	}
 }
 
+func TestBuildPlanRequiresAdvertisedBondProtocol(t *testing.T) {
+	spec := workload()
+	spec.Network = domain.NetworkRequirement{Provider: "atomik/linux-v1", Bonds: []domain.Bond{{Source: "default/web", Destination: "storage/db", Protocol: "TCP", Ports: []uint16{5432}}}}
+	n := node("bond-node", "amd64", "zone-a")
+	n.NetworkProviders = []string{"atomik/linux-v1"}
+	n.Capabilities["network.bonds"] = true
+	n.BondProtocols = []string{"udp"}
+	plan, err := BuildPlan(spec, []Node{n}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 0 || len(plan.Pending) != 1 || plan.Pending[0].Reason.Code != "bond_protocol_unavailable" {
+		t.Fatalf("node without TCP enforcement was scheduled: %#v", plan)
+	}
+	n.BondProtocols = []string{"tcp", "udp"}
+	plan, err = BuildPlan(spec, []Node{n}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 1 || len(plan.Pending) != 0 {
+		t.Fatalf("capable node was not scheduled: %#v", plan)
+	}
+}
+
+func TestBuildPlanRequiresEnforcementForExplicitRequiredProvider(t *testing.T) {
+	spec := workload()
+	spec.Network = domain.NetworkRequirement{Provider: "atomik/linux-v1", Required: true}
+	n := node("provider-node", "amd64", "zone-a")
+	n.NetworkProviders = []string{"atomik/linux-v1"}
+	plan, err := BuildPlan(spec, []Node{n}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 0 || len(plan.Pending) != 1 || plan.Pending[0].Reason.Code != "bond_enforcement_unavailable" {
+		t.Fatalf("required provider was scheduled without enforcement: %#v", plan)
+	}
+	n.Capabilities["network.bonds"] = true
+	plan, err = BuildPlan(spec, []Node{n}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Placements) != 1 || len(plan.Pending) != 0 {
+		t.Fatalf("enforcing provider node was not scheduled: %#v", plan)
+	}
+}
+
 func TestBuildPlanMarksOptionalProviderDegraded(t *testing.T) {
 	spec := workload()
 	spec.Security.MemoryProvider = "memguard"

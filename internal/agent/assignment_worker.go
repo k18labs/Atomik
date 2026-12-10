@@ -612,8 +612,12 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	if len(spec.Volumes) > 0 {
 		return errors.New("distributed agent assignments cannot use local volumes until durable owner-node pinning and mount support are available")
 	}
-	usesBonds := len(spec.Network.Bonds) != 0
-	if usesBonds && (w.networkProvider == nil || w.bondControl == nil) {
+	// Every provider-enabled assignment must claim and publish an endpoint so
+	// it can be selected as a Bond destination. Empty policy remains default
+	// drop; this lifecycle only enrolls the workload and reports health.
+	providerAvailable := w.networkProvider != nil && w.bondControl != nil
+	usesBonds := assignmentUsesBondNetwork(spec, providerAvailable)
+	if assignmentRequestsBondNetwork(spec) && !usesBonds {
 		return fmt.Errorf("required Bond provider/control integration is unavailable: %w", network.ErrUnavailable)
 	}
 	var bondRequest network.InstallRequest
@@ -805,6 +809,14 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		return fmt.Errorf("record running assignment: %w", err)
 	}
 	return nil
+}
+
+func assignmentUsesBondNetwork(spec domain.AtomSpec, providerAvailable bool) bool {
+	return assignmentRequestsBondNetwork(spec) && providerAvailable
+}
+
+func assignmentRequestsBondNetwork(spec domain.AtomSpec) bool {
+	return spec.Network.Provider != "" || spec.Security.NetworkProvider != "" || spec.Network.Required || spec.Security.NetworkRequired || len(spec.Network.Bonds) != 0
 }
 
 func singleNodeQuery(raw string) (string, error) {

@@ -1,6 +1,6 @@
 # ADR 0002: Artifact trust and Bond enforcement
 
-**Status:** Seal v1 verifier implemented for Linux native and WASI files; Bond provider remains pending
+**Status:** Seal v1 verifier implemented for Linux native and WASI files; native Linux Bond provider implemented, with privileged cross-architecture and distributed recovery gates still pending
 **Date:** 2026-12-09
 
 ## Context
@@ -48,22 +48,34 @@ workload-attachment API or node-authenticated control channel.
 - Bind installed policy to Atomik workload ID, generation, replica, and fencing
   epoch. Stale agents must not overwrite or remove policy owned by a newer
   assignment.
-- Keep Bonds unsupported unless an adapter can install, verify, recover, and
-  remove policy through an authenticated local control surface. A capability
-  heartbeat alone is not enforcement evidence.
+- The initial provider is Atomik-native and Linux-only for distributed native
+  workloads. Enrolled agents exchange public WireGuard peer configuration over
+  mTLS; the Linux provider uses per-workload network namespaces, veth links,
+  default-drop nftables policy, and assignment-scoped DNS. Policy installation
+  is read back before launch, and endpoint readiness requires provider evidence
+  and workload health.
+- Keep OCI, WASI, Windows, standalone mode, public ingress, and unrestricted
+  egress unsupported for Bonds. Unsupported configurations fail closed. The
+  provider requires `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, kernel WireGuard, nftables
+  `NFT_META_TIME_NS`, and a configured reachable underlay and non-overlapping
+  private IPv4 node allocation.
+- Capability heartbeats alone are not enforcement evidence. Privileged native
+  Linux amd64 and arm64 CI, restart/partition recovery tests, and independent
+  security review remain production gates.
 - Do not claim that existing vNET APIs enforce Atomik Bonds. Reconsider a vNET
-  adapter after vNET exposes a narrow workload attachment API and an
-  authenticated agent control path.
+  adapter only after vNET exposes a narrow workload attachment API and an
+  authenticated agent control path; vNET remains unchanged.
 
 ## Consequences
 
 Signature verification needs an operator-managed trust bundle and a verifier
 whose supported Seal format version is pinned and tested. Key rotation is
-explicit, and there is no automatic network lookup. Bond enforcement needs a
-provider lifecycle tied to assignment recovery and fencing, not only placement
-filters. Required policies remain unavailable on nodes until that evidence
-exists; optional policies may only be reported as degraded and must never be
-described as enforced.
+explicit, and there is no automatic network lookup. Bond enforcement now has a
+Linux provider lifecycle tied to assignment recovery and fencing, not only
+placement filters. It remains experimental until the privileged dataplane and
+distributed failure gates pass; required policies remain unavailable when
+provider evidence is absent, and optional policies may only be reported as
+degraded.
 
 ## Alternatives considered
 

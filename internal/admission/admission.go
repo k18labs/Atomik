@@ -367,7 +367,7 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	seenProviders := make(map[string]struct{}, len(spec.Security.AllowedProviders))
 	for _, provider := range spec.Security.AllowedProviders {
-		if !providerNamePattern.MatchString(provider) {
+		if !validProviderIdentifier(provider) {
 			return Result{}, invalid("security.allowed_providers", "provider names must be lowercase identifiers")
 		}
 		if _, exists := seenProviders[provider]; exists {
@@ -388,7 +388,7 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 		"security.network.provider": spec.Security.NetworkProvider,
 		"network.provider":          spec.Network.Provider,
 	} {
-		if provider != "" && !providerNamePattern.MatchString(provider) {
+		if provider != "" && !validProviderIdentifier(provider) {
 			return Result{}, invalid(field, "must be a lowercase provider identifier")
 		}
 	}
@@ -520,6 +520,10 @@ func Validate(spec domain.AtomSpec, capabilities Capabilities) (Result, error) {
 	}
 	result.Spec = spec
 	return result, nil
+}
+
+func validProviderIdentifier(provider string) bool {
+	return provider == "atomik/linux-v1" || providerNamePattern.MatchString(provider)
 }
 
 func validateRestart(policy domain.RestartPolicy) error {

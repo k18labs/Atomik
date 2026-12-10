@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/k18labs/atomik/internal/network"
 )
 
 var ErrNodeUnauthorized = errors.New("node is not approved for this certificate")
@@ -39,6 +41,8 @@ type NodeCapabilities struct {
 	MemoryModes                   []string `json:"memory_modes,omitempty"`
 	StorageProviders              []string `json:"storage_providers,omitempty"`
 	NetworkProviders              []string `json:"network_providers,omitempty"`
+	BondEnforcement               bool     `json:"bond_enforcement,omitempty"`
+	BondProtocols                 []string `json:"bond_protocols,omitempty"`
 	MemoryProviders               []string `json:"memory_providers,omitempty"`
 }
 
@@ -372,8 +376,24 @@ func validateNodeInfo(info NodeHeartbeat) error {
 	if err := validateNodeList(info.Capabilities.StorageProviders); err != nil {
 		return err
 	}
-	if err := validateNodeList(info.Capabilities.NetworkProviders); err != nil {
+	if len(info.Capabilities.NetworkProviders) > MaxNodeCapabilities {
+		return fmt.Errorf("%w: too many network provider capabilities", ErrInvalid)
+	}
+	for _, provider := range info.Capabilities.NetworkProviders {
+		if provider != network.SupportedBondProviderVersion && !validNodeToken(provider, 64) {
+			return fmt.Errorf("%w: unsupported network provider capability %q", ErrInvalid, provider)
+		}
+	}
+	if err := validateNodeList(info.Capabilities.BondProtocols); err != nil {
 		return err
+	}
+	if !info.Capabilities.BondEnforcement && len(info.Capabilities.BondProtocols) != 0 {
+		return fmt.Errorf("%w: Bond protocols require advertised Bond enforcement", ErrInvalid)
+	}
+	for _, protocol := range info.Capabilities.BondProtocols {
+		if protocol != "tcp" && protocol != "udp" {
+			return fmt.Errorf("%w: unsupported Bond protocol %q", ErrInvalid, protocol)
+		}
 	}
 	if err := validateNodeList(info.Capabilities.MemoryProviders); err != nil {
 		return err

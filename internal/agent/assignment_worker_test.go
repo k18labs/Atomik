@@ -36,6 +36,34 @@ type workerControl struct {
 	stopAfterAck        bool
 }
 
+func TestAssignmentProviderEnrollmentIsIntentScoped(t *testing.T) {
+	plain := domain.AtomSpec{}
+	if assignmentUsesBondNetwork(plain, true) {
+		t.Fatal("provider availability alone must not enroll an ordinary assignment")
+	}
+	for _, spec := range []domain.AtomSpec{
+		{Network: domain.NetworkRequirement{Provider: "atomik/linux-v1"}},
+		{Network: domain.NetworkRequirement{Required: true, Provider: "atomik/linux-v1"}},
+		{Network: domain.NetworkRequirement{Bonds: []domain.Bond{{Protocol: "tcp"}}}},
+	} {
+		if !assignmentUsesBondNetwork(spec, true) {
+			t.Fatalf("explicit provider/Bond intent did not enable endpoint enrollment: %#v", spec.Network)
+		}
+		if assignmentUsesBondNetwork(spec, false) {
+			t.Fatalf("unavailable provider enabled endpoint enrollment: %#v", spec.Network)
+		}
+	}
+}
+
+func TestProviderOnlyAssignmentFailsClosedWhenProviderUnavailable(t *testing.T) {
+	spec := domain.AtomSpec{Network: domain.NetworkRequirement{Provider: network.SupportedBondProviderVersion}}
+	worker := &AssignmentWorker{}
+	err := worker.startProposal(context.Background(), state.AssignmentRecord{}, spec, false, 0)
+	if !errors.Is(err, network.ErrUnavailable) {
+		t.Fatalf("provider-only assignment with unavailable provider error=%v, want ErrUnavailable before launch", err)
+	}
+}
+
 func privateStopJournalTestDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "agent-state")

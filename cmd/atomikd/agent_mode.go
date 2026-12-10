@@ -47,6 +47,7 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 	failureDomain := flags.String("failure-domain", "", "optional scheduler failure-domain label")
 	var networkOptions config.AgentNetworkOptions
 	var provider network.Provider
+	var bondCapabilities network.ProviderCapabilities
 	flags.BoolVar(&networkOptions.Enabled, "enable-bonds", false, "enable the node-local Bonds network provider")
 	flags.StringVar(&networkOptions.UnderlayAddress, "bond-underlay-address", "", "reachable IP address for the WireGuard tunnel")
 	flags.IntVar(&networkOptions.ListenPort, "bond-listen-port", 0, "WireGuard UDP listen port")
@@ -79,6 +80,10 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 		provider, err = newNetworkProvider(networkConfig)
 		if err != nil {
 			return fmt.Errorf("initialize Bonds: %w", err)
+		}
+		bondCapabilities, err = provider.Capabilities(context.Background())
+		if err != nil || bondCapabilities.ProviderVersion != network.SupportedBondProviderVersion {
+			return fmt.Errorf("initialize Bonds capabilities: %w", errors.Join(err, network.ErrUnavailable))
 		}
 	}
 	if provider != nil {
@@ -156,6 +161,13 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 		heartbeat, heartbeatErr := localAgentHeartbeat(*failureDomain, runtimeCapabilities.VerifySignatures)
 		if heartbeatErr != nil {
 			slog.Warn("agent capacity refresh failed", "node_id", *nodeID, "error", heartbeatErr)
+		} else if networkOptions.Enabled {
+			heartbeat = applyBondProviderCapabilities(heartbeat, bondCapabilities)
+			if err := client.SendHeartbeat(ctx, *nodeID, heartbeat); err != nil {
+				slog.Warn("agent heartbeat failed", "node_id", *nodeID, "error", err)
+			} else {
+				slog.Debug("agent heartbeat accepted", "node_id", *nodeID)
+			}
 		} else if err := client.SendHeartbeat(ctx, *nodeID, heartbeat); err != nil {
 			slog.Warn("agent heartbeat failed", "node_id", *nodeID, "error", err)
 		} else {
@@ -182,6 +194,18 @@ func runAgentWithNetworkProvider(args []string, newNetworkProvider networkProvid
 			refreshAssignments()
 		}
 	}
+}
+
+func applyBondProviderCapabilities(heartbeat state.NodeHeartbeat, capabilities network.ProviderCapabilities) state.NodeHeartbeat {
+	if capabilities.ProviderVersion != network.SupportedBondProviderVersion {
+		return heartbeat
+	}
+	heartbeat.Capabilities.BondEnforcement = true
+	for _, protocol := range capabilities.Protocols {
+		heartbeat.Capabilities.BondProtocols = append(heartbeat.Capabilities.BondProtocols, string(protocol))
+	}
+	heartbeat.Capabilities.NetworkProviders = append(heartbeat.Capabilities.NetworkProviders, capabilities.ProviderVersion)
+	return heartbeat
 }
 
 func resolveAgentDataDir(path, nodeID string) (string, error) {

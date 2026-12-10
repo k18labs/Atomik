@@ -16,6 +16,7 @@ import (
 	"github.com/k18labs/atomik/internal/auth"
 	"github.com/k18labs/atomik/internal/controller"
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/observability"
 	"github.com/k18labs/atomik/internal/scheduler"
 	"github.com/k18labs/atomik/internal/state"
@@ -457,6 +458,15 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 	for _, node := range nodes {
 		nodeSnapshots[node.ID] = node
 		online := node.Status == state.NodeStatusApproved && node.Heartbeat != nil && !node.LastHeartbeat.IsZero() && now.Sub(node.LastHeartbeat) >= 0 && now.Sub(node.LastHeartbeat) <= assignmentHeartbeatMaxAge
+		if online && (len(atom.Spec.Network.Bonds) > 0 || atom.Spec.Network.Required || atom.Spec.Security.NetworkRequired || atom.Spec.Network.Provider == network.SupportedBondProviderVersion || atom.Spec.Security.NetworkProvider == network.SupportedBondProviderVersion) {
+			if overlays, ok := s.store.(interface {
+				GetBondNodeOverlay(context.Context, string) (state.NodeOverlay, error)
+			}); ok {
+				if _, overlayErr := overlays.GetBondNodeOverlay(r.Context(), node.ID); overlayErr != nil {
+					online = false
+				}
+			}
+		}
 		planNode := scheduler.Node{ID: node.ID, OperatingSystem: node.OS, Architecture: node.Architecture, Online: online,
 			Capacity: domain.ResourceRequest{CPUMilli: node.Capacity.CPUMilli, MemoryBytes: node.Capacity.MemoryBytes, PIDs: node.Capacity.PIDs},
 			Labels:   node.Labels, FailureDomain: node.FailureDomain}
@@ -472,7 +482,9 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 		planNode.Capabilities = map[string]bool{
 			"secret_references":               node.Capabilities.SecretReferences,
 			"artifact.signature_verification": node.Capabilities.ArtifactSignatureVerification,
+			"network.bonds":                   node.Capabilities.BondEnforcement,
 		}
+		planNode.BondProtocols = append(planNode.BondProtocols, node.Capabilities.BondProtocols...)
 		planNodes = append(planNodes, planNode)
 		for offset := 0; ; offset += MaxPageSize {
 			items, listErr := s.store.ListAssignmentsForNode(r.Context(), node.ID, MaxPageSize, offset)
@@ -519,6 +531,13 @@ func (s *Server) createAssignments(w http.ResponseWriter, r *http.Request) {
 	}
 	assignments, err := s.store.CreateAssignmentSet(r.Context(), identity.ID, atom.Metadata.ID, body.ExpectedGeneration, placements, assignmentHeartbeatMaxAge, assignmentLeaseDuration)
 	if err != nil {
+		if errors.Is(err, state.ErrBondDestinationNotReady) {
+			if !s.recordPolicyDecision(w, r, identity, state.PolicyRejected, "bond_destination_not_ready", atom.Metadata.ID) {
+				return
+			}
+			writeJSON(w, http.StatusConflict, map[string]any{"error": apiError{Code: "placement_pending", Message: "a required Bond destination has no live provider-evidenced endpoint"}, "reason": "bond_destination_not_ready"})
+			return
+		}
 		writeStoreError(w, err)
 		return
 	}

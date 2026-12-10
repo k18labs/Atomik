@@ -294,7 +294,7 @@ func TestValidateReportsOptionalProviderDegradation(t *testing.T) {
 	spec := nativeSpec()
 	spec.Security.MemoryProvider = "memguard"
 	spec.Security.MemoryProfile = "hardened"
-	spec.Network.Provider = "vnet"
+	spec.Network.Provider = "atomik/linux-v1"
 	spec.Network.Network = "production"
 	result, err := Validate(spec, NativeCapabilities())
 	if err != nil {
@@ -310,7 +310,7 @@ func TestValidateReportsOptionalProviderDegradation(t *testing.T) {
 
 func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
 	spec := nativeSpec()
-	spec.Network.Provider = "vnet"
+	spec.Network.Provider = "atomik/linux-v1"
 	spec.Network.Bonds = []domain.Bond{{Source: "default/backend", Destination: "default/database", Protocol: "tcp", Ports: []uint16{5432}}}
 	result, err := Validate(spec, NativeCapabilities())
 	if err != nil {
@@ -324,7 +324,7 @@ func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
 	}
 
 	caps := NativeCapabilities()
-	caps.NetworkProviders["vnet"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"tcp": true}}
+	caps.NetworkProviders["atomik/linux-v1"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"tcp": true}}
 	result, err = Validate(spec, caps)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +334,7 @@ func TestValidateBondsRequireProtocolEvidenceBeforeReady(t *testing.T) {
 	}
 
 	spec.Network.Required = true
-	caps.NetworkProviders["vnet"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"udp": true}}
+	caps.NetworkProviders["atomik/linux-v1"] = NetworkProviderCapabilities{Available: true, EnforcesBonds: true, Protocols: map[string]bool{"udp": true}}
 	if _, err := Validate(spec, caps); err == nil || !IsCode(err, CodeUnsupportedCapability) {
 		t.Fatalf("required unsupported Bond protocol should reject admission, got %v", err)
 	}

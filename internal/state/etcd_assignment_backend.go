@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,10 +12,138 @@ import (
 	"time"
 
 	"github.com/k18labs/atomik/internal/domain"
+	"github.com/k18labs/atomik/internal/network"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 )
+
+func validateBondDestinationsEtcd(ctx context.Context, store etcdAssignmentStore, spec domain.AtomSpec, placements []AssignmentPlacement, candidateNodes map[string]etcdAssignmentNodeSnapshot, now time.Time) (int64, bool, time.Time, error) {
+	markerKey := etcdBondViewVersionKey()
+	markerValues, snapshotRevision, err := store.GetMany(ctx, markerKey)
+	if err != nil {
+		return 0, false, time.Time{}, err
+	}
+	marker, markerExists := markerValues[markerKey]
+	if markerExists && marker.ModRevision > snapshotRevision {
+		return 0, false, time.Time{}, ErrEtcdReadUnstable
+	}
+	required := make(map[domain.ServiceIdentity]struct{}, len(spec.Network.Bonds))
+	for _, bond := range spec.Network.Bonds {
+		destination, _, err := bond.ValidateFor(spec.ServiceIdentity())
+		if err != nil {
+			return 0, markerExists, time.Time{}, fmt.Errorf("%w: invalid Bond destination", ErrInvalid)
+		}
+		required[destination] = struct{}{}
+	}
+	endpoints, _, err := listEtcdBondRecordsAtRevision[EndpointRecord](ctx, store, "bond-assignment-endpoints", "bond_assignment_endpoint", snapshotRevision)
+	if err != nil {
+		return 0, markerExists, time.Time{}, err
+	}
+	assignments, _, err := listEtcdBondRecordsAtRevision[AssignmentRecord](ctx, store, "assignments", "assignment", snapshotRevision)
+	if err != nil {
+		return 0, markerExists, time.Time{}, err
+	}
+	nodes, _, err := listEtcdBondRecordsAtRevision[NodeRecord](ctx, store, "nodes", "node", snapshotRevision)
+	if err != nil {
+		return 0, markerExists, time.Time{}, err
+	}
+	revisions, _, err := listEtcdBondRecordsAtRevision[domain.Revision](ctx, store, "revisions", "revision", snapshotRevision)
+	if err != nil {
+		return 0, markerExists, time.Time{}, err
+	}
+	overlays, _, err := listEtcdBondRecordsAtRevision[NodeOverlay](ctx, store, "bond-node-overlays", "bond_node_overlay", snapshotRevision)
+	if err != nil {
+		return 0, markerExists, time.Time{}, err
+	}
+	overlayByID := make(map[string]NodeOverlay, len(overlays))
+	for _, item := range overlays {
+		overlayByID[item.NodeID] = item
+	}
+	for _, placement := range placements {
+		candidate, exists := candidateNodes[placement.NodeID]
+		if !exists || candidate.node.Status != NodeStatusApproved || candidate.node.Heartbeat == nil || !candidate.node.Heartbeat.Capabilities.BondEnforcement || candidate.node.OS != "linux" || candidate.node.Architecture != "amd64" && candidate.node.Architecture != "arm64" || !containsString(candidate.node.Runtimes, string(domain.RuntimeNative)) {
+			return 0, markerExists, time.Time{}, fmt.Errorf("%w: target node %s does not advertise Bond enforcement", ErrConflict, placement.NodeID)
+		}
+		providerAvailable := false
+		for _, provider := range candidate.node.Heartbeat.Capabilities.NetworkProviders {
+			providerAvailable = providerAvailable || provider == network.SupportedBondProviderVersion
+		}
+		if !providerAvailable {
+			return 0, markerExists, time.Time{}, fmt.Errorf("%w: target node %s does not advertise provider %s", ErrConflict, placement.NodeID, network.SupportedBondProviderVersion)
+		}
+		for _, bond := range spec.Network.Bonds {
+			_, protocol, validationErr := bond.ValidateFor(spec.ServiceIdentity())
+			if validationErr != nil {
+				return 0, markerExists, time.Time{}, fmt.Errorf("%w: invalid Bond protocol", ErrInvalid)
+			}
+			protocolAvailable := false
+			for _, supported := range candidate.node.Heartbeat.Capabilities.BondProtocols {
+				protocolAvailable = protocolAvailable || supported == string(protocol)
+			}
+			if !protocolAvailable {
+				return 0, markerExists, time.Time{}, fmt.Errorf("%w: target node %s cannot enforce %s Bonds", ErrConflict, placement.NodeID, protocol)
+			}
+		}
+		if _, exists := overlayByID[placement.NodeID]; !exists {
+			return 0, markerExists, time.Time{}, fmt.Errorf("%w: target node %s has no registered Bond overlay", ErrConflict, placement.NodeID)
+		}
+	}
+	assignmentByID := make(map[string]AssignmentRecord, len(assignments))
+	for _, item := range assignments {
+		assignmentByID[item.ID] = item
+	}
+	nodeByID := make(map[string]NodeRecord, len(nodes))
+	for _, item := range nodes {
+		nodeByID[item.ID] = item
+	}
+	services := make(map[string]domain.ServiceIdentity, len(revisions))
+	for _, revision := range revisions {
+		var revisionSpec domain.AtomSpec
+		if err := json.Unmarshal(revision.Spec, &revisionSpec); err != nil {
+			return 0, markerExists, time.Time{}, fmt.Errorf("decode pinned Bond destination revision: %w", err)
+		}
+		services[revision.AtomID+"/"+fmt.Sprint(revision.Number)] = revisionSpec.ServiceIdentity()
+	}
+	found := make(map[domain.ServiceIdentity]bool, len(required))
+	validUntil := time.Time{}
+	for _, endpoint := range endpoints {
+		assignment, exists := assignmentByID[endpoint.Endpoint.Identity.AssignmentID]
+		if !exists || assignment.State != AssignmentRunning || assignment.StopRequestedAt != nil || !now.Before(assignment.LeaseExpiresAt) {
+			continue
+		}
+		node, exists := nodeByID[assignment.NodeID]
+		if !exists || node.Status != NodeStatusApproved || endpoint.State != EndpointReady || !endpoint.Ready || endpoint.Evidence == nil || endpoint.ValidUntil.IsZero() || !now.Before(endpoint.ValidUntil) {
+			continue
+		}
+		identity := endpoint.Endpoint.Identity
+		if identity.AtomID != assignment.AtomID || identity.Generation != assignment.Generation || identity.Replica != assignment.Replica || identity.FencingEpoch != assignment.FencingEpoch || endpoint.Endpoint.NodeID != assignment.NodeID {
+			continue
+		}
+		if err := endpoint.Evidence.ValidateFor(identity); err != nil || endpoint.Evidence.ProviderVersion != network.SupportedBondProviderVersion || endpoint.Evidence.OverlayAddress != endpoint.Endpoint.OverlayAddress || endpoint.Evidence.VerifiedAt.After(now.Add(network.ProviderClockSkewTolerance)) {
+			continue
+		}
+		service, exists := services[assignment.AtomID+"/"+fmt.Sprint(assignment.Generation)]
+		if !exists || service != endpoint.Endpoint.Service {
+			continue
+		}
+		overlay, exists := overlayByID[assignment.NodeID]
+		if !exists || !addressInOverlay(overlay.OverlayCIDR, endpoint.Endpoint.OverlayAddress) {
+			continue
+		}
+		if _, ok := required[service]; ok {
+			found[service] = true
+			validUntil = earlierBoundary(validUntil, endpoint.ValidUntil)
+			validUntil = earlierBoundary(validUntil, assignment.LeaseExpiresAt)
+		}
+	}
+	for service := range required {
+		if !found[service] {
+			return 0, markerExists, time.Time{}, fmt.Errorf("%w: required Bond destination %s has no live provider-evidenced ready endpoint: %w", ErrConflict, service, ErrBondDestinationNotReady)
+		}
+	}
+	return marker.ModRevision, markerExists, validUntil, nil
+}
 
 const (
 	maxEtcdAssignmentEntries = 100_000
@@ -231,6 +360,15 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 		if err != nil {
 			return nil, err
 		}
+		var bondViewMarkerMod int64
+		var bondViewMarkerExists bool
+		var bondReadinessDeadline time.Time
+		if bondNetworkRequired(atom.Spec) {
+			bondViewMarkerMod, bondViewMarkerExists, bondReadinessDeadline, err = validateBondDestinationsEtcd(ctx, store, atom.Spec, placements, nodes, now)
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, placement := range placements {
 			node := nodes[placement.NodeID]
 			if node.node.Status != NodeStatusApproved {
@@ -407,6 +545,14 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 		}
 
 		comparisons := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(etcdMustAtomKey(atomID)), "=", atomMod)}
+		if bondNetworkRequired(atom.Spec) {
+			markerKey := etcdBondViewVersionKey()
+			if bondViewMarkerExists {
+				comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(markerKey), "=", bondViewMarkerMod))
+			} else {
+				comparisons = append(comparisons, clientv3.Compare(clientv3.Version(markerKey), "=", 0))
+			}
+		}
 		mutations := make([]EtcdMutation, 0, len(seenNodes)+4*len(writes)+3)
 		for _, nodeID := range sortedSet(seenNodes) {
 			node := nodes[nodeID]
@@ -453,6 +599,28 @@ func createEtcdAssignmentSet(ctx context.Context, store etcdAssignmentStore, act
 			EtcdMutation{Key: policyIDKey, Value: policyIndexValue},
 		)
 		transaction := EtcdTransaction{If: comparisons, Then: mutations}
+		if bondNetworkRequired(atom.Spec) {
+			freshMarkerMod, freshMarkerExists, freshDeadline, freshErr := validateBondDestinationsEtcd(ctx, store, atom.Spec, placements, nodes, time.Now().UTC())
+			if freshErr != nil {
+				return nil, freshErr
+			}
+			if !freshDeadline.IsZero() {
+				transaction.NotAfter = freshDeadline
+			} else if !bondReadinessDeadline.IsZero() {
+				transaction.NotAfter = bondReadinessDeadline
+			}
+			markerKey := etcdBondViewVersionKey()
+			for i, comparison := range transaction.If {
+				if string(comparison.KeyBytes()) != markerKey {
+					continue
+				}
+				if freshMarkerExists {
+					transaction.If[i] = clientv3.Compare(clientv3.ModRevision(markerKey), "=", freshMarkerMod)
+				} else {
+					transaction.If[i] = clientv3.Compare(clientv3.Version(markerKey), "=", 0)
+				}
+			}
+		}
 		if err := validateEtcdAssignmentTxn(store, transaction); err != nil {
 			return nil, err
 		}

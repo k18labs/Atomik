@@ -34,7 +34,7 @@ func TestNodeEnrollmentAndHeartbeatPersistAcrossReopen(t *testing.T) {
 	if _, err := s.RegisterNode(ctx, conflict); !errors.Is(err, ErrConflict) {
 		t.Fatalf("changed fingerprint error=%v, want ErrConflict", err)
 	}
-	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 4000, MemoryBytes: 8 << 30, PIDs: 1000}, Runtimes: []string{"native"}, Labels: map[string]string{"pool": "general"}, FailureDomain: "zone-a", Capabilities: NodeCapabilities{Isolation: []string{"trusted"}, NetworkModes: []string{"bridge"}, MemoryModes: []string{"cgroup"}, StorageProviders: []string{"local"}, NetworkProviders: []string{"bridge"}, MemoryProviders: []string{"cgroup"}, ArtifactSignatureVerification: true}}
+	heartbeat := NodeHeartbeat{OS: "linux", Architecture: "amd64", Capacity: NodeCapacity{CPUMilli: 4000, MemoryBytes: 8 << 30, PIDs: 1000}, Runtimes: []string{"native"}, Labels: map[string]string{"pool": "general"}, FailureDomain: "zone-a", Capabilities: NodeCapabilities{Isolation: []string{"trusted"}, NetworkModes: []string{"bridge"}, MemoryModes: []string{"cgroup"}, StorageProviders: []string{"local"}, NetworkProviders: []string{"bridge", "atomik/linux-v1"}, MemoryProviders: []string{"cgroup"}, ArtifactSignatureVerification: true}}
 	updated, err := s.RecordNodeHeartbeat(ctx, reg.ID, reg.CertificateFingerprint, heartbeat)
 	if err != nil {
 		t.Fatalf("RecordNodeHeartbeat(): %v", err)
