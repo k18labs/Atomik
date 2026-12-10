@@ -61,10 +61,11 @@ workload-attachment API or node-authenticated control channel.
   private IPv4 node allocation.
 - Capability heartbeats alone are not enforcement evidence. Privileged native
   Linux amd64 and arm64 CI now exercises real WireGuard, namespace, DNS,
-  nftables, allowed/denied traffic, cleanup, and provider reconstruction after
-  restart. End-to-end node-key rotation, tunnel loss, stale-agent cleanup,
-  distributed partition recovery, and independent security review remain
-  production gates.
+  nftables, allowed/denied traffic, cleanup, provider reconstruction after
+  restart, stale-epoch cleanup rejection, tunnel loss and key rotation, live
+  policy drift, and endpoint withdrawal. Etcd quorum and restore failures are
+  tested separately; cross-node provider behavior during a control-plane
+  partition and independent security review remain production gates.
 - Do not claim that existing vNET APIs enforce Atomik Bonds. Reconsider a vNET
   adapter only after vNET exposes a narrow workload attachment API and an
   authenticated agent control path; vNET remains unchanged.

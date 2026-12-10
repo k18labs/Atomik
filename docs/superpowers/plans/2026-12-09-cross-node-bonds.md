@@ -14,13 +14,15 @@
 
 - Change Atomik only; preserve Apache-2.0.
 - Support native Linux amd64 and arm64 only in the first version.
-- Require operator-configured reachable underlay addresses and non-overlapping overlay CIDRs wholly contained in RFC1918 IPv4 or IPv6 ULA space; never infer routability from a control-plane connection.
+- Require operator-configured reachable underlay addresses and non-overlapping RFC1918 IPv4 overlay CIDRs; never infer routability from a control-plane connection.
 - Generate and retain private keys locally; exchange public keys only over authenticated enrolled-node control.
 - Use `namespace/name` service identity. Accept TCP and UDP with non-zero uint16 ports.
 - Install namespace and policy before exec; default deny; do not mutate global host firewall policy.
 - Bind overlay, endpoint, namespace, and policy state to node identity and atom/generation/replica/assignment/fencing epoch.
 - Never release capacity on lease expiry alone; confirm process exit and exact-epoch cleanup first.
 - Keep OCI, WASI, Windows, public ingress, unrestricted egress, and unsupported modes fail-closed.
+
+**Ruling:** The first Linux provider supports IPv4 overlays only. The earlier ULA allowance was broader than the implemented kernel policy: IPv6 neighbor discovery and firewall behavior are not implemented. IPv6 remains unsupported and fail-closed until its dataplane and privileged tests exist.
 
 ## Review Focus
 
@@ -52,12 +54,12 @@
 - `Evidence` contains provider version, assignment identity, namespace inode, workload/overlay addresses, policy digest, view version, and verification time.
 - `Provider` exposes `Prepare`, `Install`, `Verify`, `Recover`, `Withdraw`, and `Remove` with contexts and typed evidence/errors.
 
-- [ ] Add failing tests for malformed underlay address, invalid overlay CIDR and pairwise overlap, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
-- [ ] Run `go test ./internal/config ./internal/admission ./internal/network` and confirm each new test fails for the intended missing contract.
-- [ ] Add workload-manifest parsing tests for namespace/name service identity and operator configuration tests for underlay address, UDP listen port, overlay allocation, and private state directory. Keep daemon networking settings separate from workload manifests.
-- [ ] Wire validated operator network settings from `cmd/atomikd/agent_mode.go` into the provider and reject enabling Bonds when required settings are absent.
-- [ ] Add typed versioned provider and evidence models with strict identity validation, native-runtime/private-network enforcement, and canonical policy digest computation.
-- [ ] Run the focused tests and `go test ./internal/config ./internal/admission ./internal/network`.
+- [x] Add failing tests for malformed underlay address, invalid overlay CIDR and pairwise overlap, unsupported protocol, port zero, source identity mismatch, and namespace/name destination parsing.
+- [x] Run `go test ./internal/config ./internal/admission ./internal/network` and confirm each new test fails for the intended missing contract.
+- [x] Add workload-manifest parsing tests for namespace/name service identity and operator configuration tests for underlay address, UDP listen port, overlay allocation, and private state directory. Keep daemon networking settings separate from workload manifests.
+- [x] Wire validated operator network settings from `cmd/atomikd/agent_mode.go` into the provider and reject enabling Bonds when required settings are absent.
+- [x] Add typed versioned provider and evidence models with strict identity validation, native-runtime/private-network enforcement, and canonical policy digest computation.
+- [x] Run the focused tests and `go test ./internal/config ./internal/admission ./internal/network`.
 
 ### Task 2: Persist node peer and workload endpoint state in both backends
 
@@ -80,11 +82,11 @@
 - Endpoint records have distinct `claimed`, `ready`, and `withdrawn` states. `ClaimAssignmentEndpoint` reserves the exact provider-evidenced endpoint before health without advertising it in outbound endpoint discovery.
 - `ListBondNetworkViewForAssignment(ctx,nodeID,identity)` verifies exact node/assignment/replica/generation/fencing epoch and returns incoming `IngressRules` only from live claimed/ready source assignments whose pinned Bond policy targets this destination service. Rules include exact source endpoint, protocol, ports, and proof/lease-bounded deadline.
 
-- [ ] Add shared backend conformance tests for unauthorized node, stale version, stale fencing epoch, duplicate publish, endpoint withdrawal, and authorization filtering.
-- [ ] Test atomic overlay publication rejects a prefix overlapping another enrolled node's allocation.
-- [ ] Verify RED against SQLite and Etcd implementations.
-- [ ] Add versioned records and atomic compare-and-set transactions to SQLite and Etcd; preserve snapshot/restore and migration validation.
-- [ ] Run `go test ./internal/state` and Etcd integration conformance for the new methods.
+- [x] Add shared backend conformance tests for unauthorized node, stale version, stale fencing epoch, duplicate publish, endpoint withdrawal, and authorization filtering.
+- [x] Test atomic overlay publication rejects a prefix overlapping another enrolled node's allocation.
+- [x] Verify RED against SQLite and Etcd implementations.
+- [x] Add versioned records and atomic compare-and-set transactions to SQLite and Etcd; preserve snapshot/restore and migration validation.
+- [x] Run `go test ./internal/state` and Etcd integration conformance for the new methods.
 
 ### Task 3: Add authenticated agent API for network views and readiness
 
@@ -106,10 +108,10 @@
 - `PublishBondEndpoint(ctx, nodeID, identity, evidence, health) error` validates certificate/node binding, assignment epoch, provider version, evidence digest, and health state.
 - Assignment envelopes carry the network-view version needed to reject stale snapshots; no private key is ever serialized.
 
-- [ ] Add tests proving unregistered, revoked, wrong-certificate, stale-epoch, wrong-source, and non-monotonic view requests are rejected; verify `<name>.<namespace>.svc.atomik` resolution exposes no endpoint without a matching Bond.
-- [ ] Run focused API/agent tests and observe expected failures.
-- [ ] Implement handlers/client serialization using existing mutual TLS and node authorization middleware; ensure logs omit public/private key material and endpoint secrets.
-- [ ] Run `go test ./internal/api ./internal/agent` and Etcd-backed agent integration tests.
+- [x] Add tests proving unregistered, revoked, wrong-certificate, stale-epoch, wrong-source, and non-monotonic view requests are rejected; verify `<name>.<namespace>.svc.atomik` resolution exposes no endpoint without a matching Bond.
+- [x] Run focused API/agent tests and observe expected failures.
+- [x] Implement handlers/client serialization using existing mutual TLS and node authorization middleware; ensure logs omit public/private key material and endpoint secrets.
+- [x] Run `go test ./internal/api ./internal/agent` and Etcd-backed agent integration tests.
 
 ### Task 4: Implement Linux WireGuard, namespace, veth, nftables, and DNS primitives
 
@@ -133,11 +135,11 @@
 - Each workload namespace uses an assignment-specific DNS listener bound to its host-side veth gateway and an immutable resolver configuration file; only that workload's veth may query that listener. Resolver configuration must not modify the host resolver.
 - `(*Provider).Remove(ctx, AssignmentIdentity, Evidence) error` deletes only kernel objects whose ownership metadata and fencing epoch match the evidence.
 
-- [ ] Test input-to-kernel conversion with fake `KernelOps`: deterministic interface names, no shell or raw manifest strings, TCP/UDP/port ranges, exact source/destination sets, default drop, same-node and cross-node routes.
-- [ ] Test failure rollback at each install step and prove rollback does not remove resources owned by another epoch.
-- [ ] Implement real kernel operations with the pinned Go modules in the Tech Stack; use no global chain flush and no subprocess shell.
-- [ ] Add Linux privileged tests gated by `ATOMIK_NETWORK_INTEGRATION=1` that create two local WireGuard peers and namespaces, verify allowed ports, denied ports, endpoint DNS answers, and cleanup.
-- [ ] Run focused unit tests and privileged tests on native Linux amd64 and arm64; skip with an explicit reason only when the host lacks required kernel support.
+- [x] Test input-to-kernel conversion with fake `KernelOps`: deterministic interface names, no shell or raw manifest strings, TCP/UDP/port ranges, exact source/destination sets, default drop, same-node and cross-node routes.
+- [x] Test failure rollback at each install step and prove rollback does not remove resources owned by another epoch.
+- [x] Implement real kernel operations with the pinned Go modules in the Tech Stack; use no global chain flush and no subprocess shell.
+- [x] Add Linux privileged tests gated by `ATOMIK_NETWORK_INTEGRATION=1` that create two local WireGuard peers and namespaces, verify allowed ports, denied ports, endpoint DNS answers, and cleanup.
+- [x] Run focused unit tests and privileged tests on native Linux amd64 and arm64; skip with an explicit reason only when the host lacks required kernel support.
 
 ### Task 5: Add a pre-exec namespace launcher without weakening native identity
 
@@ -154,11 +156,11 @@
 - `NetworkLaunch` carries only provider-owned namespace and resolver-configuration file handles plus verified privilege-drop settings; it cannot accept arbitrary user commands. `OpenNamespace` and `OpenResolverConfig` return provider-prepared descriptors for the Task 5 launcher to pin and bind into the child.
 - Linux `SysProcAttr` construction merges `Setpgid`, `CLONE_NEWNET`, existing cgroup-v2 `UseCgroupFD`, and process identity settings instead of replacing them.
 
-- [ ] Add failing tests for namespace creation before executable entry, signed FD pinning, cgroup + netns combinations, child capability removal, launcher handshake cancellation, and recovery metadata matching.
-- [ ] Verify tests fail before implementation and pass afterward.
-- [ ] Implement a bounded, authenticated parent/launcher handshake so the workload remains blocked until provider verification succeeds; execute the verified artifact descriptor in the same PID/process group.
-- [ ] Persist namespace inode and provider evidence in recovery state; reject ambiguous adoption and refuse unsafe signal/cleanup fallbacks.
-- [ ] Run `go test ./internal/runtime/native` including Linux recovery and cgroup tests.
+- [x] Add failing tests for namespace creation before executable entry, signed FD pinning, cgroup + netns combinations, child capability removal, launcher handshake cancellation, and recovery metadata matching.
+- [x] Verify tests fail before implementation and pass afterward.
+- [x] Implement a bounded, authenticated parent/launcher handshake so the workload remains blocked until provider verification succeeds; execute the verified artifact descriptor in the same PID/process group.
+- [x] Persist namespace inode and provider evidence in recovery state; reject ambiguous adoption and refuse unsafe signal/cleanup fallbacks.
+- [x] Run `go test ./internal/runtime/native` including Linux recovery and cgroup tests.
 
 ### Task 6: Reconcile endpoints, health, DNS views, and cleanup in the agent
 
@@ -175,11 +177,11 @@
 - `startProposal` installs/verifies networking before invoking `StartOwnedInNetwork`; readiness publication follows process and configured health checks.
 - Stop flow withdraws endpoints before process termination, confirms exit, removes exact-epoch networking, then acknowledges stop and releases reservation.
 
-- [ ] Add failing tests for no-exec-before-network-ready, health-gated endpoint publication, lease expiry, control-plane loss, endpoint withdrawal, exact-epoch cleanup, and provider recovery after worker restart.
-- [ ] Implement endpoint publication and renewal; keep existing firewall restrictions active while process exit is uncertain.
-- [ ] Implement configured `HealthCheck` evaluation for distributed native assignments; without a configured probe use identity-checked process liveness.
-- [ ] Ensure missing destinations remain pending/retryable and unsupported runtime/provider conditions never launch.
-- [ ] Run `go test ./internal/agent` and agent assignment integration tests.
+- [x] Add failing tests for no-exec-before-network-ready, health-gated endpoint publication, lease expiry, control-plane loss, endpoint withdrawal, exact-epoch cleanup, and provider recovery after worker restart.
+- [x] Implement endpoint publication and renewal; keep existing firewall restrictions active while process exit is uncertain.
+- [x] Implement configured `HealthCheck` evaluation for distributed native assignments; without a configured probe use identity-checked process liveness.
+- [x] Ensure missing destinations remain pending/retryable and unsupported runtime/provider conditions never launch.
+- [x] Run `go test ./internal/agent` and agent assignment integration tests.
 
 ### Task 7: Make scheduling and controller readiness Bond-aware
 
@@ -190,11 +192,11 @@
 - Modify: `internal/controller/controller_test.go`
 - Modify: `internal/admission/admission.go`
 
-- [ ] Add failing tests for unresolved destinations, cross-namespace identity, destination readiness changes, rolling replacement overlap, and required provider/host-configuration gaps.
-- [ ] Keep unresolved required destinations pending with a stable condition/reason; do not create a partial endpoint policy or consume placement reservation before a destination is routable.
-- [ ] Filter candidate nodes to Linux-native Bond-capable agents with valid underlay/overlay configuration and authenticated current peer state.
-- [ ] Ensure readiness requires both provider evidence and configured workload health; any drift withdraws endpoint advertisement before new traffic is permitted.
-- [ ] Run `go test ./internal/scheduler ./internal/controller ./internal/admission`.
+- [x] Add failing tests for unresolved destinations, cross-namespace identity, destination readiness changes, rolling replacement overlap, and required provider/host-configuration gaps.
+- [x] Keep unresolved required destinations pending with a stable condition/reason; do not create a partial endpoint policy or consume placement reservation before a destination is routable.
+- [x] Filter candidate nodes to Linux-native Bond-capable agents with valid underlay/overlay configuration and authenticated current peer state.
+- [x] Ensure readiness requires both provider evidence and configured workload health; any drift withdraws endpoint advertisement before new traffic is permitted.
+- [x] Run `go test ./internal/scheduler ./internal/controller ./internal/admission`.
 
 ### Task 8: Add cross-node failure tests, CI gates, documentation, and operational setup
 
@@ -206,9 +208,10 @@
 - Create: `docs/runbooks/linux-bond-provider.md`
 - Modify: `docs/adr/0002-artifact-trust-and-bond-enforcement.md`
 
-- [ ] Add end-to-end tests for node-key rotation, stale agent cleanup, tunnel loss, quorum/Etcd outage, restart recovery, endpoint withdrawal, and policy drift.
+- [x] Add privileged end-to-end coverage for node-key rotation, stale-epoch cleanup rejection, tunnel loss, provider restart recovery, endpoint withdrawal, and policy drift on native amd64 and arm64 runners.
+- [ ] Exercise the live Bond provider while its authenticated network-view control plane loses Etcd quorum, then verify reconciliation after quorum returns. The separate Etcd suite already checks quorum failure and recovery for state operations.
 - [x] Add privileged Linux CI jobs for amd64 and arm64 which verify actual WireGuard, namespace, DNS, and nftables behavior; keep ordinary unprivileged jobs independent.
 - [x] Update ADR 0002 to record the approved Linux provider and keep vNET unchanged.
 - [x] Document required privileges, kernel support, underlay port/address, overlay CIDR uniqueness, key-file permissions/rotation, troubleshooting, failure reasons, and unsupported runtimes.
-- [ ] Run `gofmt`, `go vet ./...`, `go test -race ./...`, `go build ./...`, Linux cross-builds, Etcd integration suite, and privileged network integration on both native architectures.
+- [x] Run `gofmt`, `go vet ./...`, `go test -race ./...`, `go build ./...`, Linux cross-builds, Etcd integration suite, and privileged network integration on both native architectures.
 - [ ] Update the platform plan and implementation docs with measured behavior and explicit remaining production gates; commit and push Atomik changes, then verify GitHub Actions and CodeQL.

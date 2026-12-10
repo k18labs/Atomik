@@ -185,8 +185,13 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 	}
 	staleIdentity := request.Identity
 	staleIdentity.FencingEpoch++
-	if err := restarted.Remove(ctx, staleIdentity, evidence); err == nil {
-		t.Fatal("stale epoch removed the newer assignment's dataplane")
+	staleEvidence := evidence
+	staleEvidence.Identity = staleIdentity
+	if err := restarted.Remove(ctx, staleIdentity, staleEvidence); err != nil {
+		t.Fatalf("stale cleanup should be an idempotent no-op: %v", err)
+	}
+	if _, err := restarted.Verify(ctx, request, evidence); err != nil {
+		t.Fatalf("stale cleanup affected the current assignment: %v", err)
 	}
 	provider = restarted
 	removed := false
@@ -392,10 +397,8 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("live Bond policy drift was not enforced: %v", err)
 	}
 
-	if err := providerB.Remove(ctx, destinationIdentity, evidenceB); err != nil {
-		t.Fatalf("remove exact destination assignment: %v", err)
-	}
-	removedB = true
+	// Withdraw the source's stale grant before releasing the destination
+	// assignment, so its address cannot be reused while any source rule remains.
 	withdrawnRequest := request
 	withdrawnRequest.ViewVersion = request.ViewVersion + 4
 	withdrawnRequest.ViewValidUntil = time.Now().UTC().Add(5 * time.Minute)
@@ -407,6 +410,16 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		t.Fatalf("reconcile destination endpoint withdrawal: %v", err)
 	}
 	evidence = updatedEvidence
+	if err := fromNamespace(launchFD, func() error {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(remoteWorkload, "444"), 700*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return fmt.Errorf("withdrawn destination remained reachable after source policy update")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("source traffic survived endpoint withdrawal: %v", err)
+	}
 	if err := fromNamespace(launchFD, func() error {
 		client := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
 		query := new(dns.Msg)
@@ -424,8 +437,12 @@ func TestLinuxPrivilegedIntegration(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("endpoint DNS did not withdraw after destination cleanup: %v", err)
+		t.Fatalf("endpoint DNS did not withdraw after source policy update: %v", err)
 	}
+	if err := providerB.Remove(ctx, destinationIdentity, evidenceB); err != nil {
+		t.Fatalf("remove exact destination assignment after source revocation: %v", err)
+	}
+	removedB = true
 	gateway, err := store.Gateway(request.Identity)
 	if err != nil {
 		t.Fatal(err)
