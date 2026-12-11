@@ -128,9 +128,9 @@ the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
 ## Current evidence status (2026-12-11, 16:24 UTC)
 
-- Current source: `f92b129058d49583cfe3610a29527a315eea178d` on `main`.
-- CI run [48823754441](https://github.com/k18labs/Atomik/actions/runs/48823754441)
-  and CodeQL run [48823754603](https://github.com/k18labs/Atomik/actions/runs/48823754603)
+- Current source: `67b9c5a` on `main`.
+- CI run [48824321192](https://github.com/k18labs/Atomik/actions/runs/48824321192)
+  and CodeQL run [48824320864](https://github.com/k18labs/Atomik/actions/runs/48824320864)
   are queued at the time this status was recorded; neither is target-host
   qualification evidence.
 - GitHub reported zero repository tags and zero releases. There is no tagged
@@ -142,7 +142,7 @@ mitigation; internal scans are supporting context only.
   in `benchmarks/README.md`. They are scheduler, standalone SQLite and `/bin/sleep`
   component baselines only; they do not measure Bond workloads or recovery and
   are not representative operator hardware.
-- Main CI and CodeQL runs for earlier documentation-only commits remain queued
+- GitHub Actions reports enabled with all actions allowed. Recent commits each
   in GitHub Actions. The latest observed run pair is
   [48823847591](https://github.com/k18labs/Atomik/actions/runs/48823847591) and
   [48823846782](https://github.com/k18labs/Atomik/actions/runs/48823846782).
