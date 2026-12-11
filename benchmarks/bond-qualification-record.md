@@ -106,6 +106,26 @@ claims remain gated until representative hardware performance and recovery
 results, tagged-release SBOM/provenance verification and an independent
 security review are recorded.
 
+## Evidence completion checklist
+
+Track each release candidate and target platform independently. Link immutable raw
+artifacts and keep the reviewed source commit identical across the target-host
+runs, release tag, SBOM/provenance subjects, and independent review.
+
+| Gate | Required evidence | Current result |
+| --- | --- | --- |
+| Representative amd64 target | Host identity/configuration, operator rationale, agreed thresholds, at least five full Bond performance runs and five quorum-recovery runs, raw logs and disposition | Open; no qualifying target-host bundle recorded |
+| Representative arm64 target (if claimed) | Same evidence on native arm64 hardware, not emulation | Open; no qualifying target-host bundle recorded |
+| Published release | Exact version/tag and source commit; GitHub release asset inventory; SBOM subject/digest; verified SBOM and provenance attestations whose subjects match the release artifacts | Open; repository has no release tag |
+| Independent security review | Reviewer qualifications and independence statement; exact reviewed commit; scope/methods; findings and retests; residual risk; signed report or verifiable reference | Open; handoff prepared, no external report |
+| Production claim decision | All applicable platform gates accepted; release attestations verified; independent review closed; named approver and rationale recorded | **Gated** |
+
+Do not record a gate as passed from a workflow badge alone. For the release gate,
+retain the exact verifier command and output and check the attestation signer,
+issuer, predicate type, subject digest and repository/workflow identity against
+the release that users will obtain. For security review, a report must identify
+the exact commit and unresolved findings must have documented severity and
+mitigation; internal scans are supporting context only.
 ## Current evidence status (2026-12-11)
 
 - Current source: `4bffebd54d6cd5ed8927a3ad696213694827c1dc` on `main`.
