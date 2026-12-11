@@ -128,7 +128,7 @@ the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
 ## Current evidence status (2026-12-11, 16:24 UTC)
 
-- Current source: `67b9c5a` on `main`.
+- Current source: `225d609bbc2b5921fefea6d13aef7a3980037962` on `main`.
 - CI run [48824321192](https://github.com/k18labs/Atomik/actions/runs/48824321192)
   and CodeQL run [48824320864](https://github.com/k18labs/Atomik/actions/runs/48824320864)
   are queued at the time this status was recorded; neither is target-host
