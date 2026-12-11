@@ -7,10 +7,10 @@ independent-review gate.
 ## Review target
 
 - Repository: `k18labs/Atomik`
-- Commit: `f5504ec98d36a0fc2e73fe4ba588efcd7fa6327b`
+- Commit: `34aa6cd4675ddb40a44ca5eb09c526165b226b74`
 - Scope: Atomik Bonds and the trusted code paths that authorize, install,
   enforce, recover, and remove Bond policy.
-- User-facing source link: `https://github.com/k18labs/Atomik/tree/f5504ec98d36a0fc2e73fe4ba588efcd7fa6327b`
+- User-facing source link: `https://github.com/k18labs/Atomik/tree/34aa6cd4675ddb40a44ca5eb09c526165b226b74`
 - Production policy: [SECURITY.md](../../SECURITY.md) says Atomik is experimental
   and must not be relied on for hostile-workload isolation or production
   security guarantees before all release gates and an independent review pass.
