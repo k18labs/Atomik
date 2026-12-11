@@ -7,10 +7,10 @@ independent-review gate.
 ## Review target
 
 - Repository: `k18labs/Atomik`
-- Commit: `966b6aedb8d5855c30e76880908b2e52ec9d7e9d`
+- Commit: `e665e80f5b4ce2e8f552102e6b82bfad7a539478`
 - Scope: Atomik Bonds and the trusted code paths that authorize, install,
   enforce, recover, and remove Bond policy.
-- User-facing source link: `https://github.com/k18labs/Atomik/tree/966b6aedb8d5855c30e76880908b2e52ec9d7e9d`
+- User-facing source link: `https://github.com/k18labs/Atomik/tree/e665e80f5b4ce2e8f552102e6b82bfad7a539478`
 - Production policy: [SECURITY.md](../../SECURITY.md) says Atomik is experimental
   and must not be relied on for hostile-workload isolation or production
   security guarantees before all release gates and an independent review pass.
@@ -25,7 +25,7 @@ Read these sources first:
 - [Bond qualification protocol](../../benchmarks/bond-qualification-record.md).
 - Codex Security internal scan `d577d7de-1123-4971-ae6e-ab142675ce56`, bound to
   the previous `ae5826a973fc32d5bb2ce14f240edc097176eef4` snapshot (context
-  only; it did not cover changes from `01ce855` through this target, its report
+  only; it did not cover changes from `01ce855` through the review target, its report
   is stored in the originating Codex environment, and it is not independent).
 
 The host kernel and root administrator are trusted. Review how Atomik enforces
