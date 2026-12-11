@@ -126,30 +126,25 @@ issuer, predicate type, subject digest and repository/workflow identity against
 the release that users will obtain. For security review, a report must identify
 the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
-## Current evidence status (2026-12-11, 16:25 UTC)
+## Current evidence status (2026-12-11, 16:31 UTC)
 
-- Current source: `8809f727ec0f73611a83d8626b0c163c507b8879` on `main`.
-- CI run [48824321192](https://github.com/k18labs/Atomik/actions/runs/48824321192)
-  and CodeQL run [48824320864](https://github.com/k18labs/Atomik/actions/runs/48824320864)
-  were queued for a previous documentation commit at last check; neither is target-host
-  qualification evidence.
-- GitHub reported zero repository tags and zero releases. There is no tagged
-  release from which to verify published SBOM or provenance attestations.
-- No representative target-host result artifacts, measurements, or completed
-  recovery repetitions were present in the workspace.
-- The security handoff records no external review and remains open.
-- Existing five-run native amd64 and arm64 hosted-runner artifacts are summarized
-  in `benchmarks/README.md`. They are scheduler, standalone SQLite and `/bin/sleep`
-  component baselines only; they do not measure Bond workloads or recovery and
-  are not representative operator hardware.
-- GitHub Actions reports enabled with all actions allowed. Several recent
-  commits have queued CI/CodeQL runs that have not started. Queued runs provide
-  neither a pass nor a failure and are not qualification evidence.
-- No target host, release version, or independent reviewer materials were
-  supplied in the workspace or available environment configuration at this
-  check. The target-host protocol requires operator-provided hardware and
-  pre-agreed thresholds; the handoff requires an actual independent report.
-
+- Current source: `350e03e39aa7ea130eb87b2dece324b99ac99a64` on `main`.
+- On this Windows amd64 host with Go 1.27.4, `go vet ./...` and
+  `go test -race ./...` passed against this source. These are supplemental
+  developer-host checks, not Linux target-hardware Bond qualification.
+- GitHub Actions reports enabled with all actions allowed, but recent CI and
+  CodeQL runs remain queued without assigned runners. The current observed CI
+  run is [48824590798](https://github.com/k18labs/Atomik/actions/runs/48824590798);
+  run metadata shows `queued` and no runner name for any job. This is pending
+  GitHub Actions service state, not evidence of a passing check.
+- GitHub reports zero repository tags and zero releases. No release SBOM or
+  provenance attestation exists to verify.
+- No representative target-host results, recovery repetitions, host details,
+  acceptance thresholds, release version, or independent-review report are
+  available in the workspace or environment configuration.
+- The five-run hosted amd64/arm64 artifacts in `benchmarks/README.md` remain
+  component baselines; they do not measure Bond workload performance or
+  recovery on representative operator hardware.
 An empty or partial record is not evidence that a gate passed. Production
 claims remain gated until representative hardware performance and recovery
 results, tagged-release SBOM/provenance verification and an independent
