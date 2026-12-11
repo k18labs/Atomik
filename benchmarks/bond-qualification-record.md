@@ -142,13 +142,9 @@ mitigation; internal scans are supporting context only.
   in `benchmarks/README.md`. They are scheduler, standalone SQLite and `/bin/sleep`
   component baselines only; they do not measure Bond workloads or recovery and
   are not representative operator hardware.
-- GitHub Actions reports enabled with all actions allowed. Recent commits each
-  in GitHub Actions. The latest observed run pair is
-  [48823847591](https://github.com/k18labs/Atomik/actions/runs/48823847591) and
-  [48823846782](https://github.com/k18labs/Atomik/actions/runs/48823846782).
-  A queued check is neither a pass nor a failure and provides no qualification
-  evidence.
-- No target host, release version, or independent reviewer materials were
+- GitHub Actions reports enabled with all actions allowed. Several recent
+  commits have queued CI/CodeQL runs that have not started. Queued runs provide
+  neither a pass nor a failure and are not qualification evidence.- No target host, release version, or independent reviewer materials were
   supplied in the workspace or available environment configuration at this
   check. The target-host protocol requires operator-provided hardware and
   pre-agreed thresholds; the handoff requires an actual independent report.
