@@ -126,12 +126,12 @@ issuer, predicate type, subject digest and repository/workflow identity against
 the release that users will obtain. For security review, a report must identify
 the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
-## Current evidence status (2026-12-11, 16:24 UTC)
+## Current evidence status (2026-12-11, 16:25 UTC)
 
-- Current source: `225d609bbc2b5921fefea6d13aef7a3980037962` on `main`.
+- Current source: `8809f727ec0f73611a83d8626b0c163c507b8879` on `main`.
 - CI run [48824321192](https://github.com/k18labs/Atomik/actions/runs/48824321192)
   and CodeQL run [48824320864](https://github.com/k18labs/Atomik/actions/runs/48824320864)
-  are queued at the time this status was recorded; neither is target-host
+  were queued for a previous documentation commit at last check; neither is target-host
   qualification evidence.
 - GitHub reported zero repository tags and zero releases. There is no tagged
   release from which to verify published SBOM or provenance attestations.
@@ -144,7 +144,8 @@ mitigation; internal scans are supporting context only.
   are not representative operator hardware.
 - GitHub Actions reports enabled with all actions allowed. Several recent
   commits have queued CI/CodeQL runs that have not started. Queued runs provide
-  neither a pass nor a failure and are not qualification evidence.- No target host, release version, or independent reviewer materials were
+  neither a pass nor a failure and are not qualification evidence.
+- No target host, release version, or independent reviewer materials were
   supplied in the workspace or available environment configuration at this
   check. The target-host protocol requires operator-provided hardware and
   pre-agreed thresholds; the handoff requires an actual independent report.
