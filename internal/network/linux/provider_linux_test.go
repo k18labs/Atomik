@@ -106,12 +106,10 @@ func TestInstallRollbackFailureRetainsReservationForExactCleanupRetry(t *testing
 }
 
 func TestRemoveDNSAuthorizationPropagatesResolverFileErrors(t *testing.T) {
-	root := t.TempDir()
-	resolverPath := filepath.Join(root, "resolver")
-	if err := os.Mkdir(resolverPath, 0700); err != nil {
-		t.Fatal(err)
-	}
-	object := KernelObject{Kind: "dns", Name: "dns-error", Payload: DNSConfig{ResolverPath: resolverPath}}
+	previous := removeResolverFile
+	removeResolverFile = func(string) error { return os.ErrPermission }
+	t.Cleanup(func() { removeResolverFile = previous })
+	object := KernelObject{Kind: "dns", Name: "dns-error", Payload: DNSConfig{ResolverPath: filepath.Join(t.TempDir(), "resolver")}}
 	if err := removeDNSAuthorization(object); err == nil {
 		t.Fatal("DNS authorization cleanup ignored resolver path removal error")
 	}

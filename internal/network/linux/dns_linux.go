@@ -117,6 +117,7 @@ func (s *dnsService) close() {
 }
 
 var dnsResolvers sync.Map
+var removeResolverFile = os.Remove
 
 func installDNSAuthorization(object KernelObject) error {
 	cfg, ok := object.Payload.(DNSConfig)
@@ -187,7 +188,7 @@ func removeDNSAuthorization(object KernelObject) error {
 		}
 	}
 	if cfg, ok := object.Payload.(DNSConfig); ok {
-		if err := os.Remove(cfg.ResolverPath); err != nil && !os.IsNotExist(err) {
+		if err := removeResolverFile(cfg.ResolverPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove assignment resolver configuration: %w", err)
 		}
 	}
