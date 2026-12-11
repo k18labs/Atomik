@@ -21,12 +21,31 @@ kernel-path evidence on a developer VM; it does not represent an operator's
 hardware, kernel, firewall or underlay. The Etcd quorum/recovery integration
 was not rerun locally in this pass.
 
-The GitHub-hosted five-run baselines remain the only repeated native amd64 and
-arm64 benchmark data. They do not measure representative Bond performance,
+GitHub-hosted five-run baselines provide repeated native amd64 and arm64
+component benchmark data. They do not measure representative Bond performance,
 sustained CPU, concurrent workload capacity, end-to-end deployment latency,
 idle daemon RSS or recovery time. A tagged release and its SBOM/provenance
 attestations, representative target-hardware results and a separate
 independent security review remain open gates.
+
+The five-run `main` workflow was rerun on 2026-12-11 for the same source
+revision. See [run 48809455800](https://github.com/k18labs/Atomik/actions/runs/48809455800)
+and its downloadable artifacts `atomik-linux-amd64-benchmarks-ae5826a973fc32d5bb2ce14f240edc097176eef4`
+and `atomik-linux-arm64-benchmarks-ae5826a973fc32d5bb2ce14f240edc097176eef4`.
+Both jobs passed. The amd64 runner reported an AMD EPYC 7763, 4 vCPUs, 15,984
+MiB, Linux 7.0.0-1020-azure and Go 1.27.4; the arm64 runner reported AArch64,
+4 vCPUs, 15,941 MiB, Linux 7.0.0-1020-azure and Go 1.27.4. For the scheduler's
+10-node/10-replica synthetic scenario, the median of five sample-mean p95
+values was 40.18 µs on amd64 (39.41–40.97 µs) and 39.33 µs on arm64
+(38.77–41.28 µs). Audited SQLite create p50/p95/p99 ranges across the five
+runs were 519–668/642–825/914–2,416 µs on amd64 and 478–651/663–928/770–1,376
+µs on arm64. Native `/bin/sleep` durable-start p95 ranged from 1.98–2.59 ms
+on amd64 and 2.23–2.98 ms on arm64; stop/cleanup p95 ranged from 3.68–4.79 ms
+and 3.12–3.78 ms, respectively. The downloadable artifacts contain all raw
+samples and exact run metadata. These synthetic scheduler, standalone SQLite,
+and process lifecycle measurements do not represent bonded workload launch,
+sustained CPU, concurrency, recovery, idle daemon/agent memory, or target-host
+capacity.
 
 `go run ./cmd/atomik-bench -samples 100 -hardware "CPU and memory description"`
 measures the scheduler's deterministic
