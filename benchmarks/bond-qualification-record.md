@@ -105,3 +105,21 @@ An empty or partial record is not evidence that a gate passed. Production
 claims remain gated until representative hardware performance and recovery
 results, tagged-release SBOM/provenance verification and an independent
 security review are recorded.
+
+## Current evidence status (2026-12-11)
+
+- Current source: `4f601c7036323cae1e2950a355d2301a3e888933` on `main`.
+- CI run [48823430193](https://github.com/k18labs/Atomik/actions/runs/48823430193)
+  and CodeQL run [48823430744](https://github.com/k18labs/Atomik/actions/runs/48823430744)
+  were queued at the time this status was recorded; neither is target-host
+  qualification evidence.
+- GitHub reported zero repository tags and zero releases. There is no tagged
+  release from which to verify published SBOM or provenance attestations.
+- No representative target-host result artifacts, measurements, or completed
+  recovery repetitions were present in the workspace.
+- The security handoff records no external review and remains open.
+
+An empty or partial record is not evidence that a gate passed. Production
+claims remain gated until representative hardware performance and recovery
+results, tagged-release SBOM/provenance verification and an independent
+security review are recorded.
