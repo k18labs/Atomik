@@ -126,9 +126,9 @@ issuer, predicate type, subject digest and repository/workflow identity against
 the release that users will obtain. For security review, a report must identify
 the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
-## Current evidence status (2026-12-11)
+## Current evidence status (2026-12-11, 16:24 UTC)
 
-- Current source: `4bffebd54d6cd5ed8927a3ad696213694827c1dc` on `main`.
+- Current source: `f92b129058d49583cfe3610a29527a315eea178d` on `main`.
 - CI run [48823754441](https://github.com/k18labs/Atomik/actions/runs/48823754441)
   and CodeQL run [48823754603](https://github.com/k18labs/Atomik/actions/runs/48823754603)
   are queued at the time this status was recorded; neither is target-host
