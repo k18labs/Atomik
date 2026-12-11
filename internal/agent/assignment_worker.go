@@ -103,6 +103,13 @@ type pendingRecoveryDecision struct {
 	reasonCode   string
 }
 
+type pendingBondCleanup struct {
+	identity  network.AssignmentIdentity
+	evidence  network.Evidence
+	request   network.InstallRequest
+	installed bool
+}
+
 // AssignmentWorker reconciles fenced assignments with trusted native host
 // processes. Native execution is process supervision, not sandboxing.
 type AssignmentWorker struct {
@@ -113,17 +120,18 @@ type AssignmentWorker struct {
 	artifacts      AssignmentArtifacts
 	secretResolver secrets.Resolver
 
-	mu              sync.Mutex
-	recovered       bool
-	stopping        bool
-	processes       map[string]*managedAssignment
-	blocked         map[string]struct{}
-	pendingRecovery map[string]pendingRecoveryDecision
-	stopJournal     *stopConfirmationJournal
-	networkProvider network.Provider
-	bondControl     BondAssignmentControl
-	workloadUID     uint32
-	workloadGID     uint32
+	mu                 sync.Mutex
+	recovered          bool
+	stopping           bool
+	processes          map[string]*managedAssignment
+	blocked            map[string]struct{}
+	pendingRecovery    map[string]pendingRecoveryDecision
+	pendingBondCleanup map[string]pendingBondCleanup
+	stopJournal        *stopConfirmationJournal
+	networkProvider    network.Provider
+	bondControl        BondAssignmentControl
+	workloadUID        uint32
+	workloadGID        uint32
 }
 
 func NewAssignmentWorker(ctx context.Context, nodeID string, control AssignmentControl, runtime AssignmentRuntime, artifacts AssignmentArtifacts, resolvers ...secrets.Resolver) (*AssignmentWorker, error) {
@@ -141,8 +149,25 @@ func (w *AssignmentWorker) ConfigureBonds(provider network.Provider, control Bon
 	if w.recovered || len(w.processes) != 0 || w.networkProvider != nil {
 		return errors.New("Bond worker must be configured before reconciliation")
 	}
+	var pendingEntries []stopConfirmation
+	if w.stopJournal != nil {
+		for _, entry := range w.stopJournal.snapshot() {
+			if !entry.BondCleanupPending {
+				continue
+			}
+			if entry.BondIdentity.AssignmentID == "" || entry.BondRequest.Identity != entry.BondIdentity || entry.BondRequest.NodeID != w.nodeID || entry.BondEvidence.Identity.AssignmentID != "" && entry.BondEvidence.ValidateFor(entry.BondIdentity) != nil {
+				return errors.New("stop journal contains invalid pending Bond cleanup state")
+			}
+			pendingEntries = append(pendingEntries, entry)
+		}
+	}
 	w.networkProvider, w.bondControl = provider, control
 	w.workloadUID, w.workloadGID = workloadUID, workloadGID
+	for _, entry := range pendingEntries {
+		key := assignmentKey(entry.AssignmentID, entry.FencingEpoch)
+		w.blocked[key] = struct{}{}
+		w.pendingBondCleanup[key] = pendingBondCleanup{identity: entry.BondIdentity, evidence: entry.BondEvidence, request: entry.BondRequest, installed: entry.BondInstalled}
+	}
 	return nil
 }
 
@@ -174,7 +199,7 @@ func newAssignmentWorker(ctx context.Context, nodeID string, control AssignmentC
 	return &AssignmentWorker{
 		ctx: ctx, nodeID: nodeID, control: control, runtime: runtime, artifacts: artifacts,
 		secretResolver: secretResolver,
-		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}), pendingRecovery: make(map[string]pendingRecoveryDecision), stopJournal: stopJournal,
+		processes:      make(map[string]*managedAssignment), blocked: make(map[string]struct{}), pendingRecovery: make(map[string]pendingRecoveryDecision), pendingBondCleanup: make(map[string]pendingBondCleanup), stopJournal: stopJournal,
 	}, nil
 }
 
@@ -189,8 +214,20 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
+	if w.stopJournal != nil {
+		for _, entry := range w.stopJournal.snapshot() {
+			if entry.BondCleanupPending && !entry.StopConfirmed {
+				key := assignmentKey(entry.AssignmentID, entry.FencingEpoch)
+				w.blocked[key] = struct{}{}
+				w.pendingBondCleanup[key] = pendingBondCleanup{identity: entry.BondIdentity, evidence: entry.BondEvidence, request: entry.BondRequest, installed: entry.BondInstalled}
+			}
+		}
+	}
 	if stopErrs := w.flushStopConfirmations(ctx); len(stopErrs) != 0 {
 		return errors.Join(stopErrs...)
+	}
+	if cleanupErrs := w.flushPendingBondCleanup(ctx); len(cleanupErrs) != 0 {
+		return errors.Join(cleanupErrs...)
 	}
 	var errs []error
 	errs = append(errs, w.flushPendingRecoveryDecisions(ctx)...)
@@ -437,6 +474,9 @@ func (w *AssignmentWorker) Reconcile(ctx context.Context) error {
 			_, alreadyManaged := w.processes[key]
 			_, ambiguous := w.blocked[key]
 			if !alreadyManaged && !ambiguous && !errors.Is(err, native.ErrLaunchUnconfirmed) {
+				if _, pending := w.pendingBondCleanup[key]; pending {
+					continue
+				}
 				if confirmErr := w.confirmUnlaunchedProposal(ctx, key, assignment); confirmErr != nil {
 					errs = append(errs, confirmErr)
 				}
@@ -543,6 +583,85 @@ func (w *AssignmentWorker) flushPendingRecoveryDecisions(ctx context.Context) []
 	return errs
 }
 
+type preparedBondCleaner interface {
+	CleanupPrepared(context.Context, network.AssignmentIdentity) error
+}
+
+func (w *AssignmentWorker) cleanupUnlaunchedBond(ctx context.Context, assignment state.AssignmentRecord, request network.InstallRequest, evidence network.Evidence, installed, claimed bool, endpointVersion int64) error {
+	identity := request.Identity
+	var cleanupErr error
+	if installed {
+		if claimed {
+			if err := w.withdrawBondEndpoint(ctx, request, evidence, endpointVersion); err != nil {
+				cleanupErr = fmt.Errorf("withdraw claimed Bond endpoint: %w", err)
+			}
+		}
+		if cleanupErr == nil {
+			cleanupErr = w.networkProvider.Withdraw(ctx, identity, evidence)
+		}
+		if cleanupErr == nil {
+			cleanupErr = w.networkProvider.Remove(ctx, identity, evidence)
+		}
+	} else {
+		cleaner, ok := w.networkProvider.(preparedBondCleaner)
+		if !ok {
+			return errors.New("Bond provider cannot recover cleanup for an incomplete install")
+		}
+		cleanupErr = cleaner.CleanupPrepared(ctx, identity)
+	}
+	if cleanupErr == nil {
+		return nil
+	}
+	key := assignmentKey(assignment.ID, assignment.FencingEpoch)
+	w.blocked[key] = struct{}{}
+	pending := pendingBondCleanup{identity: identity, evidence: evidence, request: request, installed: installed}
+	w.pendingBondCleanup[key] = pending
+	if w.stopJournal == nil {
+		return fmt.Errorf("Bond cleanup failed without durable journal; assignment blocked: %w", cleanupErr)
+	}
+	entry := stopConfirmation{AssignmentID: assignment.ID, FencingEpoch: assignment.FencingEpoch, CleanupComplete: false, BondCleanupPending: true, BondInstalled: installed, BondIdentity: identity, BondEvidence: evidence, BondRequest: request}
+	if err := w.stopJournal.put(entry); err != nil {
+		return errors.Join(cleanupErr, fmt.Errorf("persist pending Bond cleanup: %w", err))
+	}
+	return cleanupErr
+}
+
+func (w *AssignmentWorker) flushPendingBondCleanup(ctx context.Context) []error {
+	keys := make([]string, 0, len(w.pendingBondCleanup))
+	for key := range w.pendingBondCleanup {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var errs []error
+	for _, key := range keys {
+		pending := w.pendingBondCleanup[key]
+		var err error
+		if pending.installed {
+			err = w.networkProvider.Withdraw(ctx, pending.identity, pending.evidence)
+			if err == nil {
+				err = w.networkProvider.Remove(ctx, pending.identity, pending.evidence)
+			}
+		} else if cleaner, ok := w.networkProvider.(preparedBondCleaner); ok {
+			err = cleaner.CleanupPrepared(ctx, pending.identity)
+		} else {
+			err = network.ErrUnavailable
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("retry Bond cleanup %s: %w", key, err))
+			continue
+		}
+		if w.stopJournal != nil {
+			if err := w.stopJournal.remove(pending.identity.AssignmentID, pending.identity.FencingEpoch); err != nil {
+				errs = append(errs, fmt.Errorf("clear Bond cleanup fence %s: %w", key, err))
+				continue
+			}
+		}
+		delete(w.pendingBondCleanup, key)
+		delete(w.blocked, key)
+	}
+	return errs
+}
+
 func (w *AssignmentWorker) persistStopConfirmation(process *managedAssignment, cleanupComplete bool) error {
 	if w.stopJournal == nil {
 		return nil
@@ -551,7 +670,15 @@ func (w *AssignmentWorker) persistStopConfirmation(process *managedAssignment, c
 	if process.recovered && process.recoveryDecision == state.AgentRecoveryDecisionBlocked {
 		reason = process.recoveryReason
 	}
-	return w.stopJournal.put(stopConfirmation{AssignmentID: process.assignmentID, FencingEpoch: process.fencingEpoch, CleanupComplete: cleanupComplete, RecoveryReason: reason})
+	entry := stopConfirmation{AssignmentID: process.assignmentID, FencingEpoch: process.fencingEpoch, CleanupComplete: cleanupComplete, StopConfirmed: true, RecoveryReason: reason}
+	if process.bondEvidence.Identity.AssignmentID != "" {
+		entry.BondCleanupPending = !cleanupComplete
+		entry.BondInstalled = true
+		entry.BondIdentity = process.bondEvidence.Identity
+		entry.BondEvidence = process.bondEvidence
+		entry.BondRequest = process.bondRequest
+	}
+	return w.stopJournal.put(entry)
 }
 
 func (w *AssignmentWorker) removeStopConfirmation(assignmentID string, fencingEpoch int64) error {
@@ -567,6 +694,42 @@ func (w *AssignmentWorker) flushStopConfirmations(ctx context.Context) []error {
 	}
 	var errs []error
 	for _, entry := range w.stopJournal.snapshot() {
+		if entry.BondCleanupPending {
+			if w.networkProvider == nil {
+				errs = append(errs, fmt.Errorf("Bond cleanup provider unavailable for assignment %s", entry.AssignmentID))
+				continue
+			}
+			if entry.BondInstalled {
+				if err := w.networkProvider.Withdraw(ctx, entry.BondIdentity, entry.BondEvidence); err != nil {
+					errs = append(errs, fmt.Errorf("retry Bond withdrawal for assignment %s: %w", entry.AssignmentID, err))
+					continue
+				}
+				if err := w.networkProvider.Remove(ctx, entry.BondIdentity, entry.BondEvidence); err != nil {
+					errs = append(errs, fmt.Errorf("retry Bond removal for assignment %s: %w", entry.AssignmentID, err))
+					continue
+				}
+			} else if cleaner, ok := w.networkProvider.(preparedBondCleaner); ok {
+				if err := cleaner.CleanupPrepared(ctx, entry.BondIdentity); err != nil {
+					errs = append(errs, fmt.Errorf("retry incomplete Bond install cleanup for assignment %s: %w", entry.AssignmentID, err))
+					continue
+				}
+			} else {
+				errs = append(errs, fmt.Errorf("Bond provider cannot clean incomplete install for assignment %s", entry.AssignmentID))
+				continue
+			}
+			entry.BondCleanupPending = false
+			if !entry.StopConfirmed {
+				if err := w.stopJournal.remove(entry.AssignmentID, entry.FencingEpoch); err != nil {
+					errs = append(errs, fmt.Errorf("clear pre-launch Bond cleanup fence for assignment %s: %w", entry.AssignmentID, err))
+				}
+				continue
+			}
+			entry.CleanupComplete = true
+			if err := w.stopJournal.put(entry); err != nil {
+				errs = append(errs, fmt.Errorf("persist completed Bond cleanup for assignment %s: %w", entry.AssignmentID, err))
+				continue
+			}
+		}
 		if !entry.CleanupComplete {
 			key := assignmentKey(entry.AssignmentID, entry.FencingEpoch)
 			if process := w.processes[key]; process != nil {
@@ -624,6 +787,15 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	var bondPrepared network.PreparedNetwork
 	var bondEvidence network.Evidence
 	var bondEndpointVersion int64
+	cleanupBond := func(primary error, installed, claimed bool) error {
+		if !usesBonds {
+			return primary
+		}
+		if cleanupErr := w.cleanupUnlaunchedBond(ctx, assignment, bondRequest, bondEvidence, installed, claimed, bondEndpointVersion); cleanupErr != nil {
+			return errors.Join(primary, cleanupErr)
+		}
+		return primary
+	}
 	if usesBonds {
 		if syncer, ok := w.networkProvider.(BondPeerSync); ok {
 			directory, directoryOK := w.bondControl.(BondPeerDirectory)
@@ -651,42 +823,30 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		bondRequest, bondPrepared = request, prepared
 		bondEvidence, err = w.networkProvider.Install(ctx, bondPrepared)
 		if err != nil {
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			return fmt.Errorf("install Bond network before process launch: %w", err)
+			return cleanupBond(fmt.Errorf("install Bond network before process launch: %w", err), false, false)
 		}
 		claim, err := w.claimBondEndpoint(ctx, bondRequest, bondEvidence)
 		if err != nil {
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			return err
+			return cleanupBond(err, true, false)
 		}
 		bondEndpointVersion = claim.Version
 		// Claims advance the shared view. Refresh and install that exact view
 		// before readiness evidence can be published against it.
 		bondRequest, bondPrepared, bondEvidence, err = w.refreshClaimedBond(ctx, bondRequest, bondEvidence)
 		if err != nil {
-			_ = w.withdrawBondEndpoint(context.Background(), bondRequest, bondEvidence, bondEndpointVersion)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			return fmt.Errorf("refresh claimed Bond view before launch: %w", err)
+			return cleanupBond(fmt.Errorf("refresh claimed Bond view before launch: %w", err), true, true)
 		}
 	}
 	needsSecretRedaction := len(spec.SecretRefs) > 0
 	file, err := w.artifacts.OpenDigest(spec.Digest)
 	if err != nil {
-		if usesBonds {
-			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
-		return fmt.Errorf("open verified artifact: %w", err)
+		return cleanupBond(fmt.Errorf("open verified artifact: %w", err), true, bondEndpointVersion > 0)
 	}
 	defer file.Close()
 	spec.Artifact = file.Name()
 	if needsSecretRedaction {
 		if w.secretResolver == nil {
-			if usesBonds {
-				_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-				_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			}
-			return errors.New("protected secret store is unavailable on this agent")
+			return cleanupBond(errors.New("protected secret store is unavailable on this agent"), true, bondEndpointVersion > 0)
 		}
 		keys := make([]string, 0, len(spec.SecretRefs))
 		for key := range spec.SecretRefs {
@@ -699,11 +859,7 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 		for _, key := range keys {
 			value, resolveErr := w.secretResolver.Resolve(ctx, spec.SecretRefs[key])
 			if resolveErr != nil {
-				if usesBonds {
-					_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-					_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-				}
-				return errors.New("a protected secret reference could not be resolved on this agent")
+				return cleanupBond(errors.New("a protected secret reference could not be resolved on this agent"), true, bondEndpointVersion > 0)
 			}
 			spec.Environment[key] = value
 		}
@@ -714,57 +870,34 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	if usesBonds {
 		runtime, ok := w.runtime.(BondAssignmentRuntime)
 		if !ok {
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			return fmt.Errorf("native runtime lacks Bond launch integration: %w", network.ErrUnavailable)
+			return cleanupBond(fmt.Errorf("native runtime lacks Bond launch integration: %w", network.ErrUnavailable), true, false)
 		}
 		prepared, err = runtime.PrepareInNetwork(ctx, spec)
 	} else {
 		prepared, err = w.runtime.Prepare(ctx, spec)
 	}
 	if err != nil {
-		if usesBonds {
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
 		if needsSecretRedaction {
-			return errors.New("runtime preparation failed for an assignment with protected secret references")
+			return cleanupBond(errors.New("runtime preparation failed for an assignment with protected secret references"), true, false)
 		}
-		return fmt.Errorf("prepare trusted native workload: %w", err)
+		return cleanupBond(fmt.Errorf("prepare trusted native workload: %w", err), true, false)
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
-		if usesBonds {
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
-		return errors.New("assignment lease expired or reconcile was cancelled before acknowledgement")
+		return cleanupBond(errors.New("assignment lease expired or reconcile was cancelled before acknowledgement"), true, false)
 	}
 	if !alreadyAcknowledged {
 		if err := w.control.AcknowledgeAssignment(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
-			if usesBonds {
-				_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-				_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-			}
-			return fmt.Errorf("acknowledge assignment: %w", err)
+			return cleanupBond(fmt.Errorf("acknowledge assignment: %w", err), true, bondEndpointVersion > 0)
 		}
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
-		if usesBonds {
-			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
-		return errors.New("assignment lease expired or reconcile was cancelled after acknowledgement")
+		return cleanupBond(errors.New("assignment lease expired or reconcile was cancelled after acknowledgement"), true, bondEndpointVersion > 0)
 	}
 	if err := w.control.MarkAssignmentStarting(ctx, w.nodeID, assignment.ID, assignment.FencingEpoch); err != nil {
-		if usesBonds {
-			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
-		return fmt.Errorf("claim assignment launch: %w", err)
+		return cleanupBond(fmt.Errorf("claim assignment launch: %w", err), true, bondEndpointVersion > 0)
 	}
 	if !time.Now().UTC().Before(assignment.LeaseExpiresAt) || ctx.Err() != nil {
-		if usesBonds {
-			_ = w.networkProvider.Withdraw(context.Background(), bondRequest.Identity, bondEvidence)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
-		}
-		return errors.New("assignment lease expired or reconcile was cancelled after launch claim")
+		return cleanupBond(errors.New("assignment lease expired or reconcile was cancelled after launch claim"), true, bondEndpointVersion > 0)
 	}
 	owner := native.WorkloadIdentity{
 		AtomID: assignment.AtomID, Generation: assignment.Generation, Replica: assignment.Replica,
@@ -788,8 +921,9 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 			err = errors.New("runtime start failed for an assignment with protected secret references")
 		}
 		if usesBonds {
-			_ = w.withdrawBondEndpoint(context.Background(), bondRequest, bondEvidence, bondEndpointVersion)
-			_ = w.networkProvider.Remove(context.Background(), bondRequest.Identity, bondEvidence)
+			if handle.ID == "" {
+				err = cleanupBond(err, true, true)
+			}
 		}
 		if handle.ID != "" {
 			w.blocked[assignmentKey(assignment.ID, assignment.FencingEpoch)] = struct{}{}
@@ -802,6 +936,9 @@ func (w *AssignmentWorker) startProposal(ctx context.Context, assignment state.A
 	w.processes[key] = process
 	if usesBonds {
 		if err := w.checkAndPublishBondReady(ctx, process, spec, true); err != nil {
+			if stopErr := w.stopManaged(ctx, key, process, true); stopErr != nil {
+				return errors.Join(fmt.Errorf("Bond workload health/readiness: %w", err), stopErr)
+			}
 			return fmt.Errorf("Bond workload health/readiness: %w", err)
 		}
 	}

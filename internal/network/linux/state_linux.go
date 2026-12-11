@@ -555,6 +555,8 @@ type fakeKernelOps struct {
 	failAt       string
 	verifyFailed bool
 	applyFailed  bool
+	deleteFailed bool
+	failDeleteAt string
 }
 
 func newFakeKernelOps() *fakeKernelOps { return &fakeKernelOps{objects: make(map[string]KernelObject)} }
@@ -596,6 +598,10 @@ func (f *fakeKernelOps) Inspect(_ context.Context, o KernelObject) (KernelObject
 	return v, ok, nil
 }
 func (f *fakeKernelOps) Delete(_ context.Context, o KernelObject) error {
+	if f.failDeleteAt == o.Kind && !f.deleteFailed {
+		f.deleteFailed = true
+		return errors.New("injected delete failure")
+	}
 	v, ok := f.objects[o.Kind+o.Name]
 	if ok && v.Owner == o.Owner && v.Identity == o.Identity {
 		if o.Kind == "dns" {

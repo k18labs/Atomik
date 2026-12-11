@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/k18labs/atomik/internal/network"
 	"github.com/k18labs/atomik/internal/state"
 )
 
@@ -21,10 +22,16 @@ const (
 )
 
 type stopConfirmation struct {
-	AssignmentID    string `json:"assignment_id"`
-	FencingEpoch    int64  `json:"fencing_epoch"`
-	CleanupComplete bool   `json:"cleanup_complete"`
-	RecoveryReason  string `json:"recovery_reason,omitempty"`
+	AssignmentID       string                     `json:"assignment_id"`
+	FencingEpoch       int64                      `json:"fencing_epoch"`
+	CleanupComplete    bool                       `json:"cleanup_complete"`
+	RecoveryReason     string                     `json:"recovery_reason,omitempty"`
+	StopConfirmed      bool                       `json:"stop_confirmed,omitempty"`
+	BondCleanupPending bool                       `json:"bond_cleanup_pending,omitempty"`
+	BondInstalled      bool                       `json:"bond_installed,omitempty"`
+	BondIdentity       network.AssignmentIdentity `json:"bond_identity,omitempty"`
+	BondEvidence       network.Evidence           `json:"bond_evidence,omitempty"`
+	BondRequest        network.InstallRequest     `json:"bond_request,omitempty"`
 }
 
 type stopConfirmationFile struct {
@@ -85,7 +92,7 @@ func openStopConfirmationJournal(path, nodeID string) (*stopConfirmationJournal,
 		return nil, errors.New("assignment stop journal has an unsupported version, node identity, or size")
 	}
 	for _, entry := range snapshot.Entries {
-		if !validToken(entry.AssignmentID, 128, false) || entry.FencingEpoch <= 0 || !validRecoveryReason(entry.RecoveryReason) {
+		if !validStopConfirmation(entry) {
 			return nil, errors.New("assignment stop journal contains an invalid entry")
 		}
 		key := assignmentKey(entry.AssignmentID, entry.FencingEpoch)
@@ -106,11 +113,27 @@ func validRecoveryReason(reason string) bool {
 	}
 }
 
+func validStopConfirmation(entry stopConfirmation) bool {
+	if !validToken(entry.AssignmentID, 128, false) || entry.FencingEpoch <= 0 || !validRecoveryReason(entry.RecoveryReason) {
+		return false
+	}
+	if !entry.BondCleanupPending {
+		return entry.BondIdentity == (network.AssignmentIdentity{}) && entry.BondEvidence == (network.Evidence{}) && entry.BondRequest.Identity == (network.AssignmentIdentity{})
+	}
+	if entry.CleanupComplete || entry.BondIdentity.AssignmentID != entry.AssignmentID || entry.BondIdentity.FencingEpoch != entry.FencingEpoch || entry.BondRequest.Identity != entry.BondIdentity || entry.BondRequest.LocalEndpoint.Identity != entry.BondIdentity || entry.BondRequest.NodeID == "" {
+		return false
+	}
+	if entry.BondInstalled {
+		return entry.BondEvidence.ValidateFor(entry.BondIdentity) == nil
+	}
+	return entry.BondEvidence == (network.Evidence{})
+}
+
 func (j *stopConfirmationJournal) put(entry stopConfirmation) error {
 	if j == nil {
 		return nil
 	}
-	if !validToken(entry.AssignmentID, 128, false) || entry.FencingEpoch <= 0 || !validRecoveryReason(entry.RecoveryReason) {
+	if !validStopConfirmation(entry) {
 		return errors.New("invalid assignment stop confirmation")
 	}
 	j.mu.Lock()

@@ -76,6 +76,62 @@ func TestInstallRollsBackOnlyOwnedObjectsOnFailure(t *testing.T) {
 	}
 }
 
+func TestInstallRollbackFailureRetainsReservationForExactCleanupRetry(t *testing.T) {
+	ops := newFakeKernelOps()
+	store := NewMemoryStateStore()
+	provider := newTestProvider(t, ops, store)
+	if err := provider.UpdatePeers(context.Background(), testRequest().Peers, 1); err != nil {
+		t.Fatal(err)
+	}
+	request := reserveTestRequest(t, provider)
+	prepared, err := provider.Prepare(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops.failAt = "dns"
+	ops.failDeleteAt = "firewall"
+	if _, err := provider.Install(context.Background(), prepared); err == nil || !strings.Contains(err.Error(), "injected delete failure") {
+		t.Fatalf("Install error=%v, want rollback cleanup failure", err)
+	}
+	if _, err := store.Get(request.Identity); err != nil {
+		t.Fatalf("rollback failure released assignment reservation: %v", err)
+	}
+	ops.failAt, ops.failDeleteAt = "", ""
+	if err := provider.CleanupPrepared(context.Background(), request.Identity); err != nil {
+		t.Fatalf("retry exact prepared cleanup: %v", err)
+	}
+	if _, err := store.Get(request.Identity); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reservation remains after successful cleanup retry: %v", err)
+	}
+}
+
+func TestRemoveDNSAuthorizationPropagatesResolverFileErrors(t *testing.T) {
+	root := t.TempDir()
+	resolverPath := filepath.Join(root, "resolver")
+	if err := os.Mkdir(resolverPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	object := KernelObject{Kind: "dns", Name: "dns-error", Payload: DNSConfig{ResolverPath: resolverPath}}
+	if err := removeDNSAuthorization(object); err == nil {
+		t.Fatal("DNS authorization cleanup ignored resolver path removal error")
+	}
+}
+
+func TestCleanupPreparedReleasesAddressOnlyReservation(t *testing.T) {
+	store := NewMemoryStateStore()
+	provider := newTestProvider(t, newFakeKernelOps(), store)
+	identity := testRequest().Identity
+	if _, err := provider.ReserveEndpoint(context.Background(), identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.CleanupPrepared(context.Background(), identity); err != nil {
+		t.Fatalf("cleanup address-only reservation: %v", err)
+	}
+	if _, err := store.Get(identity); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("address-only reservation remains: %v", err)
+	}
+}
+
 func TestPreparedLaunchIsUnavailableUntilInstallVerification(t *testing.T) {
 	provider := newTestProvider(t, newFakeKernelOps(), NewMemoryStateStore())
 	if err := provider.UpdatePeers(context.Background(), testRequest().Peers, 1); err != nil {

@@ -679,6 +679,60 @@ func (p *Provider) Remove(ctx context.Context, id network.AssignmentIdentity, ev
 	return p.store.Release(ctx, id, id.FencingEpoch)
 }
 
+// CleanupPrepared retries cleanup for an exact durable reservation whose
+// Install did not produce verification evidence. It never releases the
+// reservation until all owned per-assignment objects and peer references are
+// removed successfully.
+func (p *Provider) CleanupPrepared(ctx context.Context, id network.AssignmentIdentity) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	unlock, err := p.store.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r, err := p.store.Get(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if r.Identity != id {
+		return network.ErrIdentityMismatch
+	}
+	if r.Request.Identity == (network.AssignmentIdentity{}) {
+		if r.Installed || r.NamespaceInode != 0 || !r.Address.IsValid() {
+			return network.ErrIdentityMismatch
+		}
+		return p.store.Release(ctx, id, id.FencingEpoch)
+	}
+	if r.Request.Identity != id {
+		return network.ErrIdentityMismatch
+	}
+	objects := installationObjects(p.config, r, mustPlanForCleanup(r.Request))
+	for i := len(objects) - 1; i >= 0; i-- {
+		if objects[i].Kind == "wireguard" {
+			continue
+		}
+		actual, ok, inspectErr := p.ops.Inspect(ctx, objects[i])
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if ok && (actual.Owner != objects[i].Owner || actual.Identity != id) {
+			return network.ErrIdentityMismatch
+		}
+		if err := p.ops.Delete(ctx, objects[i]); err != nil {
+			return err
+		}
+	}
+	if err := p.syncPeers(ctx, &id); err != nil {
+		return err
+	}
+	return p.store.Release(ctx, id, id.FencingEpoch)
+}
+
 func reservationEvidenceMatches(r Reservation, e network.Evidence) bool {
 	return r.Installed && e.ProviderVersion == network.SupportedBondProviderVersion && e.Identity == r.Identity && e.PolicyDigest == r.PolicyDigest && e.NamespaceInode == r.NamespaceInode && e.WorkloadAddress == r.Address && e.OverlayAddress == r.Request.LocalEndpoint.OverlayAddress && e.ViewVersion == r.Request.ViewVersion
 }
@@ -781,9 +835,11 @@ func (p *Provider) rollback(ctx context.Context, r Reservation, objects []Kernel
 		if err == nil && ok {
 			if err := p.ops.Delete(ctx, objects[i]); err != nil {
 				clean = false
+				cause = errors.Join(cause, err)
 			}
 		} else if err != nil {
 			clean = false
+			cause = errors.Join(cause, err)
 		}
 	}
 	if clean {

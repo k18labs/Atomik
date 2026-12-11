@@ -187,7 +187,9 @@ func removeDNSAuthorization(object KernelObject) error {
 		}
 	}
 	if cfg, ok := object.Payload.(DNSConfig); ok {
-		_ = os.Remove(cfg.ResolverPath)
+		if err := os.Remove(cfg.ResolverPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove assignment resolver configuration: %w", err)
+		}
 	}
 	return nil
 }

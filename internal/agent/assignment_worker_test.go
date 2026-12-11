@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -497,6 +498,56 @@ func TestAssignmentWorkerDoesNotReplayStopBeforeCleanupCompletes(t *testing.T) {
 	}
 	if control.stopped != 0 {
 		t.Fatalf("incomplete cleanup journal released assignment %d times", control.stopped)
+	}
+}
+
+func TestStopConfirmationJournalRetainsBondCleanupEvidence(t *testing.T) {
+	dir := privateStopJournalTestDir(t)
+	path := filepath.Join(dir, "stop-confirmations.json")
+	journal, err := openStopConfirmationJournal(path, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := network.AssignmentIdentity{AtomID: "atom-a", Generation: 5, Replica: 0, AssignmentID: "assignment-a", FencingEpoch: 3}
+	address := netip.MustParseAddr("10.240.0.8")
+	endpoint := network.Endpoint{Identity: identity, Service: domain.ServiceIdentity{Namespace: "default", Name: "api"}, NodeID: "node-a", OverlayAddress: address}
+	evidence := network.Evidence{ProviderVersion: network.SupportedBondProviderVersion, Identity: identity, NamespaceInode: 42, WorkloadAddress: address, OverlayAddress: address, PolicyDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ViewVersion: 4, VerifiedAt: time.Now().UTC()}
+	request := network.InstallRequest{Identity: identity, NodeID: "node-a", LocalEndpoint: endpoint}
+	entry := stopConfirmation{AssignmentID: identity.AssignmentID, FencingEpoch: identity.FencingEpoch, CleanupComplete: false, BondCleanupPending: true, BondInstalled: true, BondIdentity: identity, BondEvidence: evidence, BondRequest: request}
+	if err := journal.put(entry); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStopConfirmationJournal(path, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reopened.snapshot()
+	if len(got) != 1 || !got[0].BondCleanupPending || got[0].BondIdentity != identity || !got[0].BondEvidence.Equal(evidence) || got[0].BondRequest.Identity != identity {
+		t.Fatalf("Bond cleanup fence did not survive restart: %#v", got)
+	}
+	if got[0].StopConfirmed || got[0].CleanupComplete {
+		t.Fatalf("pre-launch cleanup was confused with process stop: %#v", got[0])
+	}
+	bad := entry
+	bad.BondRequest.Identity.FencingEpoch++
+	if err := reopened.put(bad); err == nil {
+		t.Fatal("accepted Bond cleanup request for another fencing epoch")
+	}
+}
+
+func TestStopConfirmationJournalLoadsLegacyVersionOneEntries(t *testing.T) {
+	dir := privateStopJournalTestDir(t)
+	path := filepath.Join(dir, "stop-confirmations.json")
+	contents := `{"version":1,"node_id":"node-a","entries":[{"assignment_id":"assignment-a","fencing_epoch":3,"cleanup_complete":true}]}`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := openStopConfirmationJournal(path, "node-a")
+	if err != nil {
+		t.Fatalf("load compatible v1 stop journal: %v", err)
+	}
+	if entries := journal.snapshot(); len(entries) != 1 || entries[0].AssignmentID != "assignment-a" {
+		t.Fatalf("legacy entries=%#v", entries)
 	}
 }
 
