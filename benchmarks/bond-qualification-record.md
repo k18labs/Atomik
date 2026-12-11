@@ -118,6 +118,20 @@ security review are recorded.
 - No representative target-host result artifacts, measurements, or completed
   recovery repetitions were present in the workspace.
 - The security handoff records no external review and remains open.
+- Existing five-run native amd64 and arm64 hosted-runner artifacts are summarized
+  in `benchmarks/README.md`. They are scheduler, standalone SQLite and `/bin/sleep`
+  component baselines only; they do not measure Bond workloads or recovery and
+  are not representative operator hardware.
+- Main CI and CodeQL runs for earlier documentation-only commits remain queued
+  in GitHub Actions. The latest observed run pair is
+  [48823847591](https://github.com/k18labs/Atomik/actions/runs/48823847591) and
+  [48823846782](https://github.com/k18labs/Atomik/actions/runs/48823846782).
+  A queued check is neither a pass nor a failure and provides no qualification
+  evidence.
+- No target host, release version, or independent reviewer materials were
+  supplied in the workspace or available environment configuration at this
+  check. The target-host protocol requires operator-provided hardware and
+  pre-agreed thresholds; the handoff requires an actual independent report.
 
 An empty or partial record is not evidence that a gate passed. Production
 claims remain gated until representative hardware performance and recovery
