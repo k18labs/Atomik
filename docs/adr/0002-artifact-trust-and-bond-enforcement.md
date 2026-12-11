@@ -60,13 +60,14 @@ workload-attachment API or node-authenticated control channel.
   `NFT_META_TIME_NS`, and a configured reachable underlay and non-overlapping
   private IPv4 node allocation.
 - Capability heartbeats alone are not enforcement evidence. Privileged native
-  Linux amd64 and arm64 CI now exercises real WireGuard, namespace, DNS,
-  nftables, allowed/denied traffic, cleanup, provider reconstruction after
-  restart, stale-epoch cleanup rejection, tunnel loss and key rotation, live
-  policy drift, endpoint withdrawal, and expiring network views. Etcd quorum
-  and restore failures are tested separately; end-to-end provider
-  reconciliation during a real Etcd quorum loss and independent security
-  review remain production gates.
+  Linux amd64 and arm64 CI exercises real WireGuard, namespace, DNS, nftables,
+  allowed/denied traffic, cleanup, provider reconstruction after restart,
+  stale-epoch cleanup rejection, tunnel loss and key rotation, live policy
+  drift, endpoint withdrawal, and expiring network views. GitHub CI also runs
+  the amd64 end-to-end provider reconciliation test during a real Etcd quorum
+  loss. These hosted runner checks do not replace representative target
+  hardware performance and recovery evidence or an independent security review
+  before production claims.
 - Do not claim that existing vNET APIs enforce Atomik Bonds. Reconsider a vNET
   adapter only after vNET exposes a narrow workload attachment API and an
   authenticated agent control path; vNET remains unchanged.
@@ -77,8 +78,10 @@ Signature verification needs an operator-managed trust bundle and a verifier
 whose supported Seal format version is pinned and tested. Key rotation is
 explicit, and there is no automatic network lookup. Bond enforcement now has a
 Linux provider lifecycle tied to assignment recovery and fencing, not only
-placement filters. It remains experimental until the privileged dataplane and
-distributed failure gates pass; required policies remain unavailable when
+placement filters. The specified privileged dataplane and Etcd quorum-loss CI
+gates pass on their native runners. Production use remains gated on
+representative target hardware performance and recovery results and an
+independent security review; required policies remain unavailable when
 provider evidence is absent, and optional policies may only be reported as
 degraded.
 
