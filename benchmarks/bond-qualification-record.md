@@ -5,6 +5,51 @@ JSON, command output, host configuration and recovery logs beside this record.
 Do not present developer VMs, emulated architectures or hosted CI runners as
 representative operator hardware.
 
+## Repeatable Bond recovery gate
+
+On the target Linux host, check out the exact release candidate and run the
+repository's privileged real-network/Etcd integration gate:
+
+```sh
+git rev-parse HEAD
+uname -a
+go version
+lscpu
+free -h
+ip -brief address
+nft --version
+wg --version
+docker version
+docker compose version
+make test-etcd-bond-integration
+```
+
+The command starts an ephemeral three-member TLS Etcd fixture, then runs
+`TestLinuxPrivilegedEtcdBondQuorumRecovery` with real WireGuard, namespaces,
+nftables and workload traffic while Etcd quorum is lost and restored. Run it at
+least five times on each representative target platform and retain each full
+stdout/stderr log. Any failed or skipped test is a failed/inconclusive sample,
+not a pass. Record the test's observed traffic/readiness/fencing outcomes and
+elapsed time for outage detection, safe view expiry, quorum restoration and
+provider reconciliation. Measure deployment and workload performance
+separately; this failure-injection test is not a sustained load benchmark.
+
+This gate needs a root-capable Linux host, Go version from `go.mod`, Docker
+Engine and Compose v2, network namespace/nftables/WireGuard support, and the
+ability to run the test's cleanup. Use an isolated disposable host because the
+fixture is privileged. Do not run on a shared production host. For target-host
+acceptance, the operator must provide the environment and pre-agreed
+performance/recovery thresholds; GitHub-hosted CI is regression evidence, not
+a substitute for the operator's actual kernel, firewall and underlay.
+
+The command was attempted on WSL2 Ubuntu 24.04 against current-main source on
+2026-12-11. It did not start: Docker Desktop reported that its `docker`
+executable was not available in this WSL distribution because WSL integration
+is not enabled. This is an environment prerequisite failure, not a test pass or
+a Bond dataplane failure. The host is a development desktop and would not
+qualify as representative operator hardware even if the Docker prerequisite
+were enabled.
+
 ## Target system
 
 - Atomik commit and release tag:

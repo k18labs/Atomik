@@ -7,10 +7,10 @@ independent-review gate.
 ## Review target
 
 - Repository: `k18labs/Atomik`
-- Commit: `cd0e9b23710f5815e46f45d86696238b62c48be6`
+- Commit: `966b6aedb8d5855c30e76880908b2e52ec9d7e9d`
 - Scope: Atomik Bonds and the trusted code paths that authorize, install,
   enforce, recover, and remove Bond policy.
-- User-facing source link: `https://github.com/k18labs/Atomik/tree/cd0e9b23710f5815e46f45d86696238b62c48be6`
+- User-facing source link: `https://github.com/k18labs/Atomik/tree/966b6aedb8d5855c30e76880908b2e52ec9d7e9d`
 - Production policy: [SECURITY.md](../../SECURITY.md) says Atomik is experimental
   and must not be relied on for hostile-workload isolation or production
   security guarantees before all release gates and an independent review pass.
@@ -25,7 +25,7 @@ Read these sources first:
 - [Bond qualification protocol](../../benchmarks/bond-qualification-record.md).
 - Codex Security internal scan `d577d7de-1123-4971-ae6e-ab142675ce56`, bound to
   the previous `ae5826a973fc32d5bb2ce14f240edc097176eef4` snapshot (context
-  only; it did not cover the two later evidence-document commits, its report
+  only; it did not cover changes from `01ce855` through this target, its report
   is stored in the originating Codex environment, and it is not independent).
 
 The host kernel and root administrator are trusted. Review how Atomik enforces
@@ -67,7 +67,7 @@ transitions at:
 
 ## Existing evidence (not a substitute for review)
 
-- Commit `cd0e9b2` passes CI and CodeQL. CI covers race-enabled Go tests,
+- Commit `966b6ae` passes CI and CodeQL. CI covers race-enabled Go tests,
   architecture builds, real Bond packet paths on native Linux amd64/arm64, and
   amd64 Bond recovery during Etcd quorum loss.
 - Five-run component benchmark artifacts are linked from
