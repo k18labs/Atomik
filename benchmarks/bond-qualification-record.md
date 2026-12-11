@@ -126,25 +126,27 @@ issuer, predicate type, subject digest and repository/workflow identity against
 the release that users will obtain. For security review, a report must identify
 the exact commit and unresolved findings must have documented severity and
 mitigation; internal scans are supporting context only.
-## Current evidence status (2026-12-11, 16:31 UTC)
+## Current evidence status (2026-12-11, 16:34 UTC)
 
-- Current source: `350e03e39aa7ea130eb87b2dece324b99ac99a64` on `main`.
-- On this Windows amd64 host with Go 1.27.4, `go vet ./...` and
-  `go test -race ./...` passed against this source. These are supplemental
-  developer-host checks, not Linux target-hardware Bond qualification.
-- GitHub Actions reports enabled with all actions allowed, but recent CI and
-  CodeQL runs remain queued without assigned runners. The current observed CI
-  run is [48824590798](https://github.com/k18labs/Atomik/actions/runs/48824590798);
-  run metadata shows `queued` and no runner name for any job. This is pending
-  GitHub Actions service state, not evidence of a passing check.
+- Current source: `8e6f3a6545c5c79a4d09df475dee455deca1213b` on `main`.
+- On Windows amd64 with Go 1.27.4, `go vet ./...`, `go test -race ./...`,
+  `go test ./scripts/release -count=1 -v`, and `go test -run '^$' ./...`
+  completed successfully. These developer-host checks are supplemental; they
+  are not Linux target-hardware Bond qualification.
+- WSL could not launch `/bin/sh` because its user database entries were missing;
+  the privileged Etcd/WireGuard recovery fixture was not run locally.
+- GitHub Actions is enabled with all actions allowed, but run
+  [48824590798](https://github.com/k18labs/Atomik/actions/runs/48824590798)
+  remains queued with no runner assigned. Recent CI and CodeQL runs are also
+  queued; no result is inferred from that state.
 - GitHub reports zero repository tags and zero releases. No release SBOM or
-  provenance attestation exists to verify.
+  provenance attestation exists to verify. The release workflow runs only on
+  `v*` tags and publishes after building and attesting outputs.
 - No representative target-host results, recovery repetitions, host details,
   acceptance thresholds, release version, or independent-review report are
   available in the workspace or environment configuration.
-- The five-run hosted amd64/arm64 artifacts in `benchmarks/README.md` remain
-  component baselines; they do not measure Bond workload performance or
-  recovery on representative operator hardware.
+- Five-run hosted amd64/arm64 component benchmarks in `benchmarks/README.md`
+  do not measure Bond workload performance or target-host recovery.
 An empty or partial record is not evidence that a gate passed. Production
 claims remain gated until representative hardware performance and recovery
 results, tagged-release SBOM/provenance verification and an independent
