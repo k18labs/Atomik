@@ -1,5 +1,33 @@
 # Atomik benchmarks
 
+## Evidence review (2026-12-11)
+
+Validation was performed against `origin/main` commit
+`ae5826a973fc32d5bb2ce14f240edc097176eef4`. `go vet ./...` and `go build
+./...` completed without diagnostics. The initial `go test -race ./...` exposed
+an invalid Linux health-check test fixture: it installed fake kernel state but
+then asked the provider to verify a real workload namespace. Replacing that
+fixture with a real namespace provider and a durable state store made the full
+race-enabled suite pass. The patch is on the validation branch and has not been
+merged to `main`.
+
+With that fixture correction applied to the same source revision,
+`ATOMIK_NETWORK_INTEGRATION=1 go test -race ./internal/network/linux -run
+TestLinuxPrivilegedIntegration -count=1 -v` passed in WSL2 Ubuntu 24.04 on the
+development host (AMD Ryzen 7 7800X3D; 8 vCPUs and 32 GiB exposed by the VM;
+Linux amd64, Go 1.27.4). It exercised the real two-node WireGuard path, allowed
+TCP and UDP, denied destination ports, DNS and exact cleanup. This is useful
+kernel-path evidence on a developer VM; it does not represent an operator's
+hardware, kernel, firewall or underlay. The Etcd quorum/recovery integration
+was not rerun locally in this pass.
+
+The GitHub-hosted five-run baselines remain the only repeated native amd64 and
+arm64 benchmark data. They do not measure representative Bond performance,
+sustained CPU, concurrent workload capacity, end-to-end deployment latency,
+idle daemon RSS or recovery time. A tagged release and its SBOM/provenance
+attestations, representative target-hardware results and a separate
+independent security review remain open gates.
+
 `go run ./cmd/atomik-bench -samples 100 -hardware "CPU and memory description"`
 measures the scheduler's deterministic
 placement planner without a daemon, database, or workload processes. It emits

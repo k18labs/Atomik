@@ -823,8 +823,25 @@ func TestCheckHealthRunsInVerifiedWorkloadNamespace(t *testing.T) {
 	if reason := integrationPrerequisite(); reason != "" {
 		t.Skip(reason)
 	}
-	provider := newTestProvider(t, newFakeKernelOps(), NewMemoryStateStore())
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewFileStateStore(filepath.Join(stateDir, "network-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := NewLinuxProvider(Config{
+		NodeID: "node-a", UnderlayAddress: netip.MustParseAddr("192.0.2.10"), ListenPort: 51820,
+		OverlayCIDR: netip.MustParsePrefix("10.80.0.0/24"), StateDir: stateDir,
+	}, store, NewKernelOps())
+	if err != nil {
+		t.Fatal(err)
+	}
 	request := reserveTestRequest(t, provider)
+	if err := provider.UpdatePeers(context.Background(), testRequest().Peers, request.ViewVersion); err != nil {
+		t.Fatal(err)
+	}
 	prepared, err := provider.Prepare(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
